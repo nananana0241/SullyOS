@@ -5,6 +5,7 @@ import { describeDialogueApi, pickDialogueApi } from '../../utils/characterApi';
 import { configFromPreset, findActivePresetId } from '../../utils/apiPresetSwitch';
 import { extractModelIds } from '../../utils/modelList';
 import { extractContent, safeResponseJson } from '../../utils/safeApi';
+import { buildChatEndpointUrl, buildChatHeaders } from '../../utils/claudeProtocolAdapter';
 import Modal from '../os/Modal';
 import DialogueApiFields from '../settings/DialogueApiFields';
 import ModelPicker from '../settings/ModelPicker';
@@ -64,12 +65,16 @@ export default function CharacterApiPanel({ character, onChange }: {
     const version = ++requestVersion.current;
     setTesting(true); setStatus('');
     try {
-      const response = await fetch(`${api.baseUrl}/chat/completions`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${api.apiKey || 'sk-none'}` },
-        body: JSON.stringify({ model: api.model, messages: [{ role: 'user', content: 'Hi' }], max_tokens: 5, stream: api.stream ?? false }),
+      const useClaudeSse = api.protocol === 'claude';
+      const body = useClaudeSse
+        ? { model: api.model, messages: [{ role: 'user', content: [{ type: 'text', text: 'Hi' }] }], max_tokens: 5, stream: true }
+        : { model: api.model, messages: [{ role: 'user', content: 'Hi' }], max_tokens: 5, stream: api.stream ?? false };
+      const response = await fetch(buildChatEndpointUrl(api.baseUrl, api.protocol), {
+        method: 'POST', headers: buildChatHeaders(api.apiKey, api.protocol),
+        body: JSON.stringify(body),
       });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      const content = extractContent(await safeResponseJson(response));
+      const content = extractContent(await safeResponseJson(response, useClaudeSse));
       if (version === requestVersion.current) setStatus(content ? '连接成功' : '接口已响应，但回复为空');
     } catch (error) {
       if (version === requestVersion.current) setStatus(`连接失败：${error instanceof Error ? error.message : '请检查配置'}`);

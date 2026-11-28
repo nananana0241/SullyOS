@@ -14,17 +14,18 @@ import { appendDevDebugApiLog, makeDebugLogger } from './devDebug';
 import { getApiCallAmbientContext, recordApiCall, type ApiCallMeta } from './apiCallLog';
 import { resolveBlobRefsInRequestBody } from './apiBlobRefs';
 import { waitForPalaceRequest } from './memoryPalace/maintenanceMode';
+import { isClaudeMessagesUrl, parseClaudeSseToCompletion, ClaudeSseAssembler } from './claudeProtocolAdapter';
 
 const log = makeDebugLogger('api', 'SafeAPI');
 
 export function isChatCompletionUrl(url: string): boolean {
-    return url.includes('/chat/completions');
+    return url.includes('/chat/completions') || isClaudeMessagesUrl(url);
 }
 
 /** Parse a fetch Response as JSON safely (text-first, then JSON.parse) */
-export async function safeResponseJson(response: Response): Promise<any> {
+export async function safeResponseJson(response: Response, useClaudeSse = false): Promise<any> {
     const text = await response.text();
-    return parseRawBodyText(text, response.status, response.headers.get('content-type'));
+    return parseRawBodyText(text, response.status, response.headers.get('content-type'), useClaudeSse);
 }
 
 /** 判断响应是否是 SSE；兼容 OpenRouter 在首个 data 事件前发送的 ": OPENROUTER PROCESSING" 注释。 */
@@ -45,7 +46,7 @@ export function isSseResponseText(text: string, contentType?: string | null): bo
 }
 
 /** safeResponseJson 的纯文本内核：HTML/空响应/SSE/JSON 判定与解析（流式路径复用） */
-function parseRawBodyText(text: string, status: number, contentType?: string | null): any {
+function parseRawBodyText(text: string, status: number, contentType?: string | null, useClaudeSse = false): any {
     // Detect HTML / XML responses
     const trimmed = text.trimStart();
     if (trimmed.startsWith('<')) {
@@ -64,8 +65,10 @@ function parseRawBodyText(text: string, status: number, contentType?: string | n
 
     // SSE / 流式响应（有些 OpenAI 兼容代理无视 stream:false 强行流式返回）：
     // 注释/心跳行（以 ":" 开头）由 SseAssembler 忽略，data 事件照常拼成完整 content。
+    // Claude 原生协议的 SSE 事件类型完全不同（event: content_block_delta 等），
+    // 走专门的 parseClaudeSseToCompletion，汇总成同一套兼容结构。
     if (isSseResponseText(text, contentType)) {
-        const assembled = parseSseToCompletion(text);
+        const assembled = useClaudeSse ? parseClaudeSseToCompletion(text) : parseSseToCompletion(text);
         if (assembled) return assembled;
         const preview = text.slice(0, 200);
         throw new Error(
@@ -267,11 +270,12 @@ async function readBodyWithStreaming(
     hooks: StreamHooks,
     timing?: { firstDeltaMs?: number },
     startedAt?: number,
+    useClaudeSse = false,
 ): Promise<any> {
-    if (!response.body?.getReader) return safeResponseJson(response);
+    if (!response.body?.getReader) return safeResponseJson(response, useClaudeSse);
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
-    const asm = new SseAssembler();
+    const asm: SseAssembler | ClaudeSseAssembler = useClaudeSse ? new ClaudeSseAssembler() : new SseAssembler();
     let raw = '';           // 全量原始文本（退化路径 / SSE 解析失败时兜底）
     let pending = '';       // SSE 模式下未消费完的半行缓冲
     let mode: 'undecided' | 'sse' | 'raw' = 'undecided';
@@ -344,7 +348,7 @@ async function readBodyWithStreaming(
         if (assembled) return assembled;
         // 一个 chunk 都没解析出来 → 按原始文本兜底（保留原 preview 报错行为）
     }
-    return parseRawBodyText(raw, response.status, contentType);
+    return parseRawBodyText(raw, response.status, contentType, useClaudeSse);
 }
 
 /**
@@ -433,10 +437,11 @@ export async function safeFetchJson(
                 throw new Error(`API Error ${response.status}: ${errMsg}`);
             }
 
+            const useClaudeSse = isClaudeMessagesUrl(urlStr);
             const timing: { firstDeltaMs?: number } = {};
             const data = streamHooks
-                ? await readBodyWithStreaming(response, streamHooks, timing, attemptStartedAt)
-                : await safeResponseJson(response);
+                ? await readBodyWithStreaming(response, streamHooks, timing, attemptStartedAt, useClaudeSse)
+                : await safeResponseJson(response, useClaudeSse);
             if (isChatCompletionUrl(urlStr)) {
                 // TTFT 拆分埋点：headers = 首包响应头到达（≈排队+prefill 起点），
                 // firstDelta = 第一段正文增量（≈真正的 TTFT，仅流式路径有），
