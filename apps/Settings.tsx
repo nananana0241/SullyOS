@@ -10,6 +10,7 @@ import React, { useState, useRef, useEffect, useMemo, useCallback } from 'react'
 import { useOS } from '../context/OSContext';
 import { Capacitor } from '@capacitor/core';
 import { extractContent, safeResponseJson } from '../utils/safeApi';
+import { buildChatEndpointUrl, buildChatHeaders } from '../utils/claudeProtocolAdapter';
 import { generateImage } from '../utils/imageStudio';
 import { getLocalDateKey } from '../utils/localDate';
 import { extractModelIds, normalizeModelIds } from '../utils/modelList';
@@ -511,6 +512,7 @@ const Settings: React.FC = () => {
   const [localTemperature, setLocalTemperature] = useState<number>(
     typeof apiConfig.temperature === 'number' ? apiConfig.temperature : 0.85
   );
+  const [localProtocol, setLocalProtocol] = useState<'openai' | 'claude'>(apiConfig.protocol === 'claude' ? 'claude' : 'openai');
   const [localVisionEnabled, setLocalVisionEnabled] = useState(apiConfig.visionApi?.enabled === true);
   const [localVisionUrl, setLocalVisionUrl] = useState(apiConfig.visionApi?.baseUrl || '');
   const [localVisionKey, setLocalVisionKey] = useState(apiConfig.visionApi?.apiKey || '');
@@ -589,6 +591,7 @@ const Settings: React.FC = () => {
   const [editPresetModel, setEditPresetModel] = useState('');
   const [editPresetStream, setEditPresetStream] = useState(false);
   const [editPresetTemperature, setEditPresetTemperature] = useState(0.85);
+  const [editPresetProtocol, setEditPresetProtocol] = useState<'openai' | 'claude'>('openai');
   const [holdingDeletePresetId, setHoldingDeletePresetId] = useState<string | null>(null);
   const presetDeleteTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   
@@ -1013,7 +1016,8 @@ const Settings: React.FC = () => {
       setLocalModel(String(apiConfig.model || ''));
       setLocalStream(apiConfig.stream === true);
       setLocalTemperature(typeof apiConfig.temperature === 'number' ? apiConfig.temperature : 0.85);
-  }, [apiConfig.baseUrl, apiConfig.apiKey, apiConfig.model, apiConfig.stream, apiConfig.temperature]);
+      setLocalProtocol(apiConfig.protocol === 'claude' ? 'claude' : 'openai');
+  }, [apiConfig.baseUrl, apiConfig.apiKey, apiConfig.model, apiConfig.stream, apiConfig.temperature, apiConfig.protocol]);
 
   useEffect(() => {
       setLocalVisionEnabled(apiConfig.visionApi?.enabled === true);
@@ -1103,6 +1107,9 @@ const Settings: React.FC = () => {
               ? localTemperature
               : (typeof preset.config.temperature === 'number' ? preset.config.temperature : localTemperature),
       );
+      setEditPresetProtocol(
+          isActive ? localProtocol : (preset.config.protocol === 'claude' ? 'claude' : 'openai'),
+      );
   };
 
   const handleUpdatePreset = () => {
@@ -1120,6 +1127,7 @@ const Settings: React.FC = () => {
           model: normalizeApiModel(editPresetModel),
           stream: editPresetStream,
           temperature: editPresetTemperature,
+          protocol: editPresetProtocol,
       };
       // 「正在用的就是这条」要在改之前问，改完值就对不上了
       const wasActive = activePresetId === preset.id;
@@ -1173,6 +1181,7 @@ const Settings: React.FC = () => {
         model: normalizeApiModel(localModel),
         stream: localStream,
         temperature: localTemperature,
+        protocol: localProtocol,
       }, newPresetGroup);
       setNewPresetName('');
       setNewPresetGroup('');
@@ -1194,6 +1203,7 @@ const Settings: React.FC = () => {
       model: normalizeApiModel(modelOverride ?? localModel),
       stream: localStream,
       temperature: localTemperature,
+      protocol: localProtocol,
     };
     // 「是不是来自某条预设」要在保存之前问，存完值就对不上了
     const sourcePreset = apiPresets.find(preset => preset.id === activePresetId);
@@ -2716,12 +2726,13 @@ const Settings: React.FC = () => {
 
             <div className="space-y-4">
                 <DialogueApiFields
-                    value={{ baseUrl: localUrl, apiKey: localKey, model: localModel, stream: localStream, temperature: localTemperature }}
+                    value={{ baseUrl: localUrl, apiKey: localKey, model: localModel, stream: localStream, temperature: localTemperature, protocol: localProtocol }}
                     onChange={patch => {
                         if (patch.baseUrl !== undefined) setLocalUrl(patch.baseUrl);
                         if (patch.apiKey !== undefined) setLocalKey(patch.apiKey);
                         if (patch.stream !== undefined) setLocalStream(patch.stream);
                         if (patch.temperature !== undefined) setLocalTemperature(patch.temperature);
+                        if (patch.protocol !== undefined) setLocalProtocol(patch.protocol);
                     }}
                     fetchModels={fetchModels} isLoadingModels={isLoadingModels} openModelPicker={openModelPicker}
                 />
@@ -2744,19 +2755,21 @@ const Settings: React.FC = () => {
                         setTestingApi(true);
                         setTestApiResult(null);
                         try {
-                            const res = await fetch(`${localUrl.trim().replace(/\/+$/, '')}/chat/completions`, {
+                            const trimmedUrl = localUrl.trim().replace(/\/+$/, '');
+                            const testUrl = buildChatEndpointUrl(trimmedUrl, localProtocol);
+                            const testHeaders = buildChatHeaders(localKey.trim(), localProtocol);
+                            const testBody = localProtocol === 'claude'
+                                ? { model: localModel.trim(), messages: [{ role: 'user', content: [{ type: 'text', text: 'Hi' }] }], max_tokens: 5, stream: true }
+                                : { model: localModel.trim(), messages: [{ role: 'user', content: 'Hi' }], max_tokens: 5, stream: localStream };
+                            const res = await fetch(testUrl, {
                                 method: 'POST',
-                                headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${localKey.trim()}` },
-                                body: JSON.stringify({
-                                    model: localModel.trim(),
-                                    messages: [{ role: 'user', content: 'Hi' }],
-                                    max_tokens: 5,
-                                    stream: localStream,
-                                }),
+                                headers: testHeaders,
+                                body: JSON.stringify(testBody),
                             });
                             if (res.ok) {
                                 // 走 safeResponseJson —— 它能透明把 SSE 流响应拼成普通 chat/completion 结构
-                                const data = await safeResponseJson(res);
+                                // （Claude 协议传 true 走 Claude 原生 SSE 事件解析，不是 OpenAI delta 格式）
+                                const data = await safeResponseJson(res, localProtocol === 'claude');
                                 const reply = extractContent(data);
                                 setTestApiResult(`✅ 连接成功 — 模型回复: "${reply.slice(0, 30)}"`);
                             } else {
@@ -4480,6 +4493,13 @@ const Settings: React.FC = () => {
               <div className="space-y-1.5">
                   <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Model</label>
                   <input value={editPresetModel} onChange={e => setEditPresetModel(e.target.value)} placeholder="模型名称" className="w-full bg-slate-100 rounded-xl px-4 py-2.5 text-sm font-mono focus:outline-primary" />
+              </div>
+              <div className="space-y-1.5">
+                  <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">协议格式</label>
+                  <div className="grid grid-cols-2 gap-1.5 rounded-xl bg-slate-100 p-1">
+                      <button type="button" onClick={() => setEditPresetProtocol('openai')} className={`py-2 rounded-lg text-xs font-bold transition-colors ${editPresetProtocol === 'openai' ? 'bg-white text-slate-800 shadow-sm' : 'text-slate-400'}`}>OpenAI</button>
+                      <button type="button" onClick={() => setEditPresetProtocol('claude')} className={`py-2 rounded-lg text-xs font-bold transition-colors ${editPresetProtocol === 'claude' ? 'bg-white text-slate-800 shadow-sm' : 'text-slate-400'}`}>Claude</button>
+                  </div>
               </div>
               <div className="rounded-xl border border-slate-100 bg-slate-50/70 px-3 py-3 space-y-3">
                   <div className="flex items-center justify-between gap-3">

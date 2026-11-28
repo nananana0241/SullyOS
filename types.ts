@@ -362,11 +362,21 @@ export interface ImageGenApiConfig {
 }
 
 /** A complete dialogue endpoint, separate from TTS/vision configuration. */
-export type DialogueApiConfig = Pick<APIConfig, 'baseUrl' | 'apiKey' | 'model' | 'stream' | 'temperature'>;
+export type DialogueApiConfig = Pick<APIConfig, 'baseUrl' | 'apiKey' | 'model' | 'stream' | 'temperature' | 'protocol'>;
+
+/**
+ * 主聊天请求走哪种协议格式。缺省 'openai'（老配置没有这个字段，行为保持不变）。
+ * 'claude' = Anthropic Messages API 原生格式（/v1/messages, x-api-key 认证,
+ * system 顶层字段，强制流式）。只影响普通聊天这一条路径——见面/通话/群聊/
+ * 麦当劳瑞幸点单/MCP 工具调用仍按 OpenAI 兼容格式发送，不受这个开关影响。
+ * 见 utils/claudeProtocolAdapter.ts。
+ */
+export type DialogueApiProtocol = 'openai' | 'claude';
 
 export interface APIConfig {
   baseUrl: string;
   apiKey: string;
+  protocol?: DialogueApiProtocol;
   // 可选识图中转：给不支持 image_url 的主模型补视觉能力。
   visionApi?: VisionApiConfig;
   // 可选生图中转：角色想画图（[[DRAW:]]）时调用。

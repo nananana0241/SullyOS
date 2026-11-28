@@ -6,6 +6,7 @@ import { CharacterProfile, UserProfile, Message, Emoji, EmojiCategory, GroupProf
 import { DB } from '../utils/db';
 import { ChatPrompts } from '../utils/chatPrompts';
 import { safeFetchJson, safeResponseJson } from '../utils/safeApi';
+import { isClaudeProtocol, buildChatEndpointUrl, buildChatHeaders, toClaudeRequestBody } from '../utils/claudeProtocolAdapter';
 import { KeepAlive } from '../utils/keepAlive';
 import { ProactiveChat } from '../utils/proactiveChat';
 import { ContextBuilder } from '../utils/context';
@@ -727,7 +728,9 @@ export const useChatAI = ({
             await replyStep(async () => KeepAlive.start());
             const keepAliveMs = Math.round(performance.now() - perfSendT0);
             const baseUrl = effectiveApi.baseUrl.replace(/\/+$/, '');
-            const headers = { 'Content-Type': 'application/json', 'Authorization': `Bearer ${effectiveApi.apiKey || 'sk-none'}` };
+            const chatProtocol = (effectiveApi as any).protocol;
+            const useClaudeProtocol = isClaudeProtocol(chatProtocol);
+            const headers = buildChatHeaders(effectiveApi.apiKey, chatProtocol);
 
             // ── 分段计时（从用户发送到 API 发出）──
             const perfStages: Record<string, number> = { keepAlive: keepAliveMs };
@@ -1086,7 +1089,9 @@ export const useChatAI = ({
             // safeResponseJson 已能透明拼接 SSE 响应，所以打开 stream 后无需改下游。
             const apiT0 = performance.now();
             const userTemp = (effectiveApi as any).temperature ?? apiConfig.temperature ?? 0.85;
-            const userStream = (effectiveApi as any).stream ?? apiConfig.stream ?? false;
+            // Claude 原生协议强制流式——Anthropic Messages API 非流式请求在输出较长时
+            // 容易触发网关超时，官方也建议长输出走 stream；用户确认接受这个约束。
+            const userStream = useClaudeProtocol ? true : ((effectiveApi as any).stream ?? apiConfig.stream ?? false);
             const baseReqBody: any = {
                 model: effectiveApi.model,
                 messages: fullMessages,
@@ -1388,11 +1393,18 @@ export const useChatAI = ({
             }
 
             let data: any;
+            // Claude 原生协议只覆盖普通文字聊天：一旦这轮带了 tools（麦当劳/瑞幸/MCP/
+            // 主动消息2.0 工具），这几条通道不在覆盖范围内，继续走原 OpenAI 格式/URL
+            // 发送（对不支持 OpenAI 格式的中转会报错，用户已知晓并接受这个取舍）。
+            const claudeThisTurn = useClaudeProtocol && !baseReqBody.tools?.length;
+            const sendUrl = claudeThisTurn ? buildChatEndpointUrl(baseUrl, chatProtocol) : `${baseUrl}/chat/completions`;
+            const outgoingBody = { ...baseReqBody, messages: withAmsg2TaskContext(baseReqBody.messages) };
+            const sendBody = claudeThisTurn ? await toClaudeRequestBody(outgoingBody) : outgoingBody;
             try {
-                data = await replyStep(async () => safeFetchJson(`${baseUrl}/chat/completions`, {
+                data = await replyStep(async () => safeFetchJson(sendUrl, {
                     signal: replyRun.signal,
                     method: 'POST', headers,
-                    body: JSON.stringify({ ...baseReqBody, messages: withAmsg2TaskContext(baseReqBody.messages) })
+                    body: JSON.stringify(sendBody)
                 }, 2, 0, { appName: '消息', charId: char.id, charName: char.name, purpose: '聊天回复' }, streamHooks));
             } catch (e) {
                 replyRun.check();

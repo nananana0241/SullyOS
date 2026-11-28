@@ -20,6 +20,7 @@ export function pickDialogueApi(api: DialogueApiConfig): DialogueApiConfig {
     model: normalizeApiModel(api.model),
     ...(typeof api.stream === 'boolean' ? { stream: api.stream } : {}),
     ...(typeof api.temperature === 'number' ? { temperature: api.temperature } : {}),
+    ...(api.protocol ? { protocol: api.protocol } : {}),
   };
 }
 

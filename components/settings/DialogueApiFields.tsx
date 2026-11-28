@@ -5,7 +5,7 @@ export default function DialogueApiFields({ value, onChange, fetchModels, isLoad
  value: DialogueApiConfig; onChange: (patch: Partial<DialogueApiConfig>) => void;
  fetchModels: () => void; isLoadingModels: boolean; openModelPicker: () => void;
 }) {
- const { baseUrl: localUrl, apiKey: localKey, model: localModel, stream: localStream = false, temperature: localTemperature = 0.85 } = value;
+ const { baseUrl: localUrl, apiKey: localKey, model: localModel, stream: localStream = false, temperature: localTemperature = 0.85, protocol: localProtocol = 'openai' } = value;
  const [showApiAdvanced, setShowApiAdvanced] = useState(false);
  const setLocalUrl = (baseUrl: string) => onChange({ baseUrl });
  const setLocalKey = (apiKey: string) => onChange({ apiKey });
@@ -19,6 +19,27 @@ export default function DialogueApiFields({ value, onChange, fetchModels, isLoad
                 <div className="group">
                     <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-1.5 block pl-1">Key</label>
                     <input type="password" value={localKey} onChange={(e) => setLocalKey(e.target.value)} placeholder="sk-..." className="w-full bg-white/50 border border-slate-200/60 rounded-xl px-4 py-2.5 text-sm font-mono focus:bg-white transition-all" />
+                </div>
+
+                <div className="group">
+                    <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-1.5 block pl-1">协议格式</label>
+                    <div className="grid grid-cols-2 gap-1.5 rounded-xl bg-slate-100 p-1">
+                        <button
+                            type="button"
+                            onClick={() => onChange({ protocol: 'openai' })}
+                            className={`py-2 rounded-lg text-xs font-bold transition-colors ${localProtocol === 'openai' ? 'bg-white text-slate-800 shadow-sm' : 'text-slate-400'}`}
+                        >OpenAI</button>
+                        <button
+                            type="button"
+                            onClick={() => onChange({ protocol: 'claude' })}
+                            className={`py-2 rounded-lg text-xs font-bold transition-colors ${localProtocol === 'claude' ? 'bg-white text-slate-800 shadow-sm' : 'text-slate-400'}`}
+                        >Claude</button>
+                    </div>
+                    <p className="text-[9px] text-slate-300 mt-1 pl-1 leading-relaxed">
+                        {localProtocol === 'claude'
+                            ? '走 Anthropic 原生接口（/v1/messages，x-api-key 认证），强制流式输出。麦当劳/瑞幸点单、MCP 工具调用等功能不受此项影响，仍按 OpenAI 格式发送。'
+                            : '绝大多数中转站默认用这个（/chat/completions，Bearer 认证）。接口报 500 且站长说"换 Claude 协议"才需要切到右边。'}
+                    </p>
                 </div>
 
                 {/* 高级（流式 / 温度）— 默认折叠，灰色低调，明确写"不建议修改" */}
