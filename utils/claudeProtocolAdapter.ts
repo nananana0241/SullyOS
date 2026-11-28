@@ -29,9 +29,20 @@ export const CLAUDE_ANTHROPIC_VERSION = '2023-06-01';
 
 export const isClaudeProtocol = (protocol?: DialogueApiProtocol): boolean => protocol === 'claude';
 
-/** `/v1/messages`（Claude 原生）或 `/chat/completions`（OpenAI 兼容，现状）。 */
-export const buildChatEndpointUrl = (baseUrl: string, protocol?: DialogueApiProtocol): string =>
-    isClaudeProtocol(protocol) ? `${baseUrl}/v1/messages` : `${baseUrl}/chat/completions`;
+/**
+ * `/v1/messages`（Claude 原生）或 `/chat/completions`（OpenAI 兼容，现状）。
+ *
+ * 用户填的 baseUrl 跟 OpenAI 兼容站的惯例一样，通常已经带了 `/v1`
+ * （如 `https://xxx.com/v1`），OpenAI 协议那边一直是直接拼 `/chat/completions`
+ * 不会重复。Claude 协议如果无条件拼 `/v1/messages`，baseUrl 已带 `/v1` 时就会
+ * 变成 `.../v1/v1/messages`——这个多出来的 `/v1` 会被中转站当成未知路径，
+ * 直接拒绝（表现为一个跟 key 完全无关的 401）。所以这里先探一下结尾是不是
+ * 已经是 `/v1`，是就只补 `/messages`，不是才整段补上。
+ */
+export const buildChatEndpointUrl = (baseUrl: string, protocol?: DialogueApiProtocol): string => {
+    if (!isClaudeProtocol(protocol)) return `${baseUrl}/chat/completions`;
+    return /\/v1\/?$/.test(baseUrl) ? `${baseUrl.replace(/\/+$/, '')}/messages` : `${baseUrl}/v1/messages`;
+};
 
 /** Claude 原生认证走 x-api-key + anthropic-version，不是 Authorization: Bearer。 */
 export const buildChatHeaders = (apiKey: string, protocol?: DialogueApiProtocol): Record<string, string> =>
