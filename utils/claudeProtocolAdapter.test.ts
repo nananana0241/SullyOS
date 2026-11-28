@@ -31,13 +31,22 @@ describe('buildChatEndpointUrl / buildChatHeaders', () => {
         });
     });
 
-    it('claude 走 /v1/messages + x-api-key', () => {
+    it('claude + baseUrl 不带 /v1 → 补上完整 /v1/messages', () => {
         expect(buildChatEndpointUrl('https://api.example.com', 'claude')).toBe('https://api.example.com/v1/messages');
         expect(buildChatHeaders('sk-abc', 'claude')).toEqual({
             'Content-Type': 'application/json',
             'x-api-key': 'sk-abc',
             'anthropic-version': '2023-06-01',
         });
+    });
+
+    it('claude + baseUrl 已经带 /v1（OpenAI 兼容站常见填法）→ 不重复拼 /v1，只补 /messages', () => {
+        // 回归用例：之前无条件拼 `${baseUrl}/v1/messages` 会在这种填法下
+        // 产出 `https://liangxinapi.sbs/v1/v1/messages`，中转站把多出来的
+        // /v1 当未知路径直接 401（跟 key/额度完全无关，用户切回 OpenAI 协议
+        // 又能用，排查时很容易误判成账号问题）。
+        expect(buildChatEndpointUrl('https://liangxinapi.sbs/v1', 'claude')).toBe('https://liangxinapi.sbs/v1/messages');
+        expect(buildChatEndpointUrl('https://liangxinapi.sbs/v1/', 'claude')).toBe('https://liangxinapi.sbs/v1/messages');
     });
 });
 
