@@ -214,15 +214,40 @@ export const RealtimeContextManager = {
 
         const job = (async (): Promise<NewsItem[]> => {
             console.log(`%c[hot_news] 触发今日${label}拉取…`, 'color:#2563eb;font-weight:bold');
-            const items = await RealtimeContextManager.fetchHotNews(platforms);
+            let items = await RealtimeContextManager.fetchHotNews(platforms);
+            let sourceTag: 'hot_news' | 'brave' | 'hackernews' | null = items.length > 0 ? 'hot_news' : null;
+
+            // hot_news 主源拉空（多半是 CORS / 网络被挡）→ 跟 fetchNews 一样，
+            // 依次回落 Brave（需 config.newsApiKey）→ Hacker News。
+            // 之前这里没有这两层回落，用户在「设置」里配了 Brave key 也只对聊天
+            // 读取生效，热点日报 App 这个展示页面会一直只看 hot_news 一条路、
+            // 失败了就直接退回旧快照，白配了密钥。
+            if (items.length === 0 && config.newsApiKey) {
+                items = await RealtimeContextManager.fetchBraveNews(config.newsApiKey);
+                if (items.length > 0) {
+                    console.log(`%c[hot_news] ${label}回落 = Brave（${items.length} 条）`, 'color:#d97706;font-weight:bold');
+                    sourceTag = 'brave';
+                }
+            }
+            if (items.length === 0) {
+                items = await RealtimeContextManager.fetchBackupNews();
+                if (items.length > 0) {
+                    console.log(`%c[hot_news] ${label}回落 = Hacker News（${items.length} 条，英文）`, 'color:#dc2626;font-weight:bold');
+                    sourceTag = 'hackernews';
+                }
+            }
+
             if (items.length > 0) {
                 try {
+                    // 回落源（非 hot_news）换了一批平台不对等的数据，存进快照时
+                    // platforms 仍记录用户配置的那组——下次命中快照判定用的是
+                    // sameHotNewsPlatforms，不受影响；sourceTag 只用于日志，不入库。
                     await DB.saveHotNewsSnapshot({ id, date, slot, slotLabel: label, items, platforms, fetchedAt: Date.now() });
                     DB.pruneHotNewsSnapshots(12).catch(() => {});
                 } catch { /* 存快照失败不影响返回 */ }
                 return items;
             }
-            // 拉取失败 → 退回最近一次快照（不写本时段，下条消息会再试）
+            // 三层全部拉空 → 退回最近一次快照（不写本时段，下条消息会再试）
             try {
                 const latest = await DB.getLatestHotNewsSnapshot();
                 if (latest && latest.items?.length > 0) {
