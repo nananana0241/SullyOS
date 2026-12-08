@@ -18,7 +18,6 @@ import {
     HandbookPage, HandbookFragment, HandbookLayout, LayoutPlacement, LayoutRole,
 } from '../types';
 import { DB } from './db';
-import { loadCharacterContextMessages } from './chatContextRange';
 import { safeResponseJson, extractJson } from './safeApi';
 import { ContextBuilder } from './context';
 import { getLocalDayRange } from './localDate';
@@ -548,29 +547,7 @@ export async function generateLifestreamPage(
     const characterContextInput = { char, user: userProfile, includeDetailedMemories: true };
 
 
-    // ─── 1b. ta 实际怎么说话 — buildCoreContext 没的,得自己补 ──
-    // 这是"像不像 ta"最关键的输入: prompt 描述规则,样本展示语气
-    let speechSamples: string[] = [];
-    try {
-        const all = await loadCharacterContextMessages(char);
-        const charMsgs = all.filter(m =>
-            m.role === 'assistant'
-            && typeof m.content === 'string'
-            && m.content.length > 4
-            && m.content.length < 600
-            && !(m.content.trim().startsWith('{') && m.content.trim().endsWith('}'))
-        );
-        // 在可见范围内均匀抽 30 条语气样本
-        if (charMsgs.length <= 30) {
-            speechSamples = charMsgs.map(m => m.content.slice(0, 200));
-        } else {
-            const step = charMsgs.length / 30;
-            for (let i = 0; i < 30; i++) {
-                const idx = Math.floor(i * step);
-                speechSamples.push(charMsgs[idx].content.slice(0, 200));
-            }
-        }
-    } catch { /* 无所谓 */ }
+    // ─── 1b. 说话样本抽取/模仿指令已移除 (用户要求: 会被中转站内容审查当成"复制模型输出"拦截) ──
 
     // ─── 2. 当日 schedule slots ──
     let scheduleBlock = '';
@@ -605,9 +582,7 @@ export async function generateLifestreamPage(
         : `${Math.max(1, composition.defaultTotal - 1)} ~ ${composition.defaultTotal + 1}`;
 
     // ─── 4. 组装 prompt ──────────
-    const speechBlock = speechSamples.length > 0
-        ? `\n【⚠️ ta 平时怎么说话 — 这是"像不像 ta"最关键的输入,严格模仿这个语气、用词、句式、节奏、口头禅、标点习惯】\n${speechSamples.map((s, i) => `[${i + 1}] ${s}`).join('\n')}\n`
-        : '';
+    const speechBlock = '';
 
     const W = canvasPixelHint?.width ?? 360;
     const H = canvasPixelHint?.height ?? 720;
