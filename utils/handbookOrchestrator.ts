@@ -25,7 +25,6 @@ import {
     LayoutTemplate, SlotDef, SlotRole, SlotPayload,
 } from '../types';
 import { DB } from './db';
-import { loadCharacterContextMessages } from './chatContextRange';
 import { safeResponseJson, extractJson } from './safeApi';
 import { ContextBuilder, type CharacterContextInput } from './context';
 import { LAYOUT_TEMPLATES, pickTemplate } from './handbookLayouts';
@@ -386,33 +385,12 @@ async function fillCharTurn(
     const dow = dayOfWeekZh(date);
 
 
-    // 抽 ta 平时怎么说话的样本
-    let speechSamples: string[] = [];
-    try {
-        const all = await loadCharacterContextMessages(char);
-        const charMsgs = all.filter((m: any) =>
-            m.role === 'assistant'
-            && typeof m.content === 'string'
-            && m.content.length > 4
-            && m.content.length < 400
-            && !(m.content.trim().startsWith('{') && m.content.trim().endsWith('}'))
-        );
-        if (charMsgs.length <= 25) {
-            speechSamples = charMsgs.map((m: any) => m.content.slice(0, 180));
-        } else {
-            const step = charMsgs.length / 25;
-            for (let i = 0; i < 25; i++) {
-                speechSamples.push(charMsgs[Math.floor(i * step)].content.slice(0, 180));
-            }
-        }
-    } catch {}
+    // 说话样本抽取/模仿指令已移除 (用户要求: 会被中转站内容审查当成"复制模型输出"拦截)
 
     // 该 char 今天有没有跟 user 聊过 (有素材才允许写 sticky-reaction 引 user 的槽)
     const { lines: todayLines } = await todayChatLines(char, date, userName);
 
-    const speechBlock = speechSamples.length > 0
-        ? `\n【⚠️ ${char.name} 平时怎么说话 — 严格模仿语气/用词/句式/口头禅, 不像 ta 整组判废】\n${speechSamples.map((s, i) => `[${i + 1}] ${s}`).join('\n')}\n`
-        : '';
+    const speechBlock = '';
 
     const todayChatBlock = todayLines.length > 0
         ? `\n【今天 ${char.name} 跟 ${userName} 的对话片段 — 仅供参考, 是 *今天* 真实发生的】\n${todayLines.slice(-25).join('\n')}\n`
