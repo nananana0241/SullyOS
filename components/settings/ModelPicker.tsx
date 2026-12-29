@@ -1,5 +1,9 @@
+import { ApiInput } from './ApiInput';
 import React, { useMemo, useState } from 'react';
 import { buildModelPickerView } from '../../utils/modelPickerView';
+import { disableCredentialAutofill } from '../../utils/credentialAutofill';
+import { FIELD_CLASS } from '../os/fieldStyles';
+import SearchField from '../os/SearchField';
 
 export default function ModelPicker({ availableModels, localModel, setLocalModel, confirmModelPicker }: {
  availableModels: string[]; localModel: string; setLocalModel: (model: string) => void; confirmModelPicker: (model: string) => void;
@@ -12,44 +16,36 @@ export default function ModelPicker({ availableModels, localModel, setLocalModel
             return (
                 <div className="space-y-3 p-1">
                     <div className="flex gap-2">
-                        <input
+                        <ApiInput
                             type="text"
+                            aria-label="手动输入模型名称"
                             value={localModel}
                             onChange={(e) => setLocalModel(e.target.value)}
                             placeholder="手动输入模型名称..."
-                            className="min-w-0 flex-1 bg-white/50 border border-slate-200/60 rounded-xl px-4 py-2.5 text-sm font-mono focus:outline-primary focus:bg-white transition-all"
+                            className={`${FIELD_CLASS} min-w-0 flex-1 font-mono`}
                         />
                         <button
                             onClick={() => confirmModelPicker(localModel)}
-                            className="px-4 py-2.5 bg-primary text-white text-sm font-bold rounded-xl active:scale-95 transition-all"
+                            className="shrink-0 min-h-[44px] px-4 bg-primary-fill text-on-primary hover:bg-primary-fill-focus text-sm font-bold rounded-2xl active:scale-95 transition-all"
                         >
                             确定
                         </button>
                     </div>
                     {availableModels.length > 0 && (
-                        <div className="relative">
-                            <input
-                                type="text"
-                                value={modelFilter}
-                                onChange={(e) => setModelFilter(e.target.value)}
-                                placeholder={`🔍 搜索 ${availableModels.length} 个模型...`}
-                                className="w-full bg-slate-50 border border-slate-200/60 rounded-xl px-4 py-2 text-xs focus:outline-primary focus:bg-white transition-all"
-                            />
-                            {modelFilter && (
-                                <button
-                                    onClick={() => setModelFilter('')}
-                                    className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 text-xs px-2"
-                                >
-                                    ×
-                                </button>
-                            )}
-                        </div>
+                        <SearchField
+                            rejectAutofill
+                            {...disableCredentialAutofill} autoCorrect="off" autoCapitalize="none" spellCheck={false}
+                            aria-label="搜索模型"
+                            value={modelFilter}
+                            onChange={setModelFilter}
+                            placeholder={`搜索 ${availableModels.length} 个模型`}
+                        />
                     )}
                     {commonPrefix && (
-                        <div className="text-[10px] text-slate-400 px-1 flex items-center gap-1 flex-wrap">
+                        <div className="text-xs text-slate-500 px-1 flex items-center gap-1 flex-wrap">
                             <span>共同前缀:</span>
                             <code className="font-mono bg-slate-100 text-slate-500 px-1.5 py-0.5 rounded break-all">{commonPrefix}</code>
-                            <span className="text-slate-300">(下方已弱化显示)</span>
+                            <span className="text-slate-500">(下方已弱化显示)</span>
                         </div>
                     )}
                     <div className="max-h-[40vh] overflow-y-auto no-scrollbar space-y-2">
@@ -61,11 +57,11 @@ export default function ModelPicker({ availableModels, localModel, setLocalModel
                                     key={m}
                                     onClick={() => confirmModelPicker(m)}
                                     title={m}
-                                    className={`w-full text-left px-4 py-3 rounded-xl text-sm font-mono flex justify-between items-start gap-2 ${selected ? 'bg-primary/10 text-primary font-bold ring-1 ring-primary/20' : 'bg-slate-50 text-slate-600 hover:bg-slate-100'}`}
+                                    className={`w-full text-left px-4 py-3 rounded-xl text-sm font-mono flex justify-between items-start gap-2 ${selected ? 'bg-primary/10 text-primary-text font-bold ring-1 ring-primary/20' : 'bg-slate-50 text-slate-600 hover:bg-slate-100'}`}
                                 >
                                     <span className="break-all min-w-0 flex-1 leading-relaxed">
                                         {commonPrefix && suffix !== m && (
-                                            <span className={selected ? 'text-primary/40 font-normal' : 'text-slate-400 font-normal'}>{commonPrefix}</span>
+                                            <span className={selected ? 'text-primary-text opacity-60 font-normal' : 'text-slate-400 font-normal'}>{commonPrefix}</span>
                                         )}
                                         <span>{suffix}</span>
                                     </span>
@@ -73,10 +69,10 @@ export default function ModelPicker({ availableModels, localModel, setLocalModel
                                 </button>
                             );
                         }) : (
-                            <div className="text-center text-slate-400 py-8 text-xs">
+                            <div className="text-center text-slate-500 py-8 text-xs">
                                 {availableModels.length === 0
                                     ? '列表为空，可手动输入或点击"刷新模型列表"拉取'
-                                    : `没有匹配 "${modelFilter}" 的模型`}
+                                    : '未找到匹配的模型'}
                             </div>
                         )}
                     </div>

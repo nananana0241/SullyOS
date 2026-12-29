@@ -1,6 +1,7 @@
+import { splitInlineThinking } from './assistantThinking';
 import type {HomeScene} from '../apps/room3d/types';
 
-export interface HomeReply {text:string;actionId?:string;actionIds?:string[]}
+export interface HomeReply {text:string;silent?:boolean;actionId?:string;actionIds?:string[]}
 
 // Only remove trailing commas outside strings. Never rewrite spoken content.
 function decode(source:string):unknown {
@@ -16,7 +17,7 @@ function decode(source:string):unknown {
 }
 
 export function parseHomeReply(raw:string,scene:HomeScene,onAction?:(info:{requested:string|number|null;selected:string|null})=>void):HomeReply {
- const text=raw.replace(/<think\b[^>]*>[\s\S]*?(?:<\/think\s*>|$)/gi,'').trim();
+ const text=splitInlineThinking(raw).content.trim();
  if(!text)throw Error('回复为空，请重试');
  const body=text.replace(/^```(?:json)?\s*/i,'').replace(/\s*```$/,'').trim();
  let value:any;
@@ -31,11 +32,12 @@ export function parseHomeReply(raw:string,scene:HomeScene,onAction?:(info:{reque
   }
   if(objects.length===1&&start<0){try{value=decode(objects[0]);}catch{/* Reject malformed structured output below. */}}
   if(value===undefined){
-   if(objects.length||start>=0||/^[\[{]|```|["'](?:text|actionId)["']\s*:/.test(body))throw Error('回复没有完整生成，请重试');
+   if(objects.length||start>=0||/^[\[{]|```|["'](?:text|actionId)["']\s*:/.test(body))throw Error('回复未完整生成，请重试');
    onAction?.({requested:null,selected:null});
    return {text:body.slice(0,8000)};
   }
  }
+ if(value?.silent===true&&value.text===''&&Array.isArray(value.actionIds)&&!value.actionIds.length&&(scene.participants?.filter(p=>p.id!=='user').length||0)>1)return {text:'',silent:true,actionIds:[]};
  if(!value||Array.isArray(value)||typeof value.text!=='string'||!value.text.trim())throw Error('回复为空，请重试');
  const resolve=(input:unknown)=>{
   const id=typeof input==='string'?input.trim():input;
@@ -49,7 +51,7 @@ export function parseHomeReply(raw:string,scene:HomeScene,onAction?:(info:{reque
  if(Array.isArray(value.actionIds)){
   // A missing middle step must not silently turn into a different plan.
   if(value.actionIds.length>8)throw Error('动作计划过长，请重试');
-  const ids=value.actionIds.map(resolve);
+  const ids:(string|undefined)[]=value.actionIds.map(resolve);
   if(scene.present&&ids.some(id=>!id))throw Error('动作计划包含无效编号，请重试');
   return {text:value.text.trim().slice(0,8000),actionIds:ids.filter((id):id is string=>!!id)};
  }

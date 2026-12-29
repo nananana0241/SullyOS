@@ -1,9 +1,10 @@
-import { ensureActorAccounts, marketId, mutateFishingMarket, readFishingMarketState, type FishingMarketState } from './fishingMarket';
+import { currentFishingMarket, ensureActorAccounts, marketId, mutateFishingMarket, readFishingMarketState, readFishingMarketView, type FishingMarketState, type MarketActor } from './fishingMarket';
 import { drawSARModule, getSARModuleById as getDrawModule, isSARFreeDrawAvailable, readSARGachaState, SAR_GACHA_STORAGE_KEY, type SARModulePool } from './sarGacha';
 import { consumeSARModule, getSARModuleById, readSARModuleShopState, rollSARModuleOffers, SAR_MODULE_SHOP_STORAGE_KEY } from './sarModuleShop';
 import type { SARStorage } from './sarCommerceStorage';
 import { rememberSARCollections } from './sarCollectionJournal';
 import { quoteSARModulePrice } from './sarFamiliarity/discounts';
+import { freshFamiliarity } from './sarFamiliarity/storageTypes';
 
 export const SAR_EXTRA_DRAW_PRICE = 90;
 const user = { id: 'user', name: '我', kind: 'user' as const };
@@ -11,35 +12,64 @@ export const newSARPurchaseId = () => marketId('sar_purchase');
 
 // Old keys remain untouched as a migration source. Scratch writes never reach the user's store.
 const scratchStorage = (market: FishingMarketState, storage: SARStorage): SARStorage => {
-    if (market.sarCommerce && (!market.sarCommerce.gacha || !market.sarCommerce.moduleShop)) throw new Error('模块存档不完整，请先备份；本次没有扣款');
+    if (market.sarCommerce && (!market.sarCommerce.gacha || !market.sarCommerce.moduleShop)) throw new Error('模块存档不完整，请先备份；本次未扣款');
     const values = new Map<string, string>();
     for (const [key, field] of [[SAR_GACHA_STORAGE_KEY, 'gacha'], [SAR_MODULE_SHOP_STORAGE_KEY, 'moduleShop']] as const) {
         const embedded = market.sarCommerce?.[field];
         const raw = embedded ? JSON.stringify(embedded) : storage.getItem(key);
         if (raw) {
             try { const parsed=JSON.parse(raw);if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error(); }
-            catch { throw new Error('模块存档无法读取，请先备份；本次没有扣款'); }
+            catch { throw new Error('模块存档无法读取，请先备份；本次未扣款'); }
             values.set(key, raw);
         }
     }
     return { getItem: key => values.get(key) ?? null, setItem: (key, value) => { values.set(key, value); } };
 };
 
-const prepare = (market: FishingMarketState, storage: SARStorage, now: Date) => {
+const prepare = (market: FishingMarketState, storage: SARStorage, now: Date, actors: MarketActor[] = [user]) => {
     const scratch = scratchStorage(market, storage);
-    return rememberSARCollections({ ...ensureActorAccounts(market, [user]), sarCommerce: {
+    return rememberSARCollections({ ...ensureActorAccounts(market, actors), sarCommerce: {
         gacha: readSARGachaState(scratch), moduleShop: readSARModuleShopState(scratch, now),
     } });
 };
 const snapshot = (market: FishingMarketState) => ({ market, gacha: market.sarCommerce!.gacha, shop: market.sarCommerce!.moduleShop, balance: market.accounts.user });
 
 export const readSARCommerce = (storage: SARStorage = localStorage, now = new Date()) => snapshot(prepare(readFishingMarketState(storage), storage, now));
+// The shop, gacha and warehouse share these migrations. Compare just the small
+// normalized sections before deciding to open a write transaction on the whole save.
+async function openCommerce(storage: SARStorage, actors: MarketActor[], hasSavedTitle: boolean, now?: Date) {
+    if (typeof localStorage !== 'undefined' && storage === localStorage) {
+        const current = await currentFishingMarket(actors);
+        if (current?.sarCommerce && (!hasSavedTitle || current.sarFamiliarity?.unlocks.includes('titles'))) {
+            const next = prepare(current, storage, now ?? new Date(), actors);
+            if (JSON.stringify(next.sarCommerce) === JSON.stringify(current.sarCommerce)
+                && JSON.stringify(next.sarCollection) === JSON.stringify(current.sarCollection)) return next;
+        }
+    }
+    return mutateFishingMarket(current => {
+        const next = prepare(current, storage, now ?? new Date(), actors);
+        if (!hasSavedTitle || next.sarFamiliarity?.unlocks.includes('titles')) return next;
+        const familiarity = next.sarFamiliarity || freshFamiliarity();
+        return { ...next, sarFamiliarity: { ...familiarity, unlocks: [...familiarity.unlocks, 'titles'] } };
+    }, storage);
+}
+
 export const ensureSARCommerce = async (storage: SARStorage = localStorage, now = new Date()) =>
-    snapshot(await mutateFishingMarket(market => prepare(market, storage, now), storage));
+    snapshot(await openCommerce(storage, [user], false, now));
+
+/** Commit legacy inventory, every wallet and any pre-existing title unlock together. */
+export const ensureSARWarehouse = (actors: MarketActor[], hasSavedTitle: boolean, storage: SARStorage = localStorage) =>
+    openCommerce(storage, actors, hasSavedTitle);
+
+/** External changes may include a restored legacy save. Normalize for display without writing it back. */
+export const readSARWarehouseView = (actors: MarketActor[]) =>
+    prepare(readFishingMarketView(), localStorage, new Date(), actors);
+
+export const readSARCommerceView = () => snapshot(readSARWarehouseView([user]));
 
 const validateQuote = (cost: number, maxCost: number, balance: number) => {
-    if (!Number.isSafeInteger(maxCost) || maxCost < 0 || cost > maxCost) throw new Error('价格或免费次数已变化，请确认页面上的金额后再试');
-    if (balance < cost) throw new Error(`鳞币不足，还差 ${cost - balance} 鳞币`);
+    if (!Number.isSafeInteger(maxCost) || maxCost < 0 || cost > maxCost) throw new Error('价格或免费次数已变化，请确认页面上的金额后重试');
+    if (balance < cost) throw new Error(`鳞币不足，尚缺 ${cost - balance} 鳞币`);
 };
 type PaymentOptions = { requestId: string; maxCost: number; storage?: SARStorage; now?: Date; random?: () => number };
 const previousReceipt = (market: FishingMarketState, requestId: string) => {
@@ -63,7 +93,7 @@ export const drawSARModuleWithPayment = async (pool: SARModulePool, options: Pay
         validateQuote(cost, options.maxCost, next.accounts.user);
         const scratch = scratchStorage(next, storage);
         const drawn = drawSARModule(pool, scratch, now, options.random || Math.random, cost > 0);
-        if (!drawn.ok) throw new Error('免费次数已变化，请刷新后再试');
+        if (!drawn.ok) throw new Error('免费次数已变化，请刷新后重试');
         return { ...next, accounts: { ...next.accounts, user: next.accounts.user - cost },
             sarCommerce: { ...next.sarCommerce, gacha: drawn.state },
             ledger: [...next.ledger, { id: options.requestId, at: now.getTime(), text: `我${cost ? `支付 ${cost} 鳞币` : '使用今日免费机会'}抽到「${drawn.module.title}」。`, participants: ['user'], deliveredTo: [],

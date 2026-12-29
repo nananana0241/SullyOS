@@ -6,7 +6,7 @@ import Settings from '../apps/Settings';
 import type { APIConfig } from '../types';
 
 vi.mock('../context/OSContext', () => ({ useOS: () => context }));
-vi.mock('../components/os/Modal', () => ({ default: () => null }));
+vi.mock('../components/os/Modal', () => ({ MODAL_PRIMARY_BUTTON_CLASS: '', MODAL_DANGER_BUTTON_CLASS: '', MODAL_SECONDARY_BUTTON_CLASS: '', default: () => null }));
 vi.mock('../components/settings/VersionInfo', () => ({ default: () => null }));
 vi.mock('../components/settings/StorageUsagePanel', () => ({ default: () => null }));
 vi.mock('../components/settings/ActiveMsgGlobalSettingsModal', () => ({ default: () => null }));
@@ -18,10 +18,12 @@ vi.mock('./avatarModelBackup', () => ({ getAvatarModelBackupInventory: async () 
 let context: any;
 let saved: APIConfig;
 const container = document.createElement('div');
+document.body.append(container); // 挂进文档才能聚焦输入框
 const root = createRoot(container);
 function Harness() {
     const [apiConfig, setApiConfig] = useState(saved);
     context = {
+        isDataLoaded: true,
         apiConfig, updateApiConfig: (patch: Partial<APIConfig>) => {
             saved = { ...saved, ...patch };
             localStorage.setItem('os_api_config', JSON.stringify(saved));
@@ -34,10 +36,13 @@ function Harness() {
     return createElement(Settings);
 }
 function visionSection() {
-    return Array.from(container.querySelectorAll('section')).find(section => section.querySelector('h2')?.textContent === '识图 API')!;
+    return Array.from(container.querySelectorAll('section')).find(section => section.querySelector('h2')?.textContent === 'API 配置')!;
 }
 async function openVision() {
-    await act(async () => { visionSection().querySelector('button')!.click(); });
+    // 识图是「API 配置」卡片里的一个页签；卡片可能已被首次引导展开
+    if (!visionSection().querySelector('[role="tab"]')) await act(async () => { visionSection().querySelector('button')!.click(); });
+    const tab = Array.from(visionSection().querySelectorAll<HTMLButtonElement>('[role="tab"]')).find(node => node.textContent?.startsWith('识图'))!;
+    await act(async () => { tab.click(); });
 }
 afterEach(async () => { await act(async () => { root.render(null); }); vi.restoreAllMocks(); });
 
@@ -51,6 +56,8 @@ describe('识图设置开关', () => {
         expect(visionSection().textContent).toContain('未接入');
         const urlInput = visionSection().querySelector<HTMLInputElement>('input[type="text"]')!;
         await act(async () => {
+            // ApiInput 只接受聚焦状态下的输入（挡浏览器自动填充），先像用户一样点进输入框
+            urlInput.focus();
             Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(urlInput, 'https://draft.test/v1');
             urlInput.dispatchEvent(new Event('input', { bubbles: true }));
         });

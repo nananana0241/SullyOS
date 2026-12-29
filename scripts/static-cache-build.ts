@@ -6,7 +6,7 @@ import type { Plugin, ResolvedConfig, Rollup } from 'vite';
 import type { StaticManifest } from '../worker/staticCache';
 import { workerBundleOptions } from './worker-bundle-options.mjs';
 
-const resourceFile = (path: string) => /\.(?:html|js|css|json|webmanifest|png|jpe?g|webp|gif|svg|ico|woff2?|ttf|otf|wasm|task|glb|gltf|vrm|moc3|mp3|ogg|wav)$/i.test(path)
+const resourceFile = (path: string) => /\.(?:html|js|css|json|webmanifest|png|jpe?g|webp|gif|svg|ico|woff2?|ttf|otf|wasm|task|glb|gltf|vrm|moc3|mp3|ogg|wav|bcmap)$/i.test(path)
   && !/^(?:sw-keep-alive\.js|sullyos-update\.json|amsg-|instant-worker)/.test(path);
 
 export interface Release { buildId: string; appVersion: string }
@@ -32,7 +32,17 @@ export function makeStaticManifest(release: Release, files: Map<string, Buffer>,
   return { ...release, entries, shell: [...shell].filter(path => known.has(path)) };
 }
 
-/** Only the OS entry and recovery settings belong to the offline shell. */
+/**
+ * 入口之外要离线可用的按需分包（按 Rollup 的分包名）。设置是离线恢复入口；
+ * 其余是从首屏拆出去、但启动时可能马上要用的：特殊主题桌面、启动公告、
+ * canary 更新日志、协议正文（首次启动确认页和设置「关于」都会打开）。
+ */
+export const OFFLINE_SHELL_CHUNKS = [
+  'Settings', 'MobileGameHome', 'TamagotchiHome', 'UpdateNotificationEvent', 'CanaryChangelog',
+  'privacy-policy', 'user-agreement',
+];
+
+/** Only the OS entry and the chunks above belong to the offline shell. */
 export function collectShellChunks(bundle: Rollup.OutputBundle): string[] {
   const core = new Set<string>();
   const visit = (path: string) => {
@@ -48,7 +58,7 @@ export function collectShellChunks(bundle: Rollup.OutputBundle): string[] {
     }
   };
   for (const item of Object.values(bundle)) {
-    if (item.type === 'chunk' && ((item.isEntry && item.name === 'main') || ['Launcher', 'Settings'].includes(item.name))) visit(item.fileName);
+    if (item.type === 'chunk' && ((item.isEntry && item.name === 'main') || OFFLINE_SHELL_CHUNKS.includes(item.name))) visit(item.fileName);
   }
   return [...core];
 }

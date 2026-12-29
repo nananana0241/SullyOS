@@ -10,7 +10,9 @@
  * Skills Server: https://github.com/autoclaw-cc/xiaohongshu-skills
  */
 
-import { classifyFetchFailure, parseTargetUrl } from './networkFailureDiagnosis';
+import { classifyFetchFailure, parseTargetUrl, summarizeHtmlErrorBody } from './networkFailureDiagnosis';
+import { formatUnknownError } from './errorSelfCheck';
+import { buildXhsNoteLink } from './xhsNoteLink';
 
 export interface McpToolResult {
     success: boolean;
@@ -226,13 +228,22 @@ const bridgePost = async (
         }
 
         if (!resp.ok) {
-            const errData = await resp.json().catch(() => ({}));
-            return { success: false, error: errData.error || `HTTP ${resp.status}` };
+            const rawErr = await resp.text().catch(() => '');
+            let errMsg = '';
+            try {
+                const errData = rawErr ? JSON.parse(rawErr) : {};
+                errMsg = formatUnknownError(errData, '');
+            } catch {
+                errMsg = /^\s*<(?:!doctype|html|head|body)\b/i.test(rawErr)
+                    ? summarizeHtmlErrorBody(rawErr).headline
+                    : rawErr.trim().slice(0, 200);
+            }
+            return { success: false, error: errMsg || `HTTP ${resp.status}` };
         }
 
         let data = await resp.json();
         if (data.error) {
-            return { success: false, error: data.error };
+            return { success: false, error: formatUnknownError(data.error, '小红书接口报错') };
         }
         const detectedPlatform = data?.platform || data?.data?.platform;
         if (detectedPlatform === 'xhs' || detectedPlatform === 'rednote') {
@@ -244,7 +255,7 @@ const bridgePost = async (
         return { success: true, data };
     } catch (e: any) {
         signal?.throwIfAborted();
-        return { success: false, error: e.message };
+        return { success: false, error: formatUnknownError(e, '小红书请求失败') };
     }
 };
 
@@ -339,6 +350,15 @@ const mcpParseSseResponse = (text: string): McpJsonRpcResponse | null => {
     return null;
 };
 
+const summarizeXhsMcpBody = (txt: string, maxLen: number): string => {
+    const trimmed = (txt || '').trim();
+    if (!trimmed) return '';
+    if (/^\s*<(?:!doctype|html|head|body)\b/i.test(trimmed)) {
+        return summarizeHtmlErrorBody(trimmed).headline.slice(0, maxLen);
+    }
+    return trimmed.slice(0, maxLen);
+};
+
 const mcpParseResponse = (text: string, contentType: string): McpJsonRpcResponse => {
     if (contentType.includes('text/event-stream') || text.trimStart().startsWith('event:') || text.trimStart().startsWith('data:')) {
         const parsed = mcpParseSseResponse(text);
@@ -347,7 +367,7 @@ const mcpParseResponse = (text: string, contentType: string): McpJsonRpcResponse
     try { return JSON.parse(text); } catch {
         const match = text.match(/\{[\s\S]*\}/);
         if (match) { try { return JSON.parse(match[0]); } catch { /* fall through */ } }
-        throw new Error(`MCP: 无法解析响应: ${text.slice(0, 300)}`);
+        throw new Error(`MCP: 无法解析响应: ${summarizeXhsMcpBody(text, 300)}`);
     }
 };
 
@@ -370,7 +390,7 @@ const mcpPost = async (
     if (resp.status === 202) return { response: null, sessionId };
     if (!resp.ok) {
         const errText = await resp.text().catch(() => '');
-        throw new Error(`MCP HTTP ${resp.status}: ${errText.slice(0, 200)}`);
+        throw new Error(`MCP HTTP ${resp.status}: ${summarizeXhsMcpBody(errText, 200)}`);
     }
     if (!expectResponse) return { response: null, sessionId };
 
@@ -388,7 +408,7 @@ const mcpInitialize = async (serverUrl: string, signal?: AbortSignal): Promise<v
     });
     const { response, sessionId } = await mcpPost(serverUrl, initReq, undefined, signal);
     if (sessionId) mcpSessionId = sessionId;
-    if (response?.error) throw new Error(`MCP Initialize failed: ${response.error.message}`);
+    if (response?.error) throw new Error(`MCP Initialize failed: ${formatUnknownError(response.error, '未知错误')}`);
 
     if (!mcpSessionId) {
         console.warn(
@@ -456,14 +476,16 @@ const mcpCallTool = async (serverUrl: string, toolName: string, args: Record<str
         const resp = await fetch(serverUrl, { signal, method: 'POST', headers, body: JSON.stringify(body) });
         if (!resp.ok) {
             const errText = await resp.text().catch(() => '');
-            return { success: false, error: `MCP HTTP ${resp.status}: ${errText.slice(0, 200)}` };
+            return { success: false, error: `MCP HTTP ${resp.status}: ${summarizeXhsMcpBody(errText, 200)}` };
         }
 
         const contentType = resp.headers.get('content-type') || '';
         const text = await resp.text();
         const parsed = mcpParseResponse(text, contentType);
 
-        if (parsed.error) return { success: false, error: `MCP Error [${parsed.error.code}]: ${parsed.error.message}` };
+        if (parsed.error) {
+            return { success: false, error: `MCP Error: ${formatUnknownError(parsed.error, '未知错误')}` };
+        }
 
         const result = parsed.result;
         if (result?.content) {
@@ -562,17 +584,17 @@ const describeXhsConnectFailure = (e: any, serverUrl: string): string => {
     const kind = classifyFetchFailure({ url: serverUrl, error: e });
     switch (kind) {
         case 'timeout':
-            return `连接 ${host} 超时（10 秒一个字节都没回）。连接是挂住不返回、不是被拒——多半是该域名没走代理走了直连，或代理节点到上游是黑洞。优先换个梯子节点、或把这个域名显式加进代理规则。`;
+            return `连接 ${host} 超时（10 秒内未收到任何数据）。连接未返回，但并非被拒绝，很可能是该域名未走代理而使用了直连，或代理节点无法到达上游。建议优先更换网络代理工具的节点，或将该域名加入代理规则。`;
         case 'aborted':
-            return '连接被取消（页面切走了或手动停止）。';
+            return '连接已取消（离开页面或手动停止）。';
         case 'offline':
-            return '当前处于离线状态，请检查网络或梯子是否掉线。';
+            return '当前处于离线状态，请检查网络或网络代理工具是否已断开。';
         case 'mixed-content':
-            return `SullyOS 跑在 https 上，不能连 http 地址（${host}）。请把服务地址改成 https://，或用本地 http 打开 SullyOS。`;
+            return `SullyOS 在 https 下运行，无法连接 http 地址（${host}）。请将服务地址改为 https://，或通过本地 http 打开 SullyOS。`;
         case 'bad-url':
-            return `服务器地址不是合法 URL：${serverUrl}。检查有没有漏掉 https://、多了空格或用了中文标点。`;
+            return `服务器地址不是合法 URL：${serverUrl}。请检查是否缺少 https://、包含多余空格或中文标点。`;
         case 'blocked':
-            return `连不上 ${host}：浏览器在拿到响应前就失败了。常见原因——梯子/代理拦了这个域名、DNS 解析不到、浏览器扩展（广告拦截/隐私盾）屏蔽了，或对方正返回限流/人机验证页。可在新标签页直接打开 ${serverUrl.replace(/\/+$/, '')}/health 验证；详细旁证见「系统调试终端」。`;
+            return `无法连接 ${host}：浏览器在收到响应前已失败。常见原因：网络代理工具拦截了该域名、DNS 无法解析、浏览器扩展（广告拦截/隐私盾）屏蔽，或对方返回了限流/人机验证页。可在新标签页直接打开 ${serverUrl.replace(/\/+$/, '')}/health 验证；详细信息见「系统调试终端」。`;
         default:
             return e?.message || '连接失败';
     }
@@ -713,9 +735,14 @@ export const XhsMcpClient = {
         sort_by?: string; note_type?: string; publish_time?: string; search_scope?: string; location?: string;
     }, signal?: AbortSignal): Promise<McpToolResult> => {
         signal?.throwIfAborted();
-        return detectMode(serverUrl) === 'bridge'
+        const result = await (detectMode(serverUrl) === 'bridge'
             ? bridgePost(serverUrl, 'search', { keyword, ...options }, signal)
-            : mcpCallTool(serverUrl, 'search', { keyword }, signal);
+            : mcpCallTool(serverUrl, 'search', { keyword }, signal));
+        if (result.success) for (const note of extractNotesFromMcpData(result.data)) {
+            if (note && typeof note === 'object' && !note.xsecSource && !note.xsec_source
+                && !note.url && !note.note_url && !note.shareUrl && !note.share_url) note.xsecSource = 'pc_search';
+        }
+        return result;
     },
 
     getRecommend: async (serverUrl: string, signal?: AbortSignal): Promise<McpToolResult> => {
@@ -1013,6 +1040,9 @@ export const normalizeNote = (n: any): {
     commentCount: number;
     shareCount: number;
     xsecToken?: string;
+    xsecSource?: string;
+    url?: string;
+    platform?: 'xhs' | 'rednote';
     coverUrl?: string;
     type?: string;
 } => {
@@ -1030,8 +1060,14 @@ export const normalizeNote = (n: any): {
     const collectsRaw = n.collects ?? n.collected_count ?? interact.collected_count ?? interact.collectedCount ?? 0;
     const commentCountRaw = n.commentCount ?? n.comment_count ?? interact.comment_count ?? interact.commentCount ?? 0;
     const shareCountRaw = n.shareCount ?? n.share_count ?? interact.share_count ?? interact.shareCount ?? 0;
+    const noteId = n.noteId || n.note_id || n.id || card?.note_id || card?.noteId || '';
+    const platform = n.platform === 'rednote' || n.platform === 'xhs' ? n.platform : litePlatform === 'rednote' ? 'rednote' : 'xhs';
+    const xsecToken = n.xsecToken || n.xsec_token || card?.xsec_token || card?.xsecToken || undefined;
+    const xsecSource = n.xsecSource || n.xsec_source || card?.xsec_source || card?.xsecSource || undefined;
+    const url = buildXhsNoteLink({noteId, platform, xsecToken, xsecSource, url:n.url || n.note_url,
+        shareUrl:n.shareUrl || n.share_url || card?.share_url});
     return {
-        noteId: n.noteId || n.note_id || n.id || card?.note_id || card?.noteId || card?.noteId || '',
+        noteId,
         title: n.title || n.display_title || n.displayTitle || card?.display_title || card?.displayTitle || '',
         desc: (n.desc || n.description || n.content || card?.desc || card?.description || card?.title || '').slice(0, 500),
         author: n.author || n.nickname || n.user?.nickname || n.user?.name || card?.user?.nickname || card?.user?.name || '',
@@ -1040,7 +1076,7 @@ export const normalizeNote = (n: any): {
         collects: parseXhsCount(collectsRaw),
         commentCount: parseXhsCount(commentCountRaw),
         shareCount: parseXhsCount(shareCountRaw),
-        xsecToken: n.xsecToken || n.xsec_token || card?.xsec_token || card?.xsecToken || undefined,
+        xsecToken, xsecSource, url, platform,
         coverUrl,
         type: n.type || card?.type || undefined,
     };

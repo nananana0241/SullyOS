@@ -13,12 +13,19 @@ import {
     requestPersistentStorage,
     computeStorageBreakdown,
     formatBytes,
+    isUsageEstimateInflated,
     type StorageOverview,
     type StorageBreakdown,
     type BreakdownProgress,
 } from '../../utils/storageStats';
-import { optimizeResourceStorage, type OptimizeProgress, type OptimizeResult } from '../../utils/storageOptimize';
+import { optimizeReadMessage, optimizeResourceStorage, orphanGcOutcomeLabel, type OptimizeProgress, type OptimizeResult } from '../../utils/storageOptimize';
+import { isLargeValueReadError } from '../../utils/indexedDbRead';
 import { trackEvent } from '../../utils/analytics';
+import { IS_PACKAGED_APP } from '../../utils/iosPackage';
+import { HOST } from '../../utils/platformWording';
+import { isAutoBackupSupported, subscribeAutoBackup } from '../../utils/autoBackup';
+import { formatAutoBackupTime, readAutoBackupState } from '../../utils/autoBackupState';
+import { scanDuplicateChatVoices, mergeDuplicateChatVoices, type VoiceScan } from '../../utils/duplicateChatVoices';
 
 /**
  * 算好的结果放模块级缓存：SettingsSection 收起时会把子树整个卸载，
@@ -55,37 +62,65 @@ function scheduleMergeReload(): void {
 type PersistAttempt = 'none' | 'granted' | 'denied';
 
 /**
- * 把优化结果讲成人话。两笔账分开说：转格式是当场就省下的，合并重复要等下一次
- * 孤儿清理才真的把空间还回来（合并只改引用、不删图，见 utils/blobDedupe.ts）。
+ * 把优化结果讲成人话。三笔账分开说：清掉没人用的图片和转格式是当场就省下的，合并重复
+ * 多出来的那几份要等下一次点优化才清（合并只改引用、不删图，见 utils/storageOptimize.ts 文件头）。
  */
-function describeOptimizeResult(r: OptimizeResult): string {
+export function describeOptimizeResult(r: OptimizeResult): string {
     const parts: string[] = [];
+    if (r.orphansDeleted > 0) {
+        parts.push(`已清理 ${r.orphansDeleted} 张未使用的图片${r.orphanBytesFreed > 0 ? `，释放约 ${formatBytes(r.orphanBytesFreed)}` : ''}`);
+    }
     if (r.converted > 0) {
-        parts.push(`已把 ${r.converted} 张图片转为二进制存储，释放约 ${formatBytes(Math.max(0, r.bytesBefore - r.bytesAfter))}`);
+        parts.push(`已将 ${r.converted} 张旧格式图片转为省空间格式，释放约 ${formatBytes(Math.max(0, r.bytesBefore - r.bytesAfter))}`);
     }
     if (r.mergedDuplicates > 0) {
-        parts.push(`把 ${r.mergedDuplicates} 份重复的图片并成了一份，约 ${formatBytes(r.reclaimableBytes)} 会在下次清理时释放`);
+        parts.push(`已合并 ${r.mergedDuplicates} 份重复的图片，多余的约 ${formatBytes(r.reclaimableBytes)} 将在下次优化时清理`);
     }
     if (r.vectorsCompacted > 0) {
-        parts.push(`把 ${r.vectorsCompacted} 条记忆向量压成了紧凑格式`);
+        parts.push(`已将 ${r.vectorsCompacted} 条记忆索引转为紧凑格式`);
     }
-    const reloadNote = r.mergedDuplicates > 0 ? '页面即将刷新，让界面和备份都用上合并后的图片。' : '';
-    const vectorNote = r.vectorError ? `记忆向量这一步没做完：${r.vectorError}。再点一次可以接着压。` : '';
-    if (parts.length === 0) {
-        if (r.failed > 0) return `有 ${r.failed} 张图片转换失败（已保留原样），其余没有需要优化的。${vectorNote}`;
-        if (vectorNote) return `没有需要优化的图片。${vectorNote}`;
-        return r.scanUnavailable
-            ? '没有需要优化的图片。这次没能检查重复图片，换个环境再试试。'
-            : '没有需要优化的，存储已是最省形态。';
+    if (r.linksCompacted > 0) {
+        parts.push(`已整理 ${r.linksCompacted} 条记忆连接的小数精度，连接全部保留`);
     }
-    let text = `${parts.join('；')}。`;
-    if (r.failed > 0) text += `另有 ${r.failed} 张转换失败，已保留原样。`;
-    if (r.skippedGroups > 0) text += `有 ${r.skippedGroups} 组重复图片没有合并——它们被「换一张就会删掉旧图」的地方用着，并了会误删。`;
-    if (r.scanUnavailable) text += '这次没能检查重复图片，换个环境再试试。';
-    return text + vectorNote + reloadNote;
+    const reloadNote = r.mergedDuplicates > 0
+        ? '页面即将刷新，界面和备份将使用合并后的图片。'
+        : r.charactersUpdated > 0 ? '页面即将刷新，界面将使用转换后的角色图片。' : '';
+    // 清理没执行、或者一张没删却有一批判断不了的，都得说出来：这两种和「本来就没垃圾」长得一样。
+    const orphanNote = r.orphanGcSkipped
+        ? `未使用图片的清理未执行：${r.orphanGcSkipped}。`
+        : r.orphansDeleted === 0 && r.orphansUndecided > 0
+            ? `有 ${r.orphansUndecided} 张图片无法确认是否仍在使用，已全部保留。`
+            : '';
+    const vectorNote = orphanNote
+        + (r.vectorError ? `记忆数据压缩未完成：${r.vectorError}。再次点击可继续处理。` : '')
+        + (r.linkError ? `记忆连接整理未完成：${r.linkError}。再次点击可继续处理。` : '');
+    const readNote = r.unreadableRows > 0
+        ? `有 ${r.unreadableRows} 条本地记录重试后仍无法读取，已跳过相关处理。请保留应用数据，重新打开后重试。`
+        : '';
+    const scanNote = r.scanUnavailable ? '本次未能完成重复图片检查，已跳过合并。' : '';
+    const failureNote = r.failed > 0 ? `有 ${r.failed} 张图片转换失败，已保留原样。` : '';
+    const completed = parts.length ? `${parts.join('；')}。` : '';
+    return completed + failureNote + readNote + scanNote + vectorNote + reloadNote || '暂无可优化的内容。';
 }
 
-const StorageUsagePanel: React.FC = () => {
+/** 自动备份这一行：关着、还没成功过，或上次成功的时间。 */
+const AutoBackupStatusRow: React.FC = () => {
+    const [state, setState] = useState(readAutoBackupState);
+    useEffect(() => subscribeAutoBackup(() => setState(readAutoBackupState())), []);
+    const ok = state.enabled && state.lastSuccessAt > 0;
+    return (
+        <div className="border-t border-slate-100 py-3 flex items-center gap-1.5 min-w-0">
+            <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${ok ? 'bg-emerald-500' : 'bg-amber-500'}`} />
+            <span className="text-xs font-bold text-slate-600 shrink-0">自动备份</span>
+            <span className={`text-xs font-bold tabular-nums truncate ${ok ? 'text-emerald-700' : 'text-amber-700'}`}>
+                {!state.enabled ? '已关' : ok ? formatAutoBackupTime(state.lastSuccessAt) : '未备份'}
+            </span>
+        </div>
+    );
+};
+
+/** onManageFonts：「导入的字体」那一行的「管理」入口，由设置页传入（打开外观并滚到全局字体）；不传就不显示。 */
+const StorageUsagePanel: React.FC<{ onManageFonts?: () => void }> = ({ onManageFonts }) => {
     const [overview, setOverview] = useState<StorageOverview | null>(null);
     const [persisting, setPersisting] = useState(false);
     const [attempt, setAttempt] = useState<PersistAttempt>('none');
@@ -100,6 +135,9 @@ const StorageUsagePanel: React.FC = () => {
     const [optimizeProgress, setOptimizeProgress] = useState<OptimizeProgress | null>(null);
     const [optimizeResult, setOptimizeResult] = useState<OptimizeResult | null>(null);
     const [optimizeError, setOptimizeError] = useState<string | null>(null);
+    const [voiceScan, setVoiceScan] = useState<VoiceScan | null>(null);
+    const [voiceBusy, setVoiceBusy] = useState(false);
+    const [voiceStatus, setVoiceStatus] = useState('');
 
     const aliveRef = useRef(true);
     useEffect(() => {
@@ -150,7 +188,9 @@ const StorageUsagePanel: React.FC = () => {
             });
             // 排在面板存活判断之前：引用已经在库里合并了，内存里的旧令牌就得靠刷新换掉，
             // 这件事跟面板还在不在没关系。
-            if (result.mergedDuplicates > 0) scheduleMergeReload();
+            // 角色的图换成令牌也一样：内存里那份还是原图，下次保存角色会整份写回去。
+            if (result.mergedDuplicates > 0 || result.charactersUpdated > 0) scheduleMergeReload();
+            trackEvent('一键优化资源存储', { 孤儿清理: orphanGcOutcomeLabel(result) });
             if (!aliveRef.current) return;
             setOptimizeResult(result);
             // 用量和细分都变了：总量刷新，细分缓存作废（下次展开重算）
@@ -158,11 +198,48 @@ const StorageUsagePanel: React.FC = () => {
             setBreakdown(null);
             await refreshOverview();
         } catch (error) {
-            if (aliveRef.current) setOptimizeError(error instanceof Error ? error.message : String(error));
+            if (!aliveRef.current) return;
+            const retry = IS_PACKAGED_APP ? '请重新打开 App 后重试。' : '请关闭其他糯米机页面后重试。';
+            setOptimizeError(isLargeValueReadError(error)
+                ? `部分本机数据无法读取，优化已停止。${retry}如果仍然失败，请先前往「备份与恢复」尝试导出，请勿清理本机数据。`
+                : optimizeReadMessage(error));
         } finally {
             if (aliveRef.current) { setOptimizing(false); setOptimizeProgress(null); }
         }
     }, [optimizing, refreshOverview]);
+
+    const handleVoices = async (plan?: VoiceScan) => {
+        if (voiceBusy || optimizing) return;
+        const action = plan ? '合并' : '扫描';
+        setVoiceBusy(true);
+        setVoiceScan(null);
+        setVoiceStatus(`正在${action}…`);
+        const progress = (done: number, total: number) => {
+            if (aliveRef.current && done % 10 === 0) setVoiceStatus(`正在${action}（${done + 1}/${total}）…`);
+        };
+        try {
+            if (plan) {
+                const { count, bytes } = await mergeDuplicateChatVoices(plan, progress);
+                trackEvent('整理重复语音', { 操作: '合并', 结果: '完成' });
+                cachedBreakdown = null;
+                if (!aliveRef.current) return;
+                setBreakdown(null);
+                setVoiceStatus(count ? `已合并 ${count} 份重复录音，减少约 ${formatBytes(bytes)} 音频数据。` : '录音已变化，无需合并。');
+                await refreshOverview();
+            } else {
+                const result = await scanDuplicateChatVoices(progress);
+                trackEvent('整理重复语音', { 操作: '扫描', 结果: '完成' });
+                if (!aliveRef.current) return;
+                setVoiceScan(result.duplicates.length ? result : null);
+                setVoiceStatus(result.duplicates.length ? `找到 ${result.duplicates.length} 份重复录音，预计可减少 ${formatBytes(result.bytes)}。` : '当前用户空间没有可合并的重复私聊录音。');
+            }
+        } catch {
+            trackEvent('整理重复语音', { 操作: action, 结果: '失败' });
+            if (aliveRef.current) setVoiceStatus(`${action}未完成，可以重新扫描。`);
+        } finally {
+            if (aliveRef.current) setVoiceBusy(false);
+        }
+    };
 
     const handlePersist = useCallback(async () => {
         setPersisting(true);
@@ -186,7 +263,7 @@ const StorageUsagePanel: React.FC = () => {
     const barColor = percent == null ? 'bg-slate-300'
         : percent >= 90 ? 'bg-gradient-to-r from-rose-400 to-red-500'
         : percent >= 70 ? 'bg-gradient-to-r from-amber-400 to-orange-500'
-        : 'bg-gradient-to-r from-violet-400 to-purple-500';
+        : 'bg-primary';
 
     // estimate() 的总量还包含 Cache Storage（离线缓存的 JS / 图片）这类我们碰不到的东西，
     // 所以分类合计天然会少一截。差得多的时候单独列一行，省得用户以为数字对不上。
@@ -213,74 +290,94 @@ const StorageUsagePanel: React.FC = () => {
                 </div>
             )}
 
-            <p className="text-[10px] text-slate-400 mb-3">
+            <p className="text-xs text-slate-500 mb-3">
                 {overview == null
-                    ? '正在读取浏览器给出的用量…'
+                    ? `正在读取${HOST}提供的用量…`
                     : !overview.supported
-                        ? '这个浏览器不提供存储用量信息'
+                        ? `${HOST}未提供存储用量信息`
                         : quota != null
-                            ? `上限 ${formatBytes(quota)}${percent != null ? ` · 已占 ${percent.toFixed(1)}%` : ''} · 数字由浏览器估算`
-                            : '浏览器没给出上限 · 数字由浏览器估算'}
+                            ? `上限 ${formatBytes(quota)}${percent != null ? ` · 已占 ${percent.toFixed(1)}%` : ''} · 数字由${HOST}估算`
+                            : `${HOST}未提供上限 · 数字由${HOST}估算`}
             </p>
-
-            {/* ── 持久化许可 ── */}
-            <div className="rounded-xl bg-slate-50 border border-slate-100 px-3 py-2.5 mb-3">
-                <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5 min-w-0">
-                        <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                            persisted === true ? 'bg-emerald-500' : persisted === false ? 'bg-amber-500' : 'bg-slate-300'
-                        }`} />
-                        <span className="text-[11px] font-bold text-slate-600">持久化许可</span>
-                        <span className={`text-[11px] font-bold ${
-                            persisted === true ? 'text-emerald-600' : persisted === false ? 'text-amber-600' : 'text-slate-400'
-                        }`}>
-                            {persisted === true ? '已获得' : persisted === false ? '未获得' : '无法查询'}
-                        </span>
-                    </div>
-                    {persisted !== true && overview != null && (
-                        <button
-                            type="button"
-                            onClick={handlePersist}
-                            disabled={persisting}
-                            className="shrink-0 px-2.5 py-1 rounded-lg bg-white border border-slate-200 text-[10px] font-bold text-slate-500 active:scale-95 transition-all disabled:opacity-50"
-                        >
-                            {persisting ? '申请中…' : '再试一次'}
-                        </button>
-                    )}
-                </div>
-                <p className="mt-1.5 text-[10px] text-slate-400 leading-relaxed">
-                    {persisted === true
-                        ? '系统清理存储空间时不会动你的数据。'
-                        : attempt === 'denied'
-                            ? '浏览器这次没批准。把 SullyOS·糯米机 装到主屏、或者允许通知之后再点一次，通过的概率会明显变高。'
-                            : '存储吃紧时系统可能把你的数据一起清掉。把 SullyOS·糯米机 装到主屏、或者允许通知，能提高申请成功率。'}
+            {isUsageEstimateInflated(usage, breakdown?.totalBytes ?? null) && (
+                <p role="status" className="-mt-1.5 mb-3 text-xs leading-relaxed text-amber-700">
+                    当前数据估算可能不准确，完全退出应用后重新进入可重新计算。
                 </p>
-            </div>
+            )}
+
+            {/* ── 持久化许可；iOS 包里网页内核永远拿不到这个许可，换成自动备份的状态（docs/auto-backup.md） ── */}
+            {isAutoBackupSupported() ? <AutoBackupStatusRow /> : (
+                <div className="border-t border-slate-100 py-3">
+                    <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                            <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                                persisted === true ? 'bg-emerald-500' : persisted === false ? 'bg-amber-500' : 'bg-slate-300'
+                            }`} />
+                            <span className="text-xs font-bold text-slate-600">持久化许可</span>
+                            <span className={`text-xs font-bold ${
+                                persisted === true ? 'text-emerald-700' : persisted === false ? 'text-amber-700' : 'text-slate-500'
+                            }`}>
+                                {persisted === true ? '已获得' : persisted === false ? '未获得' : '无法查询'}
+                            </span>
+                        </div>
+                        {persisted !== true && overview != null && (
+                            <button
+                                type="button"
+                                onClick={handlePersist}
+                                disabled={persisting}
+                                className="shrink-0 px-2.5 py-1 rounded-lg bg-slate-100 text-xs font-bold text-slate-600 active:scale-95 transition-all disabled:opacity-50"
+                            >
+                                {persisting ? '申请中…' : '重试'}
+                            </button>
+                        )}
+                    </div>
+                    <p className="mt-1.5 text-xs text-slate-500 leading-relaxed">
+                        {persisted === true
+                            ? '系统清理存储空间时不会删除你的数据。'
+                            : attempt === 'denied'
+                                ? (IS_PACKAGED_APP ? '系统本次未批准，请稍后再试。' : '浏览器本次未批准。将 SullyOS·糯米机 添加到主屏幕或允许通知后再次申请，可明显提高通过率。')
+                                : (IS_PACKAGED_APP ? '存储空间不足时，系统可能会清除你的数据。' : '存储空间不足时，系统可能会清除你的数据。将 SullyOS·糯米机 添加到主屏幕或允许通知，可提高申请通过率。')}
+                    </p>
+                </div>
+            )}
 
             {/* ── 优化资源存储（一次性迁移，幂等可重跑） ── */}
-            <div className="rounded-xl bg-slate-50 border border-slate-100 px-3 py-2.5 mb-3">
+            <div className="border-t border-slate-100 py-3">
                 <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] font-bold text-slate-600">优化资源存储</span>
+                    <span className="text-xs font-bold text-slate-600">优化资源存储</span>
                     <button
                         type="button"
                         onClick={handleOptimize}
-                        disabled={optimizing}
-                        className="shrink-0 px-2.5 py-1 rounded-lg bg-white border border-slate-200 text-[10px] font-bold text-slate-500 active:scale-95 transition-all disabled:opacity-50"
+                        disabled={optimizing || voiceBusy}
+                        className="shrink-0 px-2.5 py-1 rounded-lg bg-slate-100 text-xs font-bold text-slate-600 active:scale-95 transition-all disabled:opacity-50"
                     >
                         {optimizing ? '优化中…' : '一键优化'}
                     </button>
                 </div>
-                <p className={`mt-1.5 text-[10px] leading-relaxed ${optimizeError ? 'text-rose-500' : 'text-slate-400'}`}>
+                <p className={`mt-1.5 text-xs leading-relaxed ${optimizeError ? 'text-red-600' : optimizeResult?.unreadableRows ? 'text-amber-700' : 'text-slate-500'}`}>
                     {optimizing
                         ? (optimizeProgress
-                            ? `正在处理：${optimizeProgress.label}（${optimizeProgress.done}/${optimizeProgress.total}）…`
+                            ? `正在处理：${optimizeProgress.label}${optimizeProgress.total > 0 ? `（${optimizeProgress.done}/${optimizeProgress.total}）` : ''}…`
                             : '正在扫描…')
                         : optimizeError
                             ? optimizeError
                             : optimizeResult
                                 ? describeOptimizeResult(optimizeResult)
-                                : '把老数据里仍以 base64 存的图片一次性转成二进制，把重复存了好几份的同一张图并成一份，再把记忆向量压成紧凑格式。做过一次就干净；导入过旧备份后可以再点。'}
+                                : '将旧版格式的图片和记忆数据转换为更省空间的格式，合并重复的图片，并清理未使用的图片（不影响画质与聊天记录；保存不满三天的图片不会清理）。' + (IS_PACKAGED_APP ? '' : '清理仅在未打开其他标签页或窗口时进行；') + '合并后多余的图片需再次点击才会清理。导入旧备份后可再次优化。'}
                 </p>
+                <div className="mt-3 border-t border-slate-100 pt-3">
+                    <button type="button" disabled={optimizing || voiceBusy || mergeReloadScheduled} onClick={() => void handleVoices()}
+                        className="rounded-lg bg-slate-100 px-2.5 py-1.5 text-xs font-semibold text-slate-600 disabled:opacity-50">扫描重复语音</button>
+                    <p role="status" className="mt-1.5 text-xs leading-relaxed text-slate-500">
+                        {voiceStatus || '检查当前用户空间的旧私聊录音，先预估可省空间；合并后仍可从原消息回听。'}
+                    </p>
+                    {voiceScan && <button type="button" disabled={optimizing || voiceBusy || mergeReloadScheduled}
+                        onClick={() => void handleVoices(voiceScan)}
+                        className="mt-2 rounded-lg bg-primary-fill hover:bg-primary-fill-focus px-3 py-1.5 text-xs font-semibold text-on-primary">确认合并重复语音</button>}
+                </div>
+                {/* 这个按钮不加二次确认：被清理的图片按定义没有任何地方引用，用户在界面上看不到，
+                    弹窗里给不出能让人判断的信息；防误删靠的是清理那一轮的安全阀
+                    （见 utils/blobGc.ts），说明文字写明会清理、结果如实报告清了多少。 */}
                 {/* 合并动的是库里的引用，内存里的 theme / customIcons 还捏着合并前的令牌。
                     不刷新的话：界面照常显示，但导出的备份里 metadata 写的仍是旧令牌，
                     同一张图又变成两份进包——看起来就像「优化根本没生效」。所以优化一跑完就
@@ -290,7 +387,7 @@ const StorageUsagePanel: React.FC = () => {
                     <button
                         type="button"
                         onClick={() => window.location.reload()}
-                        className="mt-2 w-full px-2.5 py-1.5 rounded-lg bg-white border border-slate-200 text-[10px] font-bold text-slate-500 active:scale-95 transition-all"
+                        className="mt-2 w-full px-2.5 py-1.5 rounded-lg bg-slate-100 text-xs font-bold text-slate-600 active:scale-95 transition-all"
                     >
                         立即刷新
                     </button>
@@ -301,29 +398,29 @@ const StorageUsagePanel: React.FC = () => {
             <button
                 type="button"
                 onClick={handleToggle}
-                className="w-full flex items-center gap-1.5 text-[11px] font-bold text-slate-500 py-1 active:scale-[0.99] transition-all"
+                className="w-full flex items-center gap-1.5 text-xs font-bold text-slate-500 py-1 active:scale-[0.99] transition-all"
             >
                 <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={2.5} stroke="currentColor" className={`w-3 h-3 text-slate-300 transition-transform ${expanded ? 'rotate-180' : ''}`}>
                     <path strokeLinecap="round" strokeLinejoin="round" d="m19.5 8.25-7.5 7.5-7.5-7.5" />
                 </svg>
-                <span>看看都是些什么占的</span>
+                <span>查看占用明细</span>
             </button>
 
             {expanded && (
                 <div className="mt-2">
                     {computing ? (
                         <div className="flex items-center gap-2 px-1 py-3">
-                            <span className="w-3 h-3 rounded-full border-2 border-slate-200 border-t-violet-400 animate-spin shrink-0" />
-                            <span className="text-[10px] text-slate-400">
+                            <span className="w-3 h-3 rounded-full border-2 border-slate-200 border-t-primary animate-spin shrink-0" />
+                            <span className="text-xs text-slate-500">
                                 {progress && progress.total > 0
-                                    ? `计算中… 已翻完 ${progress.done}/${progress.total} 张表`
+                                    ? `计算中…（${progress.done}/${progress.total}）`
                                     : '计算中…'}
                             </span>
                         </div>
                     ) : breakdownError ? (
                         <div className="px-1 py-3">
-                            <p className="text-[10px] text-rose-500 mb-2">读不出各项占用（数据库可能正被其他标签页占用）。</p>
-                            <button type="button" onClick={() => void runBreakdown()} className="px-2.5 py-1 rounded-lg bg-white border border-slate-200 text-[10px] font-bold text-slate-500 active:scale-95 transition-all">
+                            <p className="text-xs text-red-600 mb-2">{IS_PACKAGED_APP ? '无法读取各项占用。' : '无法读取各项占用（数据库可能正被其他标签页占用）。'}</p>
+                            <button type="button" onClick={() => void runBreakdown()} className="px-2.5 py-1 rounded-lg bg-slate-100 text-xs font-bold text-slate-600 active:scale-95 transition-all">
                                 重试
                             </button>
                         </div>
@@ -333,6 +430,10 @@ const StorageUsagePanel: React.FC = () => {
                                 {breakdown.categories.map(c => (
                                     <div key={c.key} className="flex items-baseline justify-between gap-2">
                                         <span className="text-[11px] text-slate-500 truncate">{c.label}</span>
+                                        {/* 字体只能在外观里删（要处理引用它的设置），这里给个直达入口。 */}
+                                        {c.key === 'fonts' && onManageFonts && (
+                                            <button type="button" onClick={onManageFonts} className="relative before:absolute before:-inset-x-2 before:-inset-y-2.5 before:content-[''] mr-auto text-xs font-bold text-primary-text">管理</button>
+                                        )}
                                         <span className="text-[11px] text-slate-600 font-medium tabular-nums shrink-0">
                                             {c.estimated ? '约 ' : ''}{formatBytes(c.bytes)}
                                         </span>
@@ -340,27 +441,27 @@ const StorageUsagePanel: React.FC = () => {
                                 ))}
                                 {showOtherUsage && (
                                     <div className="flex items-baseline justify-between gap-2">
-                                        <span className="text-[11px] text-slate-400 truncate">网页缓存等</span>
-                                        <span className="text-[11px] text-slate-400 font-medium tabular-nums shrink-0">约 {formatBytes(otherUsage)}</span>
+                                        <span className="text-[11px] text-slate-500 truncate">网页缓存等</span>
+                                        <span className="text-[11px] text-slate-500 font-medium tabular-nums shrink-0">约 {formatBytes(otherUsage)}</span>
                                     </div>
                                 )}
                                 {breakdown.categories.length === 0 && !showOtherUsage && (
-                                    <p className="text-[10px] text-slate-400">还没有存下什么数据。</p>
+                                    <p className="text-xs text-slate-500">暂无数据。</p>
                                 )}
                             </div>
 
                             <div className="flex items-center justify-between gap-2">
-                                <p className="text-[10px] text-slate-300 leading-relaxed">
+                                <p className="text-xs text-slate-500 leading-relaxed">
                                     {[
                                         breakdown.categories.some(c => c.estimated) ? '标「约」的项目是抽样估算' : '',
                                         // 数据的原始大小比它实际占的地方大——浏览器落盘时会压一道。
                                         // 不折算的话细分加起来会超过上面的总量，看着像算错了。
-                                        breakdown.calibrated ? '各项已按实际占用折算，比数据本身的大小小一些' : '',
-                                        showOtherUsage ? '「网页缓存等」是离线缓存这类系统占用，删不掉也不用管' : '',
-                                        breakdown.failedStores.length > 0 ? `有 ${breakdown.failedStores.length} 张表没读出来` : '',
+                                        breakdown.calibrated ? '各项已按实际占用折算，略小于数据本身的大小' : '',
+                                        showOtherUsage ? '「网页缓存等」为离线缓存等系统占用，无法删除，也无需处理' : '',
+                                        breakdown.failedStores.length > 0 ? `有 ${breakdown.failedStores.length} 项数据暂时无法读取` : '',
                                     ].filter(Boolean).join('；')}
                                 </p>
-                                <button type="button" onClick={() => void runBreakdown()} className="shrink-0 px-2.5 py-1 rounded-lg bg-white border border-slate-200 text-[10px] font-bold text-slate-500 active:scale-95 transition-all">
+                                <button type="button" onClick={() => void runBreakdown()} className="shrink-0 px-2.5 py-1 rounded-lg bg-slate-100 text-xs font-bold text-slate-600 active:scale-95 transition-all">
                                     重新计算
                                 </button>
                             </div>

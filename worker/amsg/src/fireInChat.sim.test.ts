@@ -21,6 +21,7 @@ vi.mock('../../../utils/activeMsgStore', () => ({ ActiveMsgStore: {} }));
 import { ReiClient } from '@rei-standard/amsg-client';
 import { createD1Adapter } from '@rei-standard/amsg-server/cloudflare';
 import worker, { InstantTickDO } from './index';
+import { installAnthropicFetch } from '../../../utils/anthropicApi';
 import {
   AMSG_FIRE_PACK_KEY,
   AMSG_SILENT_MARK,
@@ -39,6 +40,10 @@ import {
 import { AMSG_CHAT_PRESENCE_KEY } from '../../../utils/amsgChatPresence';
 import { AMSG_GLOBAL_NAMESPACE, AMSG_TOOL_CONFIG_KEY, AMSG_TOOL_PACK_KEY } from '../../../utils/amsgToolPack';
 import { AMSG_LIMITS_KEY } from '../../../utils/amsgLimits';
+import {
+  CLOUD_GEN_KIND, CLOUD_GEN_NAMESPACE, CLOUD_GEN_PURPOSE_META_KEY, buildCloudGenJobInput, cloudGenJobKey,
+} from '../../../utils/amsgCloudGenJob';
+import { AMSG_JOB_ID_KEY, AMSG_TASK_KIND_KEY } from '../../../utils/amsgTaskKinds';
 import { parseFireSkipResult } from '../../../utils/amsgFireSkipResult';
 import { buildAmsg2NoticesText } from '../../../utils/amsg2TaskContext';
 
@@ -120,7 +125,7 @@ const TASK_HINT = '八点了，叫对方起床去赶早班车';
 
 interface LlmCall { kind: 'scheduled' | 'instant'; at: number; prompt: string }
 
-const createWorld = async (startClock: string) => {
+const createWorld = async (startClock: string, native = false) => {
   vi.useFakeTimers();
   vi.setSystemTime(at(startClock));
 
@@ -188,9 +193,14 @@ const createWorld = async (startClock: string) => {
     VAPID_PRIVATE_KEY: vapid.privateKey,
     AMSG_SERVER_TOKEN: SERVER_TOKEN,
     DB: d1,
+    // 上游 schedule-message 落库后自己叫醒起跳器（stub.fetch，body 是任务 uuid）。这里只记下
+    // 叫醒了谁，alarm 由场景自己挑时机跑（见 startInstantReply）。
     INSTANT_TICK: {
       idFromName: (name: string) => name,
-      get: () => ({ kick: async (uuid: string) => { kicked.push(uuid); } }),
+      get: () => ({ fetch: async (_url: string, init: { body: string }) => {
+        kicked.push(String(init.body));
+        return new Response(null, { status: 204 });
+      } }),
     },
   };
   const waitUntil: Promise<unknown>[] = [];
@@ -214,17 +224,26 @@ const createWorld = async (startClock: string) => {
     }
     if (url.startsWith('https://llm.test/')) {
       const req = JSON.parse(init.body);
-      const prompt = req.messages.map((m: any) => (typeof m.content === 'string' ? m.content : '')).join('\n');
+      const prompt = [...(req.system || []), ...req.messages].map((m: any) => m.text || (typeof m.content === 'string' ? m.content : m.content.map((b: any) => b.text || '').join('\n'))).join('\n');
       const kind: LlmCall['kind'] = prompt.includes('【本次任务】') ? 'scheduled' : 'instant';
       llmCalls.push({ kind, at: Date.now(), prompt });
       const next = replies[kind].shift() ?? '（场景没给这一次的回复）';
       const content = await (typeof next === 'function' ? next() : next);
+      if (native) {
+        expect(url).toBe('https://llm.test/v1/messages');
+        expect(new Headers(init.headers).get('x-api-key')).toBe('sk-sim');
+        expect(new Headers(init.headers).has('anthropic-dangerous-direct-browser-access')).toBe(false);
+        expect(req.messages.some((m: any) => m.content.some((b: any) => b.cache_control?.type === 'ephemeral'))).toBe(true);
+        return Response.json({type:'message',id:'native-sim',model:'sim-model',role:'assistant',content:[{type:'text',text:content}],stop_reason:'end_turn',usage:{input_tokens:10,output_tokens:5,cache_read_input_tokens:1024}});
+      }
       return new Response(JSON.stringify({ choices: [{ message: { role: 'assistant', content } }] }), {
         status: 200, headers: { 'content-type': 'application/json' },
       });
     }
     return realFetch(input, init);
   });
+
+  if (native) installAnthropicFetch(false);
 
   // worker 的日志就是排障时看的那几行，顺手收下来判这一跳发生了什么。
   const logs: Array<{ at: number; tag: string; data: any }> = [];
@@ -383,6 +402,7 @@ const createWorld = async (startClock: string) => {
 
   const scheduleTask = async (opts: {
     clock: string; policy?: 'expire' | 'force'; recurrence?: 'none' | 'daily'; selfScheduled?: boolean;
+    meta?: Record<string, unknown>;
   }) => {
     const clientTaskId = nodeCrypto.randomUUID();
     const firstSendTime = new Date(at(opts.clock)).toISOString();
@@ -397,7 +417,7 @@ const createWorld = async (startClock: string) => {
       recurrenceType,
       tzId: 'Asia/Shanghai',
       messages: [{ role: 'user', content: '（占位）' }],
-      apiUrl: 'https://llm.test/v1/chat/completions',
+      apiUrl: native ? 'https://llm.test/v1/messages' : 'https://llm.test/v1/chat/completions',
       apiKey: 'sk-sim',
       primaryModel: 'sim-model',
       metadata: {
@@ -405,6 +425,7 @@ const createWorld = async (startClock: string) => {
         amsgClientTaskId: clientTaskId, amsgExpirePolicy: policy,
         amsgTaskInstruction: TASK_HINT,
         ...(opts.selfScheduled ? { amsgSelfScheduled: true } : {}),
+        ...opts.meta,
       },
     } as any));
     const uuid: string = res?.data?.uuid ?? res?.uuid;
@@ -487,18 +508,18 @@ const createWorld = async (startClock: string) => {
     ev('user', 'message', text);
     const taskPayload = {
       contactName: CHAR_NAME, avatarUrl: null,
-      messageType: 'auto', messageSubtype: 'instant-chat', immediate: true,
+      messageType: 'instant', messageSubtype: 'instant-chat',
       recurrenceType: 'none', tzId: 'Asia/Shanghai',
       messages: [{ role: 'user', content: '（占位）' }],
-      apiUrl: 'https://llm.test/v1/chat/completions', apiKey: 'sk-sim', primaryModel: 'sim-model',
+      apiUrl: native ? 'https://llm.test/v1/messages' : 'https://llm.test/v1/chat/completions', apiKey: 'sk-sim', primaryModel: 'sim-model',
       metadata: {
         charId: CHAR_ID, charName: CHAR_NAME, source: 'active_msg_2', amsgMode: 'instant',
         amsgInstantChat: true, amsgClientTaskId: nodeCrypto.randomUUID(),
       },
     };
     const [statePayload, encryptedTask] = await Promise.all([
-      (client as any)._encrypt(JSON.stringify({ entries: stateEntries(true) })),
-      (client as any)._encrypt(JSON.stringify(taskPayload)),
+      client.encryptPayload({ entries: stateEntries(true) }),
+      client.encryptPayload(taskPayload),
     ]);
     const res = await settle(fetch(`${BASE}/instant-chat`, {
       method: 'POST',
@@ -507,6 +528,8 @@ const createWorld = async (startClock: string) => {
     }));
     const body: any = await res.json();
     if (res.status !== 202) throw new Error(`即时对话没受理：${res.status} ${JSON.stringify(body)}`);
+    // 受理即叫醒：起跳器拿到的就是这一轮的 uuid。
+    if (kicked[kicked.length - 1] !== body.uuid) throw new Error(`起跳器没被叫醒：${JSON.stringify(kicked)}`);
     return body.uuid as string;
   };
 
@@ -524,6 +547,7 @@ const createWorld = async (startClock: string) => {
         get: async () => uuid,
         put: async (k: string, v: unknown) => { storage.set(k, v); },
         delete: async (k: string) => { storage.delete(k); },
+        deleteAll: async () => { storage.clear(); },
         getAlarm: async () => null,
         setAlarm: async () => {},
       },
@@ -550,10 +574,10 @@ const createWorld = async (startClock: string) => {
   const local = {
     startedAt: 0,
     lastUserAt: 0,
-    beat: async () => {
+    beat: async (scene?: 'date') => {
       await settle(client.putClientState([{
         namespace: amsgStateNamespace(CHAR_ID), key: AMSG_CHAT_PRESENCE_KEY, updatedAt: nextStamp(),
-        value: JSON.stringify({ v: 1, charId: CHAR_ID, activeAt: Date.now(), lastUserMessageAt: local.lastUserAt }),
+        value: JSON.stringify({ v: 1, charId: CHAR_ID, activeAt: Date.now(), lastUserMessageAt: local.lastUserAt, ...(scene ? { scene } : {}) }),
       }] as any));
       ev('page', 'beat', '续在场记录');
     },
@@ -677,6 +701,21 @@ describe.skipIf(!sqlite)('到点时用户正在聊天（全链路模拟）', () 
   });
 
   const TIMEOUT = 60_000;
+
+  it('Anthropic 原生：真实 Worker 排程、D1、即时对话和推送均可贯通', async () => {
+    const w = await createWorld('07:30:00', true);
+    const task = await w.scheduleTask({clock:'08:00:00'});
+    await w.uploadPack('原生接口上下文');
+    w.watch.task = task; w.watch.from = at('08:00:00');
+    scheduledSays(w, '原生定时回复');
+    await w.goto('08:00:30');
+    expect(w.llmCalls.filter(c=>c.kind==='scheduled')).toHaveLength(1);
+    expect(w.pushes.some(p=>p.payload.message==='原生定时回复')).toBe(true);
+    const reply=w.startInstantReply(await w.sendInstant('你好'));
+    const landed=await reply.finish('原生即时回复');
+    expect(landed.some(p=>p.payload.message==='原生即时回复')).toBe(true);
+    expect(w.llmCalls.filter(c=>c.kind==='instant')).toHaveLength(1);
+  }, TIMEOUT);
 
   /** 开场：07:30 排一条 08:00 的任务，页面把当时的聊天记录传上云。 */
   const open = async (opts: Parameters<World['scheduleTask']>[0] = { clock: '08:00:00' }) => {
@@ -1018,5 +1057,98 @@ describe.skipIf(!sqlite)('到点时用户正在聊天（全链路模拟）', () 
     expect(w.ticks.map((t) => t.outcome)).toEqual(['stale']);
     expect(s.cost.scheduledLlmCalls).toBe(0);
     expect(s.receipt).toContain('服务中断');
+  }, TIMEOUT);
+  it('E1 见面开了一个多小时才走开：离开提醒一直推迟着，走开后照常发', async () => {
+    const w = await createWorld('07:59:00');
+    await w.uploadPack('进入见面时传一次快照');
+    // 08:00 进入见面对话，离开提醒等 5 分钟：任务排在 08:05，人一直在见面里就一路往后推。
+    const task = await w.scheduleTask({
+      clock: '08:05:00', policy: 'force',
+      meta: { amsgDateLeave: true, amsgDateLeaveDelayMinutes: 5 },
+    });
+    w.watch.auto = false;
+    const clocks = Array.from({ length: 15 }, (_, i) => {
+      const m = 5 + i * 5;
+      return `${String(8 + Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}:10`;
+    });
+    // 08:05 到 09:15 每次到点人都还在见面里（租约刚续上）。
+    for (const clock of clocks) {
+      await w.leap(clock);
+      await w.local.beat('date');
+      await w.cron(task);
+      expect(w.logs.at(-1)?.data?.reason, `${clock} 这一跳推迟的原因`).toBe('date-leave-not-due');
+      expect(w.taskRow(task)?.status, `${clock} 这一跳之后`).toBe('pending');
+    }
+    // 09:15 之后走开，租约不再续；09:20 到点该发了。
+    scheduledSays(w, '你去哪啦？');
+    await w.leap('09:20:30');
+    const tick = await w.cron(task);
+    expect(tick.outcome).toBe('sent');
+  }, TIMEOUT);
+  it('E2 离开后消息到点时人正停在见面画面里：推迟到该来的时候，不按过期作废', async () => {
+    const w = await createWorld('06:30:00');
+    // 06:35 是最后一次在场互动，离开后消息等 90 分钟，排在 08:05。
+    w.chat.push({ role: 'user', text: '我先看会儿', at: at('06:35:00') });
+    await w.uploadPack('最后一轮互动后传快照');
+    const task = await w.scheduleTask({
+      clock: '08:05:00', policy: 'force',
+      meta: { amsgAwayMessage: true, amsgAwayDelayMinutes: 90 },
+    });
+    w.watch.auto = false;
+    await w.leap('08:05:10');
+    await w.local.beat('date');
+    await w.cron(task);
+    expect(w.logs.some((l) => l.tag === '[amsg:defer]' && l.data?.reason === 'away-not-due')).toBe(true);
+    expect(w.taskRow(task)?.status).toBe('pending');
+  }, TIMEOUT);
+
+  it('E3 见面里发完话就走开，回复 6 分钟后才在云端生成好：离开提醒等它完成，再过 5 分钟才发，并看得到那条回复', async () => {
+    const w = await createWorld('07:59:00');
+    w.chat.push({ role: 'user', text: '我们去散步？', at: at('07:59:00') });
+    await w.uploadPack('用户那句落库后传快照');
+    const task = await w.scheduleTask({
+      clock: '08:05:00', policy: 'force',
+      meta: { amsgDateLeave: true, amsgDateLeaveDelayMinutes: 5 },
+    });
+    w.watch.auto = false;
+    await w.leap('08:00:00');
+    await w.local.beat('date');
+
+    // 页面把这一轮交给云端之后就被冻结：不再续租约，也不再传快照。
+    const jobId = 'date-sim';
+    await w.settle(w.client.putClientState([{
+      namespace: CLOUD_GEN_NAMESPACE, key: cloudGenJobKey(jobId), updatedAt: Date.now(),
+      value: JSON.stringify(buildCloudGenJobInput({
+        jobId, purpose: 'date', charId: CHAR_ID, charName: CHAR_NAME,
+        messages: [{ role: 'user', content: '我们去散步？' }], notify: { title: CHAR_NAME, body: '见面回复已生成', target: `app:date:${CHAR_ID}` },
+      })),
+    }] as any));
+    const res: any = await w.settle(w.client.scheduleMessage({
+      contactName: CHAR_NAME, avatarUrl: null, messageType: 'instant', messageSubtype: 'job', recurrenceType: 'none',
+      messages: [{ role: 'user', content: '（占位）' }],
+      apiUrl: 'https://llm.test/v1/chat/completions', apiKey: 'sk-sim', primaryModel: 'sim-model',
+      metadata: { charId: CHAR_ID, [AMSG_TASK_KIND_KEY]: CLOUD_GEN_KIND, [AMSG_JOB_ID_KEY]: jobId, [CLOUD_GEN_PURPOSE_META_KEY]: 'date' },
+    } as any));
+    const reply = w.startInstantReply(res?.data?.uuid ?? res?.uuid);
+    const reasonAt = async (clock: string) => {
+      await w.goto(clock);
+      const seen = w.logs.length;
+      expect((await w.cron(task)).outcome).toBe('deferred');
+      return w.logs.slice(seen).find((l) => l.tag === '[amsg:defer]')?.data?.reason;
+    };
+
+    expect(await reasonAt('08:05:10')).toBe('date-reply-in-flight');
+    await w.goto('08:06:00');
+    await reply.finish('那我们走吧。\n⟦ACTIONS⟧\ndaily｜好\n⟦/ACTIONS⟧', { pageAlive: false });
+    expect(await reasonAt('08:07:00')).toBe('date-leave-not-due');
+
+    await w.goto('08:11:30');
+    scheduledSays(w, '你怎么走了？');
+    expect((await w.cron(task)).outcome).toBe('sent');
+    expect(w.llmCalls.at(-1)?.prompt)
+      .toContain(`【${USER_NAME}】\n我们去散步？\n\n【${CHAR_NAME}】\n[${DAY} 08:06] [约会] 那我们走吧。\n\n`);
+    // 上游原样透传：顶层是角色编号，点通知的去处单独在 metadata 里。
+    expect(w.pushes.find((p) => p.payload?.jobId === jobId)?.payload)
+      .toMatchObject({ charId: CHAR_ID, ok: true, metadata: { charId: `app:date:${CHAR_ID}` } });
   }, TIMEOUT);
 });

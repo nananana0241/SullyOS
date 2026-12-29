@@ -19,6 +19,11 @@ export function captureCloudOwnerGenerations(client: object, connection: Connect
   snapshots.set(client, read(connection));
 }
 
+/** 本机记住的代次；没记过按 0（从没停用过的角色在云端也是 0）。 */
+export function readCloudOwnerGeneration(connection: Connection, owner: CloudOwner): number {
+  return read(connection)[ownerKey(owner)] ?? 0;
+}
+
 export function rememberCloudOwnerGeneration(connection: Connection, owner: CloudOwner, generation: number): void {
   if (!Number.isSafeInteger(generation) || generation < 0) throw new Error('云端返回的恢复代次无效');
   localStorage.setItem(storageKey(connection), JSON.stringify({ ...read(connection), [ownerKey(owner)]: generation }));
@@ -59,7 +64,7 @@ export function captureCloudWriteCheck(characterIds: string[]): () => void {
   const captured = characterIds.map(id => [id, writeEpochs.get(id) ?? 0] as const);
   return () => {
     if (captured.some(([id, epoch]) => (writeEpochs.get(id) ?? 0) !== epoch)) {
-      throw new Error('角色的云端使用状态已发生变化，请重新发起这次操作。');
+      throw new Error('角色的云端使用状态已发生变化，请重新发起本次操作。');
     }
   };
 }

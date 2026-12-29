@@ -7,7 +7,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const { reiClient } = vi.hoisted(() => ({
-  reiClient: { init: vi.fn(), getCapabilities: vi.fn(), _encrypt: vi.fn() },
+  reiClient: { init: vi.fn(), getCapabilities: vi.fn(), setServerFeatures: vi.fn() },
 }));
 vi.mock('@rei-standard/amsg-client', () => ({ ReiClient: vi.fn(() => reiClient) }));
 vi.mock('./keepAlive', () => ({
@@ -66,6 +66,17 @@ describe('getCronTriggerState', () => {
   it('连不上 Worker → null，不抛（设置页每次打开都会问，抛出去就是每次一条报错）', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('Failed to fetch'); }));
     await expect(ActiveMsgClient.getCronTriggerState()).resolves.toBeNull();
+  });
+
+  it('throwOnNetworkError=true 时：断网或 5xx 向上抛出，旧版 404 仍回 null', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('Failed to fetch'); }));
+    await expect(ActiveMsgClient.getCronTriggerState({ throwOnNetworkError: true })).rejects.toThrow();
+
+    workerReplies(502, { success: false });
+    await expect(ActiveMsgClient.getCronTriggerState({ throwOnNetworkError: true })).rejects.toThrow('HTTP 502');
+
+    workerReplies(404, null);
+    await expect(ActiveMsgClient.getCronTriggerState({ throwOnNetworkError: true })).resolves.toBeNull();
   });
 
   it('读到了：把 supported / enabled 原样带回，请求走 GET /cron-trigger 并带共享密钥', async () => {

@@ -3,6 +3,8 @@ import {
   ActiveMsg2InboxMessage,
   Amsg2ExpiredNoticeRecord,
 } from '../types';
+import { sameAddress } from './urlSecrets';
+import { AMSG_GLOBAL_CONFIG_EVENT } from './amsgGlobalGate';
 
 const DB_NAME = 'ActiveMsg';
 // MUST be kept in sync with worker/sw-keep-alive.ts:ACTIVE_MSG_DB_VERSION.
@@ -134,6 +136,8 @@ const setKv = async <T>(id: string, value: T): Promise<void> => {
     tx.objectStore(STORE_KV).put({ id, value });
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
+    // 提交阶段被中止（配额满、连接被掐断）只有 abort 事件；不接住的话排在后面的全局配置写入会一起等死。
+    tx.onabort = () => reject(tx.error || new Error('IndexedDB 写入被中止'));
   });
 };
 
@@ -187,7 +191,129 @@ const generateUuidV4 = () => {
   });
 };
 
+const ACTION_RESULT_APPLIED_PREFIX = 'action_result_applied:';
+/** 动作回执保留期（30 天，覆盖云端 outbox 的 28 天保留期）。 */
+const ACTION_RESULT_APPLIED_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+const pruneStaleActionResultReceipts = async (purgeCharId?: string): Promise<void> => {
+  try {
+    const db = await openDB();
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(STORE_KV, 'readwrite');
+      const store = tx.objectStore(STORE_KV);
+      const cutoff = Date.now() - ACTION_RESULT_APPLIED_TTL_MS;
+      const req = store.openCursor();
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (!cursor) return;
+        const rec = cursor.value as KvRecord<boolean | { savedAt?: number }> | undefined;
+        if (rec && typeof rec.id === 'string' && rec.id.startsWith(ACTION_RESULT_APPLIED_PREFIX)) {
+          let shouldDelete = false;
+          if (purgeCharId) {
+            try {
+              const parsed = JSON.parse(rec.id.slice(ACTION_RESULT_APPLIED_PREFIX.length));
+              if (Array.isArray(parsed) && parsed[0] === purgeCharId) shouldDelete = true;
+            } catch { /* ignore */ }
+          }
+          if (!shouldDelete && rec.value && typeof rec.value === 'object') {
+            const savedAt = Number(rec.value.savedAt ?? 0);
+            if (savedAt > 0 && savedAt < cutoff) shouldDelete = true;
+          }
+          if (shouldDelete) cursor.delete();
+        }
+        cursor.continue();
+      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
+    });
+  } catch { /* prune 尽力而为, 失败不影响主流程 */ }
+};
+
+/**
+ * 全局即时对话开没开。点过开关就听用户的；没点过的，Worker 连接验证成功过就默认开。
+ * 只填了地址、没连上过的不算：那时上云发一条挂一条，又不会退回本地生成。
+ */
+export const isInstantChatSwitchedOn = (
+  config: { instantChatEnabled?: boolean; initializedAt?: number; workerUrl?: string },
+): boolean => config.instantChatEnabled ?? Boolean(config.initializedAt && config.workerUrl?.trim());
+
+/** 全局配置的读-改-写逐个排队：握手时几处探测同时存各自的结论，并发写会把对方刚存的字段盖掉。 */
+let globalConfigWrites: Promise<unknown> = Promise.resolve();
+
 export const ActiveMsgStore = {
+  /** Deployment recovery only; never stores the Cloudflare API Token. */
+  async getReplacementPlan<T>(accountId: string, scriptName: string): Promise<T | null> {
+    return getKv<T>(`replacement-plan:${JSON.stringify([accountId, scriptName])}`);
+  },
+  async saveReplacementPlan(accountId: string, scriptName: string, plan: unknown): Promise<void> {
+    const db = await openDB();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_KV, 'readwrite'), store = tx.objectStore(STORE_KV);
+      tx.oncomplete = () => resolve();
+      tx.onerror = tx.onabort = () => reject(tx.error || new Error('保存重配进度失败'));
+      store.put({ id: `replacement-plan:${JSON.stringify([accountId, scriptName])}`, value: plan });
+      if (plan) store.put({ id: 'replacement-hint', value: { accountId, scriptName } });
+      else {
+        const request = store.get('replacement-hint');
+        request.onsuccess = () => {
+          const hint = request.result?.value;
+          if (hint?.accountId === accountId && hint?.scriptName === scriptName) store.delete('replacement-hint');
+        };
+      }
+    });
+  },
+  async getReplacementHint(): Promise<{ accountId: string; scriptName: string } | null> {
+    return getKv('replacement-hint');
+  },
+  /** 纯动作可以没有聊天产物，需单独保留完成回执，防止补收/ACK 重试重放动作。 */
+  async hasAppliedActionResult(charId: string, messageId: string): Promise<boolean> {
+    const val = await getKv<boolean | { savedAt?: number }>(`${ACTION_RESULT_APPLIED_PREFIX}${JSON.stringify([charId, messageId])}`);
+    if (val === true) return true;
+    if (val && typeof val === 'object') {
+      const savedAt = Number(val.savedAt ?? 0);
+      return !(savedAt > 0 && savedAt < Date.now() - ACTION_RESULT_APPLIED_TTL_MS);
+    }
+    return false;
+  },
+
+  async markActionResultApplied(charId: string, messageId: string): Promise<void> {
+    await setKv(`${ACTION_RESULT_APPLIED_PREFIX}${JSON.stringify([charId, messageId])}`, { savedAt: Date.now() });
+    void pruneStaleActionResultReceipts();
+  },
+
+  async clearCharActionResults(charId: string): Promise<void> {
+    if (!charId) return;
+    await pruneStaleActionResultReceipts(charId);
+  },
+
+  /** Targeted account deletion: never clear the shared connection or another character's inbox. */
+  async clearCharacters(characterIds: string[]): Promise<void> {
+    const ids = new Set(characterIds), db = await openDB();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction([STORE_INBOX, STORE_KV], 'readwrite');
+      for (const name of [STORE_INBOX, STORE_KV]) {
+        const cursor = tx.objectStore(name).openCursor();
+        cursor.onsuccess = () => {
+          const row = cursor.result;
+          if (!row) return;
+          const value = row.value;
+          let remove = name === STORE_INBOX && ids.has(value.charId);
+          if (name === STORE_KV && typeof value.id === 'string') {
+            if (value.id.startsWith(EXPIRED_NOTICES_PREFIX)) remove = ids.has(value.id.slice(EXPIRED_NOTICES_PREFIX.length));
+            if (value.id.startsWith(ACTION_RESULT_APPLIED_PREFIX)) {
+              try { remove = ids.has(JSON.parse(value.id.slice(ACTION_RESULT_APPLIED_PREFIX.length))[0]); } catch { /* Unknown receipt format stays intact. */ }
+            }
+          }
+          if (remove) row.delete();
+          row.continue();
+        };
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = tx.onabort = () => reject(tx.error || new Error('角色收件箱清理失败'));
+    });
+  },
+
   /**
    * 删掉整个 ActiveMsg 库。只给「重置全部数据」用。
    *
@@ -234,13 +360,22 @@ export const ActiveMsgStore = {
   },
 
   async saveGlobalConfig(updates: Partial<ActiveMsg2GlobalConfig>): Promise<ActiveMsg2GlobalConfig> {
-    const current = await this.getGlobalConfig();
-    const next: ActiveMsg2GlobalConfig = {
-      ...current,
-      ...updates,
-      updatedAt: Date.now(),
-    };
-    await setKv(GLOBAL_CONFIG_KEY, next);
+    const write = globalConfigWrites.then(async () => {
+      const next: ActiveMsg2GlobalConfig = {
+        ...await this.getGlobalConfig(),
+        ...updates,
+        updatedAt: Date.now(),
+      };
+      await setKv(GLOBAL_CONFIG_KEY, next);
+      return next;
+    });
+    globalConfigWrites = write.catch(() => {});
+    const next = await write;
+    if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
+      try {
+        window.dispatchEvent(new CustomEvent(AMSG_GLOBAL_CONFIG_EVENT, { detail: next }));
+      } catch { /* 非浏览器环境 */ }
+    }
     return next;
   },
 
@@ -418,18 +553,56 @@ export const ActiveMsgStore = {
 };
 
 /**
- * 后端连接那几样：连上用户自己那台 Worker 需要的全部东西。
+ * 全局配置每个字段在备份里算哪一类，新加字段要在这里选一类。credential、connection、device 三类不进不含连接的备份。
  *
- * 它们合起来就是那台 Worker 的钥匙——地址加主密钥能解开 D1 里所有密文，用户 id 决定
- * 读得到哪一份数据（数据按它分区），共享密钥是端点的门禁。少一样都连不成，所以要摘
- * 就得一起摘。
+ * - credential：连上用户自己那台 Worker 的钥匙，和消息推到哪里。地址加主密钥能解开 D1 里所有密文，用户 id 决定读得到
+ *   哪一份数据（数据按它分区），共享密钥是端点的门禁；中转令牌绑着领取人的 Discord 账号；推送方式和第三方推送配置
+ *   决定消息发到谁手里。换到另一台 Worker 时整组换；同一台时整组留本机的：导出之后换过的旧密钥写回来就连不上，
+ *   两人共用一台时，用了对方的推送配置，自己的消息就会推给对方。
+ * - connection：地址和这条连接的开关。换到另一台时整组换，同一台时按快照恢复。
+ * - record：连上那台 Worker 之后记下的事实。换到另一台时一起换，否则本机的不动。
+ * - probe：上次探到的能力和版本，随时会过时，从不还原；换到另一台时清空，握手时重新探。
+ * - device：其他功能走不走中转、读过哪版中转提醒。始终以本机为准：没在这台设备上看过提醒的人，
+ *   不能因为恢复一份备份就开始把 Cookie 发给中转。
+ * - setting：用户自己的开关，不含连接的备份也带，恢复时按快照处理。
  */
-const BACKEND_CONNECTION_KEYS = ['workerUrl', 'serverToken', 'masterKey', 'userId'] as const;
+const FIELD_KINDS: Readonly<Record<keyof ActiveMsg2GlobalConfig, 'credential' | 'connection' | 'record' | 'probe' | 'device' | 'setting'>> = {
+  serverToken: 'credential', masterKey: 'credential', userId: 'credential', relayToken: 'credential', pushMode: 'credential', thirdPartyPush: 'credential',
+  workerUrl: 'connection', enabled: 'connection', useRelay: 'connection',
+  initializedAt: 'record', llmCredentialsSupported: 'record', clientStateDeleteSupported: 'record', sidechannelShellsSweptCharIds: 'record', updatedAt: 'record',
+  instantChatSupported: 'probe', workerBundleVersion: 'probe', workerFeatures: 'probe', anthropicMessagesSupported: 'probe', anthropicMessagesWorkerUrl: 'probe',
+  relayFeatures: 'device', relayConsentVersion: 'device',
+  instantChatEnabled: 'setting', cloudGen: 'setting',
+};
+const fieldsOf = (...kinds: Array<typeof FIELD_KINDS[keyof ActiveMsg2GlobalConfig]>) =>
+  (Object.keys(FIELD_KINDS) as Array<keyof ActiveMsg2GlobalConfig>).filter(key => kinds.includes(FIELD_KINDS[key]));
+const pick = (config: Partial<ActiveMsg2GlobalConfig>, keys: Array<keyof ActiveMsg2GlobalConfig>): Partial<ActiveMsg2GlobalConfig> =>
+  Object.fromEntries(keys.filter(key => config[key] !== undefined).map(key => [key, config[key]]));
 
 /** 这份备份里带着后端连接吗（带了的话，谁拿到这个文件谁就能连上那台 Worker）。 */
 export const backupHasBackendConnection = (
   config: ActiveMsg2GlobalConfig | null | undefined,
 ): boolean => !!config?.workerUrl?.trim();
+
+/**
+ * 备份里的 Worker 不是本机正连着的那台时返回它的地址，恢复前要先问；是同一台的不问。
+ * 本机只填了地址、还没连接成功过的，不算连着：用上备份就等于换成备份里的身份和推送目标。
+ */
+export async function foreignWorkerAddress(config: ActiveMsg2GlobalConfig | null | undefined): Promise<string | undefined> {
+  if (!backupHasBackendConnection(config)) return undefined;
+  const address = config!.workerUrl.trim(), local = await ActiveMsgStore.getGlobalConfig();
+  return local.initializedAt && local.userId && sameAddress(address, local.workerUrl ?? '') ? undefined : address;
+}
+
+/** 恢复这份备份后后端连接怎么变：none 不动本机的；same 是本机正连着的同一台；replace 是用户同意换成备份里的。每类字段怎么处理见 FIELD_KINDS。 */
+async function backendConnectionChange(config: ActiveMsg2GlobalConfig | null | undefined, allowed: boolean): Promise<'none' | 'same' | 'replace'> {
+  if (!backupHasBackendConnection(config)) return 'none';
+  return !await foreignWorkerAddress(config) ? 'same' : allowed ? 'replace' : 'none';
+}
+
+/** VAPID 密钥对（push_vapid_v1）和 Worker 配套：恢复后仍连着本机那台，密钥对就留本机的。要在写入连接之前判断。 */
+export const keepsLocalVapid = async (config: ActiveMsg2GlobalConfig | null | undefined, allowBackendConnection: boolean): Promise<boolean> =>
+  await backendConnectionChange(config, allowBackendConnection) !== 'replace' && !!(await ActiveMsgStore.getGlobalConfig()).workerUrl?.trim();
 
 /**
  * 备份用：把主动消息 2.0 的全局配置取出来（即时对话开关等）。
@@ -440,7 +613,7 @@ export const backupHasBackendConnection = (
  * **后端连接默认不带走。** 备份文件是会被分享出去的——发一份角色合集给朋友，就等于把
  * 自己那台 Worker 的钥匙一起发了：对方的 App 会静默连上去，把 ta 的 API 凭据和聊天上
  * 下文写进你的 D1，而 ta 手里的主密钥能解开你那台机器上的所有密文。换设备恢复自己的
- * 备份才需要这几样，那是用户明确知道的场景，让 ta 自己勾。
+ * 文件备份才需要这几样时由用户勾选；个人云备份调用方会显式开启，避免丢掉换机所需的身份。
  *
  * 程序分不清「自己的备份」和「别人的备份」：文件里没有可信的身份标记，换新设备时用户
  * id 本来就跟备份里的对不上——而那恰恰是最正当的自己人。能判断的只有拿着文件的人，
@@ -451,42 +624,44 @@ export async function exportAmsg2GlobalConfig(
 ): Promise<ActiveMsg2GlobalConfig | undefined> {
   try {
     const config = await ActiveMsgStore.getGlobalConfig();
-    if (!config.workerUrl?.trim()) return undefined;
-    if (options.includeBackendConnection) return config;
-    const stripped = { ...config };
-    for (const key of BACKEND_CONNECTION_KEYS) delete stripped[key];
-    // 摘完只剩几个开关。全是默认值的话备份里干脆别出现这个键，免得导入侧为一份空配置
-    // 白跑一段、还在日志里留一条「主动消息配置」的假账。
-    return Object.keys(stripped).length > 0 ? stripped : undefined;
+    if (options.includeBackendConnection && config.workerUrl?.trim()) return config;
+    // 没连 Worker 或不带连接时只剩几个开关。全是默认值就不出现这一项，恢复时据此知道导出时都是默认。
+    const settings = pick(config, fieldsOf('setting'));
+    return Object.keys(settings).length > 0 ? settings as ActiveMsg2GlobalConfig : undefined;
   } catch (e) {
-    console.warn('[amsg2] 读取全局配置失败，备份将不含这一项', e);
-    return undefined;
+    console.warn('[amsg2] 读取全局配置失败，已停止备份', e);
+    throw new Error('读取主动消息 2.0 配置失败，本次备份已中止，请稍后重试。');
   }
 }
 
 /**
- * 备份用：把上面那份配置写回去。
- *
- * `instantChatSupported` / `workerBundleVersion` 不还原——它们记的是「上次探到那台 Worker
- * 跑不跑得动即时对话、贴的是哪一版」，是探测的结果而不是用户的选择。备份里那个值可能
- * 已经过时（Worker 后来更新过 / 退回过），照抄回来要么白挡一次、要么在跑不动的 Worker 上放行。留空表示「还没探过」，
- * 握手时会补探一次，之后就有准数了。
+ * 备份用：把上面那份配置写回去，每个字段按 FIELD_KINDS 的分类处理。
  *
  * **后端连接要调用方点头才还原**（`allowBackendConnection`）。老备份里带着这几样，而
  * 导入者未必知道这份文件是谁的：默认连上去的话，ta 的 API 凭据和聊天上下文会写进别人
- * 那台 D1，自己却毫不知情。不点头就只还原那几个开关，本地其它数据照常导入。
+ * 那台 D1，自己却毫不知情。不点头就只还原那几个开关，本地其它数据照常导入。地址与本机相同的见
+ * backendConnectionChange。
+ *
+ * `replaceSettings`：这份备份写明了共用设置是全量，开关按快照恢复，备份里没有的回到默认；整个 config 都没有时
+ * 也一样，但本机的连接不动。不传时只覆盖备份里有的。换成备份里的连接时，那几类字段总是整组换。
  */
 export async function importAmsg2GlobalConfig(
   config: ActiveMsg2GlobalConfig | null | undefined,
-  options: { allowBackendConnection?: boolean } = {},
+  options: { allowBackendConnection?: boolean; replaceSettings?: boolean } = {},
 ): Promise<void> {
-  if (!config || typeof config !== 'object') return;
-  const { instantChatSupported: _dropped, workerBundleVersion: _droppedVersion, ...restorable } = config;
-  if (!options.allowBackendConnection) {
-    for (const key of BACKEND_CONNECTION_KEYS) delete restorable[key];
-  }
+  const source: Partial<ActiveMsg2GlobalConfig> = config && typeof config === 'object' ? config : {};
+  const blank = (keys: Array<keyof ActiveMsg2GlobalConfig>) => Object.fromEntries(keys.map(key => [key, undefined]));
+  const change = await backendConnectionChange(config, options.allowBackendConnection === true);
+  const snapshot = change === 'same' ? fieldsOf('setting', 'connection') : fieldsOf('setting');
+  const swapped = change === 'replace' ? fieldsOf('connection', 'credential', 'record') : [];
+  const restorable: Partial<ActiveMsg2GlobalConfig> = {
+    ...(options.replaceSettings && blank(snapshot)), ...pick(source, snapshot),
+    ...blank(swapped), ...pick(source, swapped), ...(change === 'replace' && blank(fieldsOf('probe'))),
+  };
+  // 历史开启态备份里 enabled 常为缺省（JSON 不含该键）；本机若正处在暂停态，还原连接时需一并按备份恢复为开启。
+  if (change !== 'none') restorable.enabled = source.enabled !== false;
   if (Object.keys(restorable).length === 0) return;
-  await ActiveMsgStore.saveGlobalConfig({ ...restorable, instantChatSupported: undefined, workerBundleVersion: undefined });
+  await ActiveMsgStore.saveGlobalConfig(restorable);
 }
 
 export const maskActiveMsgUserId = (userId: string) => {

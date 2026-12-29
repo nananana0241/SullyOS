@@ -21,20 +21,31 @@
  */
 
 import { constantTimeEqual } from './instantChat';
+import {
+  cfTokenRejectedMessage,
+  findCfTokenRejection,
+  parseAmsgBundleChannel,
+  type AmsgBundleChannel,
+} from '../../../utils/amsgSelfUpdateState';
 
 const CF_API = 'https://api.cloudflare.com/client/v4';
 
-/** 官方成品代码。跟代配脚本、手册附录指的是同一份。 */
-const BUNDLE_URL =
-  'https://raw.githubusercontent.com/Tosd0/sullyos-workers/main/amsg/worker.bundle.js';
+/**
+ * 官方成品代码，按通道分两条线：正式版跟部署仓库 main 分支（跟代配脚本、手册附录指的是同一份），
+ * canary 跟同仓库的 canary 分支（志愿者先试的那版，见 docs/canary-channel.md）。
+ */
+const BUNDLE_URLS: Record<AmsgBundleChannel, string> = {
+  stable: 'https://raw.githubusercontent.com/Tosd0/sullyos-workers/main/amsg/worker.bundle.js',
+  canary: 'https://raw.githubusercontent.com/Tosd0/sullyos-workers/canary/amsg/worker.bundle.js',
+};
 
 /**
- * 成品包从哪儿取：默认官方那份；配了 AMSG_BUNDLE_URL 就取那儿（自己维护成品包的 fork、
- * 或者拿一台测试 Worker 试新代码时用）。只认 https，别的一律回落到默认。
+ * 这台 Worker 自己指定的成品包地址（AMSG_BUNDLE_URL，自己维护成品包的 fork、或者拿一台
+ * 测试 Worker 试新代码时用）。只认 https；没配或配得不对返回 null，按官方那两条线走。
  */
-export function resolveBundleUrl(env: Pick<SelfUpdateEnv, 'AMSG_BUNDLE_URL'>): string {
+export function customBundleUrl(env: Pick<SelfUpdateEnv, 'AMSG_BUNDLE_URL'>): string | null {
   const configured = env.AMSG_BUNDLE_URL?.trim();
-  if (!configured) return BUNDLE_URL;
+  if (!configured) return null;
   try {
     const url = new URL(configured);
     if (url.protocol === 'https:') return url.toString();
@@ -42,7 +53,18 @@ export function resolveBundleUrl(env: Pick<SelfUpdateEnv, 'AMSG_BUNDLE_URL'>): s
     // 不是个能解析的地址，按默认走
   }
   console.warn('[amsg:self-update] AMSG_BUNDLE_URL 不是 https 地址，改用默认成品包');
-  return BUNDLE_URL;
+  return null;
+}
+
+/**
+ * 成品包从哪儿取：配了 AMSG_BUNDLE_URL 就取那儿，通道不起作用（那是自己维护包的人，
+ * 包里是什么由他说了算）；否则按通道取官方那条线。
+ */
+export function resolveBundleUrl(
+  env: Pick<SelfUpdateEnv, 'AMSG_BUNDLE_URL'>,
+  channel: AmsgBundleChannel = 'stable',
+): string {
+  return customBundleUrl(env) ?? BUNDLE_URLS[channel];
 }
 
 /** 上传时用的模块名，同时也是 metadata.main_module，两处必须一致。 */
@@ -79,6 +101,8 @@ export interface SelfUpdateResult {
   bundleHash?: string;
   bundleBytes?: number;
   scriptName?: string;
+  /** 装上的这份是哪条线的；只在成功时带。调用方据此把通道记进诊断表。 */
+  channel?: AmsgBundleChannel;
 }
 
 const fail = (code: string, message: string): SelfUpdateResult & { ok: false } => ({ ok: false, code, message });
@@ -102,7 +126,7 @@ export async function cf(
       body: init.body,
     });
   } catch (err) {
-    return { ok: false, detail: `连不上 Cloudflare API：${(err as Error).message}` };
+    return { ok: false, detail: `无法连接 Cloudflare API：${(err as Error).message}` };
   }
 
   const text = await res.text();
@@ -185,9 +209,12 @@ export async function locateScript(
   if (configured) {
     const settings = await cf(token, settingsPath(configured));
     if (!settings.ok) {
+      const rejected = findCfTokenRejection(settings.detail);
       return {
         ok: false,
-        message: `在 CF_ACCOUNT_ID 指定的账号里读不到这个 Worker 的配置（${settings.detail}）。`,
+        message: rejected
+          ? cfTokenRejectedMessage(rejected, true)
+          : `在 CF_ACCOUNT_ID 指定的账号中无法读取此 Worker 的配置（${settings.detail}）。`,
       };
     }
     return { ok: true, accountId: configured, settings: settings.result };
@@ -195,14 +222,17 @@ export async function locateScript(
 
   const listed = await cf(token, '/accounts');
   if (!listed.ok) {
+    const rejected = findCfTokenRejection(listed.detail);
     return {
       ok: false,
-      message: `问不到账号列表（${listed.detail}）。给 Worker 加一条 CF_ACCOUNT_ID 变量即可跳过这一步。`,
+      message: rejected
+        ? cfTokenRejectedMessage(rejected, false)
+        : `无法获取账号列表（${listed.detail}）。为 Worker 添加 CF_ACCOUNT_ID 变量即可跳过此步骤。`,
     };
   }
   const accounts: any[] = Array.isArray(listed.result) ? listed.result : [];
   if (!accounts.length) {
-    return { ok: false, message: '这枚 token 一个账号都读不到，多半是权限没给全或者已经过期。' };
+    return { ok: false, message: '该 Token 无法读取任何账号，可能是权限不足或已过期。' };
   }
 
   for (const account of accounts) {
@@ -212,8 +242,8 @@ export async function locateScript(
   return {
     ok: false,
     message:
-      `在这枚 token 能碰到的 ${accounts.length} 个账号里都没找到名为 ${scriptName} 的 Worker。` +
-      '要么 token 的权限没覆盖到它所在的账号，要么 Worker 名字对不上（可用 CF_SCRIPT_NAME 指定）。',
+      `在该 Token 可访问的 ${accounts.length} 个账号中，未找到名为 ${scriptName} 的 Worker。` +
+      '可能是 Token 的权限未覆盖其所在账号，或 Worker 名称不匹配（可用 CF_SCRIPT_NAME 指定）。',
   };
 }
 
@@ -248,25 +278,26 @@ export function bundleFetchUrl(base: string, nowMs = Date.now()): string {
  */
 export async function fetchLatestBundle(
   env: Pick<SelfUpdateEnv, 'AMSG_BUNDLE_URL'> = {},
+  channel: AmsgBundleChannel = 'stable',
 ): Promise<{ ok: true; bundle: FetchedBundle } | { ok: false; message: string }> {
   let res: Response;
   try {
-    res = await fetch(bundleFetchUrl(resolveBundleUrl(env)), {
+    res = await fetch(bundleFetchUrl(resolveBundleUrl(env, channel)), {
       headers: { 'User-Agent': 'sullyos-amsg-self-update' },
       cache: 'no-store',
     });
   } catch (err) {
-    return { ok: false, message: `取不到最新代码：${(err as Error).message}` };
+    return { ok: false, message: `无法获取最新代码：${(err as Error).message}` };
   }
-  if (!res.ok) return { ok: false, message: `取最新代码失败（HTTP ${res.status}）` };
+  if (!res.ok) return { ok: false, message: `获取最新代码失败（HTTP ${res.status}）` };
 
   const code = await res.text();
   const bytes = new TextEncoder().encode(code).length;
   if (bytes < MIN_BUNDLE_BYTES || bytes > MAX_BUNDLE_BYTES) {
-    return { ok: false, message: `取回来的文件大小不对（${bytes} 字节），没有覆盖，当前版本不动。` };
+    return { ok: false, message: `获取的文件大小有误（${bytes} 字节），未覆盖，当前版本保持不变。` };
   }
   if (!code.includes(BUNDLE_FINGERPRINT)) {
-    return { ok: false, message: '取回来的文件不像 amsg 的 worker 代码，没有覆盖，当前版本不动。' };
+    return { ok: false, message: '获取的文件不是有效的主动消息 Worker 代码，未覆盖，当前版本保持不变。' };
   }
   const hash = (await sha256Hex(code)).slice(0, 12);
   return { ok: true, bundle: { code, hash, bytes } };
@@ -365,20 +396,20 @@ export async function authorizeSelfUpdate(
   if (!serverToken) {
     return fail(
       'SERVER_TOKEN_REQUIRED',
-      '这个 Worker 没设共享密钥（AMSG_SERVER_TOKEN），出于安全考虑不开放自更新。先补上再试。',
+      '此 Worker 未设置共享密钥（AMSG_SERVER_TOKEN），出于安全考虑不开放自更新。请设置后重试。',
     );
   }
   // 常时比较：这个端点能让 worker 覆盖自己的代码，密钥校验不能从耗时上漏字。
   const clientToken = request.headers.get('X-Client-Token');
   if (!clientToken || !(await constantTimeEqual(clientToken, serverToken))) {
-    return fail('UNAUTHORIZED', '共享密钥对不上。');
+    return fail('UNAUTHORIZED', '共享密钥不匹配。');
   }
 
   const token = env.CF_API_TOKEN?.trim();
   if (!token) {
     return fail(
       'CF_TOKEN_MISSING',
-      '没配 CF_API_TOKEN，没法自己更新。去 Cloudflare 建一枚只勾 Workers Scripts → Edit 的 API Token，加进这个 Worker 的变量里。',
+      '未配置 CF_API_TOKEN，无法自更新。请前往 Cloudflare 新建仅勾选 Workers Scripts → Edit 的 API Token，并添加至此 Worker 的变量中。',
     );
   }
   return { ok: true, token };
@@ -412,8 +443,8 @@ export async function performSelfUpdate(
   if (!rebuilt.ok) {
     return fail(
       'BINDING_VALUE_MISSING',
-      `这几项密钥在运行时读不到值：${rebuilt.missing.join('、')}。` +
-        '照原样传上去会把它们抹掉，所以没有覆盖，当前版本不动。',
+      `以下密钥在运行时无法读取：${rebuilt.missing.join('、')}。` +
+        '继续上传会清除这些密钥，因此未覆盖，当前版本保持不变。',
     );
   }
 
@@ -451,38 +482,78 @@ export async function performSelfUpdate(
     { method: 'PUT', body: form },
   );
   if (!uploaded.ok) {
-    return fail('UPLOAD_FAILED', `上传失败（${uploaded.detail}）。当前版本不动。`);
+    return fail('UPLOAD_FAILED', `上传失败（${uploaded.detail}）。当前版本保持不变。`);
   }
 
   return {
     ok: true,
     code: 'UPDATED',
-    message: '已经更新到最新版本。',
+    message: '已更新到最新版本。',
     bundleHash: bundle.hash,
     bundleBytes: bundle.bytes,
     scriptName,
   };
 }
 
-/** `POST /self-update`：点了就装，不比指纹——手动点的人多半正是想强行重刷一遍。 */
+/**
+ * 从 `/self-update` 的请求体里认出要装哪条线。
+ *
+ * 空体、不是 JSON、没有 channel → 返回 null，由调用方沿用已存的通道：老前端照旧不带体调用，
+ * 不能把 canary 用户的 Worker 拉回正式版。带了 channel 但值不认识 → 'invalid'，要拒绝，
+ * 不能悄悄按已存通道装一遍让人以为切成功了。
+ */
+const readRequestedChannel = async (request: Request): Promise<AmsgBundleChannel | null | 'invalid'> => {
+  let body: unknown;
+  try {
+    body = JSON.parse(await request.text());
+  } catch {
+    return null;
+  }
+  if (!body || typeof body !== 'object' || !('channel' in body)) return null;
+  const raw = (body as { channel?: unknown }).channel;
+  if (raw === undefined) return null;
+  return parseAmsgBundleChannel(raw) ?? 'invalid';
+};
+
+/**
+ * `POST /self-update`：点了就装，不比指纹——手动点的人多半正是想强行重刷一遍。
+ *
+ * `storedChannel` 是诊断表里记着的通道（调用方读好传进来）。请求体可以带 `{ channel }` 换线；
+ * 换线成不成以装没装上为准，写回通道也是调用方在成功后做（结果里带着 channel）。
+ */
 export async function handleSelfUpdate(
   request: Request,
   env: SelfUpdateEnv,
+  storedChannel: AmsgBundleChannel = 'stable',
 ): Promise<SelfUpdateResult> {
   const gate = await authorizeSelfUpdate(request, env);
   if (!gate.ok) return gate;
+
+  const requested = await readRequestedChannel(request);
+  if (requested === 'invalid') {
+    return fail('INVALID_CHANNEL', '通道仅支持 stable 或 canary。');
+  }
+  const channel = requested ?? storedChannel;
+  // 自己指定了成品包地址的 Worker 换不了线：照样会从那个地址拉包，App 却以为加入了 canary。
+  if (channel !== storedChannel && customBundleUrl(env)) {
+    return fail(
+      'CUSTOM_BUNDLE_URL',
+      '此 Worker 通过 AMSG_BUNDLE_URL 指定了更新包地址，更新仅从该地址获取，无法切换通道。如需使用官方通道，请先删除此变量。',
+    );
+  }
 
   const scriptName = resolveScriptName(env, request.url);
   if (!scriptName) {
     return fail(
       'SCRIPT_NAME_UNKNOWN',
-      '认不出这个 Worker 叫什么（多半是套了代理域名）。给它加一条 CF_SCRIPT_NAME 变量，值填 Worker 的名字。',
+      '无法识别此 Worker 的名称（可能使用了代理域名）。请为其添加 CF_SCRIPT_NAME 变量，值填写 Worker 的名称。',
     );
   }
 
   // ③ 新代码先拿到手并验明正身，再碰线上的东西。
-  const fetched = await fetchLatestBundle(env);
+  const fetched = await fetchLatestBundle(env, channel);
   if (!fetched.ok) return fail('BUNDLE_INVALID', fetched.message);
 
-  return performSelfUpdate(env, gate.token, scriptName, fetched.bundle);
+  const result = await performSelfUpdate(env, gate.token, scriptName, fetched.bundle);
+  return result.ok ? { ...result, channel } : result;
 }

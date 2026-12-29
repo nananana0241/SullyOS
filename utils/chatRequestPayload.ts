@@ -1,4 +1,5 @@
 import { getMemoryPalaceHighWaterMarkForContext, selectCharacterContextMessages } from './chatContextRange';
+import type { ThinkingChainSettings } from './thinkingChainPrompt';
 import { expandHomeContextHistory } from './homeContextSegments';
 import { protectPendingChatTurn } from './storyTheaterTimeline';
 /**
@@ -19,14 +20,8 @@ import type { CharacterProfile, UserProfile, GroupProfile, Emoji, EmojiCategory,
 import { ChatPrompts, detectChatModeTransition } from './chatPrompts';
 import { ContextBuilder } from './context';
 import { injectMemoryPalace } from './memoryPalace/pipeline';
-import { renderLocalContextGuidance } from './memoryPalace/recallRouter';
-import { renderInteractionAdaptationGuidance } from './memoryPalace/interactionAdaptation';
-import { renderDeepEngagementGuidance } from './memoryPalace/deepEngagement';
-import { renderConversationEngagementGuidance } from './memoryPalace/conversationEngagement';
-import type { ConversationEngagementAnalysis } from './memoryPalace/conversationEngagement';
-import type { DeepEngagementAnalysis } from './memoryPalace/deepEngagement';
-import { buildHtmlPrompt } from './htmlPrompt';
-import { buildThinkingChainPrompt } from './thinkingChainPrompt';
+import { palaceRecallInputKey, renderSmartContextGuidance, type PreparedPalaceRecall } from './memoryPalace/smartContext';
+import { BILINGUAL_TAIL_REMINDER, buildChatOutputStylePrompt } from './chatOutputStylePrompt';
 import { buildMcdMiniAppContextBlock } from './mcdToolBridge';
 import type { McdMiniAppSnapshot } from './mcdToolBridge';
 import { buildLuckinMiniAppContextBlock, buildLuckinChatSystemBlock } from './luckinToolBridge';
@@ -37,14 +32,16 @@ import { buildCharacterImageBlock, IMAGE_TAIL_REMINDER } from './characterImageP
 import type { MusicCfg, Song, LyricLine, MusicPlaybackSnapshot, RecentTrackChange } from '../context/MusicContext';
 import { isPromptBuildSkipped, isSystemMessageMergeEnabled } from './devDebug';
 import { mergeSystemMessages } from './systemMessageMerge';
-import { normalizeTranslationLangLabel } from './translationLang';
 import { cleanApiMessages, flattenImageContentParts } from './promptMessageCleanup';
+import { fitChatImagesToBudget } from './chatImageBudget';
 import { materializeVisionDescriptions } from './visionApi';
 import type { RecallEntryPoint, RecallTrace } from './memoryPalace/trace';
 import { isChatConversationEntry } from './memoryPalace/trace';
 import { loadCollaborationFileCabinetBlock } from '../features/collaboration/chatLibrary';
 import { buildSARUserSurfaceRequest, selectSARUserSurfaceTargets } from './vrWorld/sarUserSurface';
 import { getSARModuleRuntimePlan } from './vrWorld/sarModuleRuntime';
+import type { WorldbookSceneId } from './worldbookScenes';
+import { loadCustomAppChatPrompt } from './customApps/shortcuts';
 
 export { cleanApiMessages, flattenImageContentParts } from './promptMessageCleanup';
 
@@ -57,10 +54,23 @@ export interface UserListeningContext {
 
 export interface BuildChatPayloadInput {
     signal?: AbortSignal;
+    /** 世界书生效场景，必填：私聊、QQ 桥、家园手机等调用方各自声明。 */
+    scene: WorldbookSceneId;
+    /** A preview holds the receipt until its reply is accepted. */
+    onRecallReceipt?: (ids: string[]) => void;
     /** Local phase timings only; no request content or telemetry. */
     onPreparationStage?: (event:ChatPreparationEvent)=>void;
     /** Replace ChatApp output/tool rules, retaining the same context pipeline and ordering. */
-    appPrompt?: { rules: string; scene: string };
+    appPrompt?: {
+        rules: string;
+        scene: string;
+        /** A live observation follows the last real exchange, without adding a fictitious chat turn. */
+        observation?: { automatic: boolean; cachedVision: boolean };
+        messages?: Array<{role: 'user' | 'assistant'; content: string}>;
+        /** A live companion can recall while its first reply is being generated.
+         * Resolve the planned utterance AFTER recall, BEFORE worldbook scanning/depth placement. */
+        prepareMessages?: () => Promise<Array<{role: 'user' | 'assistant'; content: string}>>;
+    };
     /** Present only while ChatApp is embedded in the home phone; never persisted. */
     homePhoneContext?: string;
     char: CharacterProfile;
@@ -106,7 +116,7 @@ export interface BuildChatPayloadInput {
     // 模式开关
     translationConfig?: TranslationConfig | { enabled: boolean; sourceLang: string; targetLang: string };
     htmlMode?: { enabled: boolean; customPrompt?: string };
-    thinkingChain?: { enabled: boolean; customPrompt?: string };
+    thinkingChain?: ThinkingChainSettings;
     /** 可选识图 API：开启后先把图片持久化转写为 [图片：描述]，主模型只接收文字。 */
     visionApiConfig?: VisionApiConfig;
     mcdMiniSnap?: McdMiniAppSnapshot;
@@ -151,6 +161,8 @@ export interface BuildChatPayloadResult {
     volatileTailIndex: number;
     /** 本轮记忆召回的脱敏 Trace；Prompt Build 被整体跳过时不存在。 */
     recallTrace?: RecallTrace;
+    /** 本轮召回正文、门牌与智能语境分析，供主动消息模板在同输入同配置时复用。 */
+    palaceRecall?: PreparedPalaceRecall;
     /** 调试用：bilingual / mcd 是否实际注入 */
     flags: {
         bilingualActive: boolean;
@@ -268,19 +280,34 @@ export async function buildChatRequestPayload(input: BuildChatPayloadInput): Pro
     const rawRecentMsgsHint = input.recentMsgsHint && !isChatConversationEntry(input.recallEntryPoint)
         ? input.recentMsgsHint.filter(message => visibleIds.has(message.id))
         : selectedHistory;
-    const useVisionDescriptions = input.visionApiConfig?.enabled === true;
+    const stickerVision = input.recallEntryPoint === 'chat_app' && char.stickerVision === true;
+    const materializeVision = input.visionApiConfig?.enabled === true;
+    // 借眼只允许识别本次授权的图片。历史沿用私聊已经保存的描述，不补识、不写回。
+    const useVisionDescriptions = materializeVision || !!input.appPrompt?.observation?.cachedVision;
     let historyMsgsForPrompt = selectedHistory;
     let recentMsgsHint = rawRecentMsgsHint;
 
-    if (useVisionDescriptions) {
+    if (materializeVision) {
         // historyMsgs 通常来自 DB、recentMsgsHint 通常来自 React state；按 id 合并后只识别一次，
         // 再把写回 metadata 的新快照映射回两套窗口，避免同一轮的 system/history 各跑一次识图。
         const uniqueMessages = new Map<number, Message>();
         for (const message of rawRecentMsgsHint) uniqueMessages.set(message.id, message);
         for (const message of selectedHistory) uniqueMessages.set(message.id, message);
+        const visionAppMeta = input.recallEntryPoint === 'home_3d'
+            ? { appId: 'room3d', appName: '3D家园' }
+            : input.recallEntryPoint === 'companion'
+                ? { appId: 'companion', appName: '同行' }
+            : input.recallEntryPoint === 'collaboration'
+                ? { appId: 'collaboration', appName: '协同工作' }
+                : input.recallEntryPoint === 'vr_world'
+                    ? { appId: 'vrworld', appName: '彼方' }
+                    : input.recallEntryPoint === 'world_home'
+                        ? { appId: 'worldhome', appName: '家园' }
+                        : { appId: 'chat', appName: '消息' };
         const prepared = await prepare('vision',()=>materializeVisionDescriptions(
             [...uniqueMessages.values()],
             input.visionApiConfig,
+            { ...visionAppMeta, charId: char.id, charName: char.name, purpose: '识图' }, stickerVision, input.signal,
         ));
         const preparedById = new Map(prepared.map(message => [message.id, message]));
         historyMsgsForPrompt = selectedHistory.map(message => preparedById.get(message.id) || message);
@@ -301,9 +328,9 @@ export async function buildChatRequestPayload(input: BuildChatPayloadInput): Pro
             userProfile,
             emojis,
             undefined,
-            { useVisionDescriptions, contextHighWaterMark, protectPendingChatTurn: true },
+            { useVisionDescriptions, stickerVision, contextHighWaterMark, protectPendingChatTurn: true },
         );
-        const cleanedApiMessages = cleanApiMessages(input.stripImages ? flattenImageContentParts(apiMessages) : apiMessages);
+        const cleanedApiMessages = cleanApiMessages(input.stripImages ? flattenImageContentParts(apiMessages) : await fitChatImagesToBudget(apiMessages));
         console.warn('[DevDebug] Prompt Build skipped: sending chat history without system prompt injection.');
         return {
             systemPrompt: '',
@@ -332,7 +359,7 @@ export async function buildChatRequestPayload(input: BuildChatPayloadInput): Pro
         recentMsgsHint,
         input.recallQueryHint,
         userProfile?.name,
-        { entryPoint: input.recallEntryPoint ?? 'chat_payload' },
+        { entryPoint: input.recallEntryPoint ?? 'chat_payload', onRecallReceipt: input.onRecallReceipt },
     ));
 
     input.signal?.throwIfAborted();
@@ -361,18 +388,26 @@ export async function buildChatRequestPayload(input: BuildChatPayloadInput): Pro
     // 真正要发送的历史为准，否则模型会收到特殊模式正文，却收不到「切回聊天格式」的提示。
     const returningFromMode = detectChatModeTransition(chronologicalHistory);
     // 在公共上下文管线之前准备实际历史，世界书触发和摆放共用这一份消息。
-    const { apiMessages } = ChatPrompts.buildMessageHistory(
+    const observation = input.appPrompt?.observation;
+    const { apiMessages, lastInteractionTs } = ChatPrompts.buildMessageHistory(
         historyMsgsForPrompt,
         contextLimit,
         char,
         userProfile,
         emojis,
         undefined,
-        { useVisionDescriptions, contextHighWaterMark, protectPendingChatTurn: true },
+        { useVisionDescriptions, stickerVision, contextHighWaterMark, protectPendingChatTurn: true, observation: !!observation },
     );
 
-    // ── 8. 剥离历史里旧的双语标签（stripImages 时先压平 image_url → 纯文本占位） ──
-    const cleanedApiMessages = cleanApiMessages(input.stripImages ? flattenImageContentParts(apiMessages) : apiMessages);
+    // ── 8. 剥离历史里旧的双语标签（stripImages 时先压平 image_url → 纯文本占位；
+    //       否则图片超预算时从最早的开始换成文字占位，最后一轮不动，见 chatImageBudget.ts） ──
+    const cleanedApiMessages = cleanApiMessages(input.stripImages ? flattenImageContentParts(apiMessages) : await fitChatImagesToBudget(apiMessages));
+    // Scene materials participate in keyword/depth handling, without fake private-message IDs.
+    if (input.appPrompt?.messages) cleanedApiMessages.push(...input.appPrompt.messages);
+    if (input.appPrompt?.prepareMessages) {
+        cleanedApiMessages.push(...await input.appPrompt.prepareMessages());
+        input.signal?.throwIfAborted();
+    }
 
     const parts = await prepare('prompt',()=>ChatPrompts.buildSystemPromptParts(
         char, userProfile, groups, emojis, categories, recentMsgsHint,
@@ -383,8 +418,12 @@ export async function buildChatRequestPayload(input: BuildChatPayloadInput): Pro
         recentTrackSwitch,
         {
             history: cleanedApiMessages,
+            scene: input.scene,
             timelyByWorker: input.timelyByWorker === true,
             includeUserLocation: isChatConversationEntry(input.recallEntryPoint),
+            // 借眼和线上私聊一样隔着手机。只复用时区提示，不借此启用位置、协同文件或私聊工具。
+            includeUserClock: (input.recallEntryPoint === 'chat_app' || !!observation) && !input.homePhoneContext,
+            observation: observation ? { automatic: observation.automatic, lastInteractionTs } : undefined,
             returningFromMode: returningFromMode || undefined,
             appRules: input.appPrompt?.rules,
         },
@@ -400,54 +439,12 @@ export async function buildChatRequestPayload(input: BuildChatPayloadInput): Pro
         : '';
     const sarEnvelopeActive = sarModulePlan?.requiresEnvelope === true;
 
-    // ── 4. 双语指令注入 ───────────────────────────────────
-    const sourceLang = normalizeTranslationLangLabel(translationConfig?.sourceLang);
-    const targetLang = normalizeTranslationLangLabel(translationConfig?.targetLang);
-    const bilingualActive = !input.appPrompt && !!(translationConfig?.enabled && sourceLang && targetLang);
-    if (bilingualActive && translationConfig) {
-        systemPrompt += `\n\n[CRITICAL: 双语输出模式 - 必须严格遵守]
-你的每句话都必须用以下XML标签格式输出双语内容：
-<翻译>
-<原文>${sourceLang}内容</原文>
-<译文>${targetLang}内容</译文>
-</翻译>
-
-规则：
-- 每句话单独包裹一个<翻译>标签
-- 多句话就输出多个<翻译>标签，一句一个
-- ${sarEnvelopeActive
-            ? 'SAR 模块生效中：最外层必须是 <SAR_MODULE_OUTPUT>；在 CHAR_TRUE 与 CHAR_SURFACE 字段内部，各自用完整的 <翻译> 标签包裹每句话。除这个 SAR 容器与字段标签外，不写散落文字'
-            : '<翻译>标签外不要写任何文字'}
-- 表情包命令 [[SEND_EMOJI: ...]] 放在所有<翻译>标签外面
-- 引用命令 [[QUOTE: ...]] 也放在所有<翻译>标签外面；引用内容请原样照抄用户说过的原文（不要翻译、不要包<翻译>标签）
-
-示例（${sourceLang}→${targetLang}）：
-<翻译>
-<原文>こんにちは！</原文>
-<译文>你好！</译文>
-</翻译>
-<翻译>
-<原文>今日は何する？</原文>
-<译文>今天做什么？</译文>
-</翻译>`;
-    }
-
-    // ── 5. HTML 卡片模式 ─────────────────────────────────
-    const htmlActive = !input.appPrompt && !!htmlMode?.enabled;
-    if (htmlActive) {
-        systemPrompt += `\n\n${buildHtmlPrompt(htmlMode?.customPrompt)}`;
-    }
-
-    // ── 6. 思考链提示词 ───────────────────────────────────
-    const thinkingActive = !input.appPrompt && !!thinkingChain?.enabled;
-    if (thinkingActive) {
-        const userName = (userProfile?.name && userProfile.name.trim()) || '用户';
-        systemPrompt += `\n\n${buildThinkingChainPrompt(char.name, userName)}`;
-        const extra = (thinkingChain?.customPrompt || '').trim();
-        if (extra) {
-            systemPrompt += `\n\n## 用户对内心独白的额外要求\n${extra}`;
-        }
-    }
+    const { prompt: outputStylePrompt, bilingualActive, htmlActive, thinkingActive } = buildChatOutputStylePrompt({
+        charName: char.name,
+        userName: userProfile?.name,
+        ...(!input.appPrompt ? { translationConfig, htmlMode, thinkingChain, sarEnvelopeActive } : {}),
+    });
+    systemPrompt += outputStylePrompt;
 
     const messagesWithWorldbookDepth = parts.history;
 
@@ -469,7 +466,7 @@ export async function buildChatRequestPayload(input: BuildChatPayloadInput): Pro
         }
     }
 
-    // ── 9c. 瑞幸聊天点单模式 (角色直接调真实工具；含实时定位/会话状态 → 易变尾段) ──
+    // ── 9c. 瑞幸聊天点单模式 (角色直接调真实工具；含选定位置的名称和会话状态 → 易变尾段；坐标不进提示词，见 utils/luckinLocation.ts) ──
     const luckinChatActive = !!luckinChat?.active;
     if (luckinChatActive) {
         const block = buildLuckinChatSystemBlock(luckinChat, recentMsgsHint, userProfile?.name || '用户');
@@ -509,21 +506,20 @@ export async function buildChatRequestPayload(input: BuildChatPayloadInput): Pro
         systemPrompt += imageBlock;
     }
 
+    // ── 9f. 自定义 App 供角色使用（docs/custom-apps.md「供角色使用」） ──
+    // 只给私聊：别的调用方（协同、家园、同行、桌宠、彼方、哔哔、QQ 桥）的回复不解析快捷方式标签。
+    // 清单几轮不变进稳定段，状态进易变尾段。即时对话的 Worker 不补这两块，所以不看 timelyByWorker。
+    if (input.scene === 'chat.private' && !input.appPrompt) {
+        const { shortcuts, status } = await loadCustomAppChatPrompt({ scene: 'chat.private', characterId: char.id });
+        if (shortcuts) systemPrompt += `\n\n${shortcuts}\n`;
+        if (status) volatileTail += `\n\n${status}\n`;
+    }
+
     // ── 10. recency 钢印归位 + 组装 fullMessages ─────────
     // 私聊与 3D 家园共用本地语境分析：它告诉主模型“这句话此刻在做什么”，
     // 不指定具体记忆答案、不改变角色人格，也不进入其他 App 的专属写作提示。
     if (isChatConversationEntry(input.recallEntryPoint)) {
-        volatileTail += renderLocalContextGuidance(recallTrace.contextAnalyzer);
-        volatileTail += renderInteractionAdaptationGuidance(recallTrace.interactionAdaptation?.analysis);
-        const engagementTrace = recallTrace.deepEngagement;
-        if (engagementTrace?.engine === 'legacy_depth') {
-            volatileTail += renderDeepEngagementGuidance(engagementTrace.analysis as DeepEngagementAnalysis | undefined);
-        } else if (engagementTrace?.engine === 'conversation_v2') {
-            // M3 核心原则常驻；分析结果只决定是否在后面追加当轮状态策略。
-            volatileTail += renderConversationEngagementGuidance(
-                engagementTrace.analysis as ConversationEngagementAnalysis | undefined,
-            );
-        }
+        volatileTail += renderSmartContextGuidance(recallTrace, false, char.name);
         if (char.chatCollaborationEnabled) {
             volatileTail += await prepare('collaboration',()=>loadCollaborationFileCabinetBlock(
                 char.id,
@@ -555,7 +551,7 @@ export async function buildChatRequestPayload(input: BuildChatPayloadInput): Pro
             role: 'system',
             content: sarEnvelopeActive
                 ? `[Reminder: 最外层输出 <SAR_MODULE_OUTPUT>；CHAR_TRUE 和 CHAR_SURFACE 内的每个气泡都分别使用完整的 <翻译><原文>...</原文><译文>...</译文></翻译>，原文/译文语义一致，一句一个标签。]`
-                : `[Reminder: 每句话必须用 <翻译><原文>...</原文><译文>...</译文></翻译> 标签包裹。一句一个标签。绝对不能省略。]`,
+                : BILINGUAL_TAIL_REMINDER,
         });
     }
     if (mcpChatActive && !input.timelyByWorker) {
@@ -605,6 +601,12 @@ export async function buildChatRequestPayload(input: BuildChatPayloadInput): Pro
     }
     input.signal?.throwIfAborted();
 
+    if (!input.appPrompt || input.recallEntryPoint === 'home_3d') {
+        const {homeVisitPrompt}=await import('./homeVisits');
+        const visits=await homeVisitPrompt(char);
+        if(visits)fullMessages.push({role:'system',content:visits});
+        input.signal?.throwIfAborted();
+    }
     // Dev 开关：多条 system 合并成开头一条，A/B 对照中转适配层对多 system 的计量行为。
     let finalMessages = fullMessages;
     if (isSystemMessageMergeEnabled()) {
@@ -622,6 +624,12 @@ export async function buildChatRequestPayload(input: BuildChatPayloadInput): Pro
         volatileTailIndex: finalMessages === fullMessages ? volatileTailIndex : -1,
         amsg2ExpiredNoticeIds,
         recallTrace,
+        palaceRecall: {
+            memoryPalaceInjection: char.memoryPalaceInjection || '',
+            roomPlatesInjection: char.roomPlatesInjection || '',
+            trace: recallTrace,
+            inputKey: palaceRecallInputKey(char, recentMsgsHint, userProfile?.name, input.recallQueryHint),
+        },
         flags: { bilingualActive, mcdActive, luckinActive, luckinChatActive, mcpChatActive, imageChatActive, htmlActive, thinkingActive, sarModuleActive: !!sarModuleBlock, promptBuildSkipped: false },
     };
 }

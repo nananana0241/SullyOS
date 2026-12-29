@@ -4,8 +4,8 @@
  */
 import { describe, it, expect, afterAll } from 'vitest';
 import {
-    buildLifeRecordInjection, computePeriodStatus, executeLifeDirectives, resolveLifeRecordCard,
-    getPeriodIntervals, isMedPlanDueToday, lifeToday,
+    buildLifeRecordInjection, computePeriodStatus, executeLifeDirectives, mergeLifeRecordReview, resolveLifeRecordCard,
+    weeklyWorkoutCount, buildMedSchedule, getPeriodIntervals, isMedPlanDueToday, lifeAddDays, lifeToday,
 } from './lifeRecords';
 import { DB } from './db';
 import { CharacterProfile, LifeRecord, MedPlan, Message } from '../types';
@@ -25,6 +25,48 @@ const mkChar = (overrides?: Partial<CharacterProfile>): CharacterProfile => ({
     lifeRecordEnabled: true,
     ...overrides,
 } as unknown as CharacterProfile);
+
+describe('生活记录更正与锻炼周目标', () => {
+    it('按记录计次，兼容无名称的旧手环消耗、时长和手动排除', () => {
+        const date = '2026-12-15';
+        const workout = (payload: LifeRecord['payload'], extra?: Partial<LifeRecord>) =>
+            mkPeriod('start', date, {module:'exercise',kind:'band_summary',payload,...extra});
+        const rows = [
+            workout({activity:'慢跑'}, {kind:'session'}), workout({activity:'慢跑 2'}, {kind:'session'}),
+            workout({activeKcal:120}), workout({duration:'30分钟'}), workout({steps:123,countsAsWorkout:true}),
+            workout({steps:4000}), workout({activeKcal:100,countsAsWorkout:false}),
+            workout({activeKcal:100},{reviewStatus:'rejected'}), workout({activeKcal:100},{date:'2026-12-13'}),
+            workout({activeKcal:100},{date:'2026-12-16'}),
+        ];
+        expect(weeklyWorkoutCount(rows, date, date)).toBe(5);
+        expect(weeklyWorkoutCount(rows, '2026-12-13', date)).toBe(1);
+        expect(weeklyWorkoutCount(rows.slice(1), date, date)).toBe(4);
+    });
+    it('拆餐写入失败会回滚，旧表单不能复活撤销或删除的记录', async () => {
+        const first = mkPeriod('start', lifeToday(), {module:'diet',kind:'meal',payload:{text:'早餐和午餐'},recordedBy:'alice',reviewStatus:'active'});
+        await DB.saveLifeRecord(first);
+        const next = {...first,payload:{text:'早餐'}};
+        await expect(DB.editLifeRecord(first,next,{...first})).rejects.toThrow();
+        expect(await DB.getLifeRecordById(first.id)).toEqual(first);
+        await DB.saveLifeRecord({...first,reviewStatus:'rejected'});
+        await expect(DB.editLifeRecord(first,next)).rejects.toThrow();
+        await DB.deleteLifeRecord(first.id);
+        await expect(DB.editLifeRecord(first,next)).rejects.toThrow();
+        expect(await DB.getLifeRecordById(first.id)).toBeNull();
+    });
+    it('修改收支会同步角色镜像，并保留原流水编号', async () => {
+        const tx = {id:'ledger-edit',category:'general',dateStr:lifeToday(),amount:12,note:'早饭',timestamp:Date.now()};
+        const mirror = mkPeriod('start',lifeToday(),{module:'expense',kind:'expense',bankTxId:tx.id,recordedBy:'alice'});
+        await DB.saveTransaction(tx);
+        await DB.saveLifeRecord(mirror);
+        const next = {...tx,amount:10,note:'退款',type:'income' as const};
+        await DB.editLifeTransaction(tx,next,mirror);
+        expect((await DB.getAllTransactions()).find(t=>t.id===tx.id)).toEqual(next);
+        expect(await DB.getLifeRecordById(mirror.id)).toMatchObject({bankTxId:tx.id,kind:'income',payload:{amount:10,note:'退款'}});
+        await DB.deleteTransaction(tx.id);
+        await DB.deleteLifeRecord(mirror.id);
+    });
+});
 
 describe('computePeriodStatus 生理期状态机', () => {
     it('只有 start：在经期中，天数 1-based', () => {
@@ -126,6 +168,81 @@ describe('isMedPlanDueToday 药盒频率', () => {
     });
 });
 
+describe('药盒按打卡日顺延', () => {
+    const plan: MedPlan = {
+        id: 'am', name: '计划甲', time: '08:00', enabled: true, createdAt: 1,
+        startDate: '2026-07-01', intervalDays: 3, carryForward: true,
+    };
+    const log = (date: string, planId: string | undefined = plan.id): LifeRecord => ({
+        id: date, module: 'med', kind: 'taken', date, timestamp: 1,
+        payload: { name: plan.name, planId }, recordedBy: 'user', reviewStatus: 'confirmed',
+    });
+    const first = log('2026-07-01');
+    const state = (day: string, records: LifeRecord[], p = plan) => buildMedSchedule([p], records, day).entries[0];
+
+    it('4 日未打卡延到 5 日，勾选后仍能撤销，下一次为 8 日', () => {
+        const records = [first];
+        expect(state('2026-07-05', records)).toMatchObject({ due: true, carried: true, nextDate: '2026-07-05' });
+        const later = log('2026-07-05');
+        expect(state(later.date, [later, first])).toMatchObject({ due: true, taken: later, nextDate: '2026-07-08' });
+        expect(state('2026-07-07', [later, first]).due).toBe(false);
+        expect(state('2026-07-08', [first, later]).due).toBe(true);
+        expect(state('2026-07-06', records).carried).toBe(true);
+        expect(state('2026-07-07', [later, first], { ...plan, carryForward: false }).due).toBe(true);
+        expect(state('2026-07-05', records, { ...plan, carryForward: undefined }).due).toBe(false);
+    });
+
+    it('补记、否决、跨月及跨年按有效记录日重算，未来预排不逐日累积', () => {
+        const backfill = log('2026-07-04');
+        expect(state('2026-07-05', [backfill, first])).toMatchObject({ due: false, nextDate: '2026-07-07' });
+        expect(state('2026-07-05', [{ ...backfill, reviewStatus: 'rejected' }, log('2026-07-08')]).carried).toBe(true);
+        expect(state('2026-07-05', [log('2026-06-30'), first]).carried).toBe(true);
+        expect(state('2027-01-01', [log('2026-12-30')])).toMatchObject({ due: false, nextDate: '2027-01-02' });
+        const preview = (date: string) => buildMedSchedule([plan], [first], date, '2026-07-05').entries[0];
+        expect(preview('2026-07-06').due).toBe(false);
+        expect(preview('2026-07-08').due).toBe(true);
+    });
+
+    it('首次未打卡也能顺延，疗程外、停用时不显示，最后一天不延长疗程', () => {
+        const course: MedPlan = { ...plan, planKind: 'course', endDate: '2026-07-05' };
+        expect(state('2026-06-30', [], course).due).toBe(false);
+        expect(state('2026-07-05', [], course).carried).toBe(true);
+        expect(state('2026-07-05', [log('2026-07-05')], course).nextDate).toBeUndefined();
+        expect(state('2026-07-06', [], course).due).toBe(false);
+        expect(isMedPlanDueToday({ ...course, enabled: false }, '2026-07-04', [first])).toBe(false);
+    });
+
+    it('按计划编号区分早晚，同名代记仅在唯一匹配时归入计划', () => {
+        const pm = { ...plan, id: 'pm', time: '20:00' };
+        const unbound = { ...first, payload: { name: plan.name }, reviewStatus: 'active' as const };
+        const pair = buildMedSchedule([plan, pm], [first, unbound], first.date);
+        expect(pair.entries.map(e => e.taken)).toEqual([first, undefined]);
+        expect(pair.otherRecords).toEqual([unbound]);
+        expect(state('2026-07-02', [unbound]).due).toBe(false);
+        expect(state('2026-07-02', [log(first.date, 'deleted')]).due).toBe(true);
+    });
+
+    it('聊天用同一待核对结果，定时快照给出绝对计划日，关闭角色权限后不注入', async () => {
+        const today = lifeToday();
+        const p = { ...plan, startDate: lifeAddDays(today, -4) };
+        const record = log(today);
+        await DB.saveMedPlan(p);
+        try {
+            const live = await buildLifeRecordInjection(mkChar(), '小鱼', { forFirePack: false });
+            expect(live).toContain('顺延待核对');
+            await DB.saveLifeRecord(record);
+            const packed = await buildLifeRecordInjection(mkChar(), '小鱼', { forFirePack: true });
+            expect(packed).toContain('下次计划日 ' + lifeAddDays(today, 3));
+            expect(packed).not.toContain('今日待服');
+            const hidden = await buildLifeRecordInjection(mkChar({ lifeRecordMedEnabled: false }), '小鱼', { forFirePack: true });
+            expect(hidden).not.toContain(plan.name);
+        } finally {
+            await DB.deleteLifeRecord(record.id);
+            await DB.deleteMedPlan(plan.id);
+        }
+    });
+});
+
 describe('executeLifeDirectives 代记指令', () => {
     it('MED 指令：写记录 + 落 life_card + 剥 tag', async () => {
         const char = mkChar();
@@ -167,7 +284,7 @@ describe('executeLifeDirectives 代记指令', () => {
         expect(records).toHaveLength(0);
 
         const msgs = await DB.getMessagesByCharId(char.id, true);
-        expect(msgs.some((m: Message) => m.role === 'system' && m.content.includes('没记成')
+        expect(msgs.some((m: Message) => m.role === 'system' && m.content.includes('本次未能记录')
             && m.content.includes('生活记录功能已关闭'))).toBe(true);
     });
 
@@ -181,7 +298,7 @@ describe('executeLifeDirectives 代记指令', () => {
         const msgs = await DB.getMessagesByCharId(char.id, true);
         const note = msgs.find((m: Message) => m.role === 'system');
         expect(note?.content).toContain('锻炼');
-        expect(note?.content).toContain('没记成');
+        expect(note?.content).toContain('本次未能记录');
     });
 
     it('格式非法的指令仍然静默剥掉（模型手滑，没什么可交代的）', async () => {
@@ -192,7 +309,7 @@ describe('executeLifeDirectives 代记指令', () => {
         expect(msgs).toHaveLength(0);
     });
 
-    it('传了 inheritMeta：生活卡和「没记成」提示都带上这条推送的标记', async () => {
+    it('传了 inheritMeta：生活卡和「未能记录」提示都带上这条推送的标记', async () => {
         const meta = { source: 'active_msg_2', activeMsg2: { messageId: 'push-life' } };
 
         const charOn = mkChar({ name: '有开关' });
@@ -207,6 +324,38 @@ describe('executeLifeDirectives 代记指令', () => {
         const note = (await DB.getMessagesByCharId(charOff.id, true))
             .find((m: Message) => m.role === 'system');
         expect(note!.metadata.activeMsg2.messageId).toBe('push-life');
+    });
+
+    it('确认代记后只合并复核状态，保留新消息和并发更新的字段', async () => {
+        const char = mkChar();
+        await executeLifeDirectives('[[LIFE:EXPENSE|29|车票]]', char, noToast);
+        const [card] = await DB.getMessagesByCharId(char.id, true);
+        const current = { ...card, content: '更新后的摘要', metadata: { ...card.metadata, thinkingChain: '刚刚补回' } };
+        const newer = { ...card, id: card.id + 1 };
+        const messages = [current, newer];
+
+        await resolveLifeRecordCard(card, 'confirmed');
+        const saved = await DB.getMessageById(card.id);
+        const next = mergeLifeRecordReview(messages, card, saved);
+        expect(next[0]).toEqual({ ...current, metadata: {
+            ...current.metadata, reviewStatus: 'confirmed', resolvedAt: saved!.metadata.resolvedAt,
+        } });
+        expect(next[1]).toBe(newer);
+        expect(messages[0].metadata.reviewStatus).toBe('active');
+        const record = await DB.getLifeRecordById(card.metadata.recordId);
+        expect(record?.reviewStatus).toBe('confirmed');
+        expect((await DB.getAllTransactions()).some(tx => tx.id === record?.bankTxId)).toBe(true);
+
+        // 读盘期间切换角色、删除原卡、替换同 ID 的记录或已经复核都不回填。
+        for (const rows of [
+            [{ ...current, charId: 'other' }],
+            [newer],
+            [{ ...current, metadata: { ...current.metadata, recordId: 'other' } }],
+            [{ ...current, metadata: { ...current.metadata, reviewStatus: 'rejected' } }],
+        ]) expect(mergeLifeRecordReview(rows, card, saved)).toBe(rows);
+        expect(mergeLifeRecordReview(messages, card, null)).toBe(messages);
+        expect(mergeLifeRecordReview(messages, card, card)).toBe(messages);
+        expect(mergeLifeRecordReview(messages, card, { ...saved!, charId: 'other' })).toBe(messages);
     });
 
     it('EXPENSE：同步写银行流水，否决时回滚删除', async () => {
@@ -230,6 +379,24 @@ describe('executeLifeDirectives 代记指令', () => {
         expect(after!.pendingFeedback).toBe(true);
         txs = await DB.getAllTransactions();
         expect(txs.some(t => t.id === rec.bankTxId)).toBe(false);
+    });
+
+    it('INCOME：收入独立于同额支出，重复指令去重且否决仅撤销收入', async () => {
+        const char = mkChar();
+        const note = `稿费-${char.id}`;
+        await executeLifeDirectives(`[[LIFE:EXPENSE|120|${note}]]`, char, noToast);
+        await executeLifeDirectives(`[[LIFE:INCOME|120|${note}]]`, char, noToast);
+        await executeLifeDirectives(`[[LIFE:INCOME|120|${note}]]`, char, noToast);
+        const records = (await DB.getAllLifeRecords()).filter(r => r.recordedBy === char.id);
+        expect(records.map(r => r.kind).sort()).toEqual(['expense','income']);
+        const txs = (await DB.getAllTransactions()).filter(t => t.note === note);
+        expect(txs.map(t => t.type).sort()).toEqual(['expense','income']);
+        const prompt = await buildLifeRecordInjection(char, '用户', {forFirePack:false});
+        expect(prompt).toContain('[[LIFE:INCOME|金额|来源]]');
+        expect(prompt).toContain(`收入 ${note} 120`);
+        const card = (await DB.getMessagesByCharId(char.id,true)).find(m => m.type === 'life_card' && m.metadata.kind === 'income' && !m.metadata.duplicate)!;
+        await resolveLifeRecordCard(card, 'rejected');
+        expect((await DB.getAllTransactions()).filter(t => t.note === note).map(t => t.type)).toEqual(['expense']);
     });
 
     it('不在经期时收到 PERIOD_END：按"无需记录"处理，不写库', async () => {
@@ -326,7 +493,7 @@ describe('全局隐藏模块（长按页签隐藏）', () => {
     });
 
     it('全部模块隐藏：整段注入为空', async () => {
-        await DB.saveLifeRecordSettings({ id: 'main', hiddenModules: ['period', 'med', 'expense', 'exercise'] });
+        await DB.saveLifeRecordSettings({ id: 'main', hiddenModules: ['diet', 'water', 'sleep', 'period', 'med', 'expense', 'exercise'] });
         const char = mkChar();
         const text = await buildLifeRecordInjection(char, '小鱼', { forFirePack: false });
         expect(text).toBe('');
@@ -420,7 +587,84 @@ describe('注入文本里的金额只到分位', () => {
             } as any);
         }
         const text = await buildLifeRecordInjection(char, '小明', { forFirePack: false });
-        expect(text).toContain('合计 49.86');
+        expect(text).toContain('支出 49.86');
         expect(text).not.toMatch(/\d+\.\d{3,}/);
     });
+});
+
+describe('饮食、饮水与睡眠扩展（关注指标白名单 & 代记）', () => {
+    afterAll(async () => {
+        await DB.saveLifeRecordSettings({ id: 'main', hiddenModules: [] });
+    });
+
+    it('饮食纯文字模式（dietVisibleMetrics=[]）不向提示词泄露任何卡路里或宏量数字', async () => {
+        await DB.saveLifeRecordSettings({ id: 'main', hiddenModules: [], dietVisibleMetrics: [] });
+        await DB.saveLifeRecord({
+            id: `life-diet-pure-${Date.now()}`,
+            module: 'diet',
+            kind: 'meal',
+            date: lifeToday(),
+            timestamp: Date.now(),
+            payload: { text: '牛肉面一碗', metrics: { kcal: 680, carb: 85, protein: 32, sodium: 1400 } },
+            recordedBy: 'user',
+            reviewStatus: 'confirmed',
+        });
+        const live = await buildLifeRecordInjection(mkChar(), '小满', { forFirePack: false });
+        expect(live).toContain('牛肉面一碗');
+        expect(live).not.toContain('680');
+        expect(live).not.toContain('1400');
+
+        // 只开启蛋白质与碳水时，只注入这两项，不出现热量与钠
+        await DB.saveLifeRecordSettings({ id: 'main', hiddenModules: [], dietVisibleMetrics: ['carb', 'protein'] });
+        const selective = await buildLifeRecordInjection(mkChar(), '小满', { forFirePack: false });
+        expect(selective).toContain('碳水约');
+        expect(selective).toContain('蛋白质约');
+        expect(selective).not.toContain('680');
+        expect(selective).not.toContain('1400');
+    });
+
+    it('[[LIFE:MEAL]] / [[LIFE:WATER]] / [[LIFE:SLEEP]] 解析落卡且 fire_pack 保持绝对日期', async () => {
+        await DB.saveLifeRecordSettings({ id: 'main', hiddenModules: [] });
+        const char = mkChar();
+        const cleaned = await executeLifeDirectives(
+            '多喝点温水[[LIFE:WATER|300|柠檬水]]\n[[LIFE:MEAL|全麦三明治]]\n[[LIFE:SLEEP|昨晚睡了7个半小时]]',
+            char,
+            noToast,
+        );
+        expect(cleaned).toBe('多喝点温水');
+        const all = (await DB.getAllLifeRecords()).filter(r => r.recordedBy === char.id);
+        expect(all.some(r => r.module === 'water' && r.payload.amountMl === 300 && r.payload.drinkType === '柠檬水')).toBe(true);
+        expect(all.some(r => r.module === 'diet' && r.payload.text === '全麦三明治')).toBe(true);
+        expect(all.some(r => r.module === 'sleep' && r.payload.note === '昨晚睡了7个半小时')).toBe(true);
+
+        const packed = await buildLifeRecordInjection(char, '小满', { forFirePack: true });
+        for (const stale of ['今日饮食', '今日饮水', '今日记录']) {
+            expect(packed).not.toContain(stale);
+        }
+    });
+});
+
+it('never injects private or ambiguous same-name tracker values', async () => {
+    const settings = await DB.getLifeRecordSettings();
+    const rows = ['public', 'private', 'legacy'].map(id => ({
+        id: 'scope-' + id, module: 'custom' as const, kind: 'choice', date: lifeToday(), timestamp: 1,
+        payload: {name:'同名便签', value:id + '-value', ...(id === 'legacy' ? {} : {trackerId:id})},
+        reviewStatus: 'confirmed' as const, recordedBy:'user',
+    }));
+    try {
+        await DB.saveLifeRecordSettings({id:'main',customTrackers:[
+            {id:'public',name:'同名便签',kind:'choice',injectToChar:true},
+            {id:'private',name:'同名便签',kind:'choice',injectToChar:false},
+        ]});
+        await DB.saveLifeRecords(rows);
+        for (const forFirePack of [false,true]) {
+            const text = await buildLifeRecordInjection(mkChar(),'用户',{forFirePack});
+            expect(text).toContain('public-value');
+            expect(text).not.toContain('private-value');
+            expect(text).not.toContain('legacy-value');
+        }
+    } finally {
+        for (const row of rows) await DB.deleteLifeRecord(row.id);
+        await DB.saveLifeRecordSettings(settings || {id:'main'});
+    }
 });

@@ -8,8 +8,14 @@
  * 零浏览器 / 零 worker 运行时依赖（会被打进 amsg worker bundle）。
  */
 
+import { isEmptyCompletionAtOutputLimit, outputLimitMessageFixed, readFinishReason } from './outputLimit';
+import { withReasoningEffort, type ReasoningEffort } from './reasoningEffort';
+
+/** 评估请求写死的输出上限：部分中转不传 max_tokens 时默认很小，评估输出很长，会被截成半截 JSON。 */
+const EVAL_MAX_TOKENS = 8000;
+
 /** 副 API 凭据（没单独配就是主 API 那一份）。 */
-export interface EmotionEvalApi { baseUrl: string; apiKey: string; model: string }
+export interface EmotionEvalApi { baseUrl: string; apiKey: string; model: string; reasoningEffort?: ReasoningEffort }
 
 export const EMOTION_EVAL_SYSTEM_SLOT = '__EMOTION_EVAL_SYSTEM_PROMPT__';
 export const EMOTION_EVAL_HISTORY_SLOT = '__EMOTION_EVAL_HISTORY__';
@@ -86,12 +92,20 @@ export const maskAndSnip = (text: string, apiKey: string): string => {
   return snippet.slice(0, ERROR_SNIPPET_MAX);
 };
 
+/** 评估响应里供应商回报的 token 用量（只取标准入/出两个数）。 */
+export interface EmotionEvalUsage {
+  promptTokens?: number;
+  completionTokens?: number;
+}
+
 /** 一次评估的结局：拿到原文，或者一句能给用户看的短失败原因。 */
 export interface EmotionEvalOutcome {
   /** 评估模型的输出原文；没跑出来时为 null。 */
   raw: string | null;
   /** 没跑出来的原因（人话、一句话）；成功时为 null。 */
   error: string | null;
+  /** 供应商回报的 token 用量；未返回或请求失败时为空。 */
+  usage?: EmotionEvalUsage;
 }
 
 /**
@@ -117,38 +131,60 @@ export const requestEmotionEval = async (
         'Content-Type': 'application/json',
         Authorization: `Bearer ${api.apiKey || 'sk-none'}`,
       },
-      body: JSON.stringify({
+      body: JSON.stringify(withReasoningEffort({
         model: api.model,
         messages: [{ role: 'user', content: promptContent }],
         temperature: 0.85,
-        // 显式给足输出额度：部分中转不传 max_tokens 时默认很小，评估输出很长，
-        // 会被截成半截 JSON。
-        max_tokens: 8000,
+        max_tokens: EVAL_MAX_TOKENS,
         stream: false,
-      }),
+      }, api)),
       signal: controller.signal,
     });
     if (!res.ok) {
-      // 正文可能是 HTML 错误页，截一小段够定位即可。
+      // 正文可能是 HTML 错误页，提取标题摘要避免把原始标签弹进前台 Toast。
       let body = '';
       try { body = await res.text(); } catch { /* 读不出正文就只报状态码 */ }
       console.warn('[emotion-eval] 副 API 拒了这次评估（主流程不受影响）', res.status);
-      const snippet = maskAndSnip(body, api.apiKey);
+      const trimmedBody = body.trim();
+      let cleanedBody = body;
+      if (/^(?:<!doctype\s+html|<html\b|<head\b|<body\b|<title\b|<!--)/i.test(trimmedBody)) {
+        const titleMatch = trimmedBody.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+        const title = titleMatch?.[1]?.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+        cleanedBody = title ? `HTML 错误页 (${title.slice(0, 80)})` : 'HTML 错误页';
+      }
+      const snippet = maskAndSnip(cleanedBody, api.apiKey);
       return { raw: null, error: `副 API HTTP ${res.status}${snippet ? `：${snippet}` : ''}` };
     }
     const data = await res.json() as any;
+    const rawUsage = data?.usage;
+    const promptTokens = typeof rawUsage?.prompt_tokens === 'number' && Number.isFinite(rawUsage.prompt_tokens)
+      ? rawUsage.prompt_tokens : undefined;
+    const completionTokens = typeof rawUsage?.completion_tokens === 'number' && Number.isFinite(rawUsage.completion_tokens)
+      ? rawUsage.completion_tokens : undefined;
+    const usage: EmotionEvalUsage | undefined = (promptTokens !== undefined || completionTokens !== undefined)
+      ? {
+        ...(promptTokens !== undefined ? { promptTokens } : {}),
+        ...(completionTokens !== undefined ? { completionTokens } : {}),
+      }
+      : undefined;
+    // 达到上限且没有正文：思考把额度用光了，reasoning_content 里是一段没写完的思考，
+    // 不能拿它当评估结果去解析，直接按失败报（上限写死，用短版）。
+    if (isEmptyCompletionAtOutputLimit(data)) {
+      return { raw: null, error: outputLimitMessageFixed(EVAL_MAX_TOKENS), ...(usage ? { usage } : {}) };
+    }
     // 个别中转把全部输出塞进 reasoning_content 而 content 留空——与客户端
     // utils/emotionApply.ts 的 extractAssistantText 同一套兜底。
     const message = data?.choices?.[0]?.message;
     const raw = flattenEvalContent(message?.content)
-      || (typeof message?.reasoning_content === 'string' ? message.reasoning_content : '');
+      || (!message?.anthropic_thinking?.length && typeof message?.reasoning_content === 'string' ? message.reasoning_content : '');
     if (!raw.trim()) {
       return {
         raw: null,
-        error: `评估模型没有输出内容（finish_reason: ${data?.choices?.[0]?.finish_reason ?? '?'}）`,
+        error: `评估模型没有输出内容（finish_reason: ${readFinishReason(data) ?? '?'}）`,
+        ...(usage ? { usage } : {}),
       };
     }
-    return { raw, error: null };
+    return { raw, error: null, ...(usage ? { usage } : {}) };
   } catch (error) {
     if (signal?.aborted) return { raw: null, error: null };
     console.warn('[emotion-eval] 评估失败（主流程不受影响）', error);
@@ -156,8 +192,8 @@ export const requestEmotionEval = async (
     // 异常消息同样过打码：fetch 异常一般不含请求头，但 URL 解析类错误会回显传入的
     // 地址，用户把 key 拼在 baseUrl 里时不打码就漏了。
     const reason = controller.signal.aborted
-      ? `评估超时（${Math.round(timeoutMs / 1000)} 秒没回来）`
-      : `评估请求没发出去：${maskAndSnip(error instanceof Error ? error.message : String(error), api.apiKey)}`;
+      ? `评估超时（${Math.round(timeoutMs / 1000)} 秒未返回）`
+      : `评估请求发送失败：${maskAndSnip(error instanceof Error ? error.message : String(error), api.apiKey)}`;
     return { raw: null, error: reason };
   } finally {
     clearTimeout(timer);

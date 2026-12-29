@@ -22,7 +22,12 @@ export async function embedBeautyCaptureImages(root: HTMLElement, signal?: Abort
       let loaded = false;
       let httpStatus: number | undefined;
       try {
-        const response = await waitForBeautyCapture(fetch(url.href, { signal: controller.signal, credentials: 'omit' }), controller.signal);
+        const request: RequestInit & { __sullyHandlesFailure: boolean } = {
+          signal: controller.signal,
+          credentials: 'omit',
+          __sullyHandlesFailure: /^https?:$/.test(url.protocol) && url.origin !== location.origin,
+        };
+        const response = await waitForBeautyCapture(fetch(url.href, request), controller.signal);
         if (!response.ok) { httpStatus = response.status; throw Error('图片下载失败'); }
         const blob = await waitForBeautyCapture(response.blob(), controller.signal);
         loaded = true;
@@ -46,7 +51,7 @@ export async function embedBeautyCaptureImages(root: HTMLElement, signal?: Abort
           ? '封面图片解码或绘制失败，请检查图片格式和尺寸后重试'
           : url.protocol === 'http:' || url.protocol === 'https:'
             ? `封面图片加载失败（${url.host}），可能是图床跨域限制或网络问题。请更换可跨域访问的图片，或稍后重试`
-            : '封面本地图片读取失败，请重新打开预览后重试；若仍失败，请重新导入这张图片';
+            : '封面本地图片读取失败，请重新打开预览后重试；若仍失败，请重新导入该图片';
         throw Error(`${reason}；不会提交缺图封面。`);
       } finally {
         clearTimeout(timer);

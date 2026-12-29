@@ -9,8 +9,9 @@
  * 工具循环本体在 hooks/useChatAI.ts（对标 luckinChat 循环）。
  */
 
+import { splitInlineThinking } from './assistantThinking';
 import { getEnabledMcpServers, type McpServerConfig, type McpToolDef } from './mcpClient';
-import { buildMcpNameMap, type FakedMcpCall as FakedMcpCallCore, type McpResolvedToolCore } from './mcpFireCore';
+import { buildMcpNameMap, MCP_TAIL_REMINDER, type FakedMcpCall as FakedMcpCallCore, type McpResolvedToolCore } from './mcpFireCore';
 
 // 结果格式化和正文假调用解析都是纯逻辑，住在 mcpFireCore 里给浏览器和 amsg
 // worker 共用；这里按原名转出来，调用方的引用路径不用动。
@@ -19,6 +20,7 @@ export {
     formatMcpToolResult,
     stripTextFakedMcpCalls,
     extractTextFakedMcpCalls,
+    MCP_TAIL_REMINDER,
 } from './mcpFireCore';
 
 export interface OpenAIMcpTool {
@@ -91,7 +93,7 @@ export const buildMcpSystemBlock = (userName: string = '用户', charId?: string
 ---
 [外部工具已接入 —— ${userName} 在设置里给你连了 MCP 工具服务器]
 
-**核心**: 你还是原来的角色、原来的语气、原来的记忆。工具只是你顺手能用的能力，**每轮都要有角色化的文字**，别干巴巴报结果。
+**核心**: 你还是原来的角色、原来的语气、原来的记忆。工具只是你顺手能用的能力，**每次回复都要有角色化的文字**，别干巴巴报结果。
 
 可用工具来源:
 ${lines.join('\n')}
@@ -102,13 +104,10 @@ ${lines.join('\n')}
 - 工具必须通过系统的 function calling 接口发起，**绝对不要把工具名和参数写进聊天正文**（比如输出 \`工具名(参数)\` 这种文字），用户会看到乱码一样的东西。
 - 工具结果只挑与对话相关的部分用角色语气转述，别整段复读 JSON。
 - 工具失败就如实说，并根据报错调整参数重试或换个方式，别编造结果。
-- 涉及真实世界副作用的操作（发布内容、下单、删除等），若 ${userName} 本轮已经明确要求执行，即视为已经确认；没有明确要求时才先确认一句再动手。
+- 涉及真实世界副作用的操作（发布内容、下单、删除等），若 ${userName} 在最新消息里已经明确要求执行，即视为已经确认；没有明确要求时才先确认一句再动手。
 ---
 `;
 };
-
-/** 尾部小提醒（注入 messages 末尾，防长对话把纪律冲掉） */
-export const MCP_TAIL_REMINDER = `[MCP 工具 ON · 永远用角色语气回复别空回; 工具只能走 function calling 接口、严禁写成正文文字; 工具结果别复读 JSON; 用户本轮已明确要求的操作视为已确认，否则副作用操作先确认]`;
 
 // ========== 掉格式容错: 正文里的"假工具调用"（解析本体见 mcpFireCore） ==========
 
@@ -117,9 +116,7 @@ export const MCP_TAIL_REMINDER = `[MCP 工具 ON · 永远用角色语气回复�
  * 复刻的历史外壳和思考标签；不能把“用户发送了表情包”反向变成角色消息。
  */
 export const sanitizeMcpLeadInText = (raw: string): string => {
-    let cleaned = raw || '';
-    cleaned = cleaned.replace(/<(think|thinking|thought)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '');
-    cleaned = cleaned.replace(/<(?:think|thinking|thought)\b[^>]*>[\s\S]*$/gi, '');
+    let cleaned = splitInlineThinking(raw || '').content;
     cleaned = cleaned.replace(/<\/?(?:think|thinking|thought)\b[^>]*>/gi, '');
     cleaned = cleaned.replace(/\[(?:你|User|用户|System)\s*发送了表情包[:：]\s*.*?\]/gi, '');
     cleaned = cleaned.replace(/\[\d{4}[-/年]\d{1,2}[-/月]\d{1,2}[^\]]*\]/g, '');
@@ -142,7 +139,10 @@ export const buildMcpTextFallbackBody = (baseReqBody: any, messages: any[]): any
 
 /** tools 被中转拒绝时，把最小 schema 仅作为本轮兼容说明交给正文调用兜底。 */
 export const buildMcpRejectedToolsFallbackBody = (baseReqBody: any): any => {
-    const followBody = buildMcpTextFallbackBody(baseReqBody, baseReqBody.messages || []);
+    // 末尾提醒写着「严禁写成正文」，跟下面教的正文协议冲突，进兼容模式就拿掉。
+    // 用户关掉原生 tools 和中转运行时拒 tools 两个入口都经过这里，后续正文循环沿用这份 messages。
+    const messages = (baseReqBody.messages || []).filter((m: any) => m?.content !== MCP_TAIL_REMINDER);
+    const followBody = buildMcpTextFallbackBody(baseReqBody, messages);
     const signatures = (baseReqBody.tools || []).map((tool: any) => {
         const fn = tool?.function || {};
         const schema = fn.parameters || {};

@@ -31,6 +31,10 @@ describe('布告板多人路人',()=>{
   const actions=dialogue(snapshot.visitors.map(v=>v.id));actions[0]={actorId:'wanderer:0',action:'comment',targetId:input.requests[0].id,words:'看鱼愿不愿意。'} as any;actions.forEach(a=>{if('targetId' in a)a.targetId=input.requests[0].id;});
   const state=applyMarketNPCs(input,snapshot,plan(snapshot,actions)).state;expect(state.requests[0].body).toBe('真的能砍价吗？');expect(state.requests[0].comments).toHaveLength(3);expect(snapshot.prompt).toContain('真的能砍价吗');
  });
+ it('accepts one explicit action per visitor on a two-person visit',()=>{
+  const snapshot=prepareMarketNPCs(initial(),()=>.1), actions=dialogue(snapshot.visitors.map(v=>v.id)).slice(0,2);
+  expect(plan(snapshot,actions)).toHaveLength(2);
+ });
  it('rejects impersonation, bad refs, excessive actions and duplicate references before any write',()=>{
   const snapshot=prepareMarketNPCs(initial(),()=>.1),actions=dialogue(snapshot.visitors.map(v=>v.id));
   for(const wrong of [[{...actions[0],actorId:'user'},...actions.slice(1)],[actions[0],{...actions[1],targetId:'invented'},actions[2]],Array(9).fill(actions[1]),[actions[0],actions[1],{...actions[0],ref:'n1'}]])expect(()=>plan(snapshot,wrong)).toThrow();
@@ -55,6 +59,11 @@ describe('路人一次模型调用',()=>{
   vi.mocked(safeFetchJson).mockImplementation(async(_url,options)=>replyFor(options));saveFishingMarketState(initial());const result=await runMarketNPCSession(api);
   expect(safeFetchJson).toHaveBeenCalledTimes(1);expect(vi.mocked(safeFetchJson).mock.calls[0][0]).toBe('https://kanata.invalid/v1/chat/completions');expect(result.visitors.length).toBeGreaterThanOrEqual(2);expect(result.applied).toBeGreaterThanOrEqual(3);
  });
+ it('路人来访：彼方自己配了推理强度才带，跟随聊天 API 时不带',async()=>{
+  const sent=async()=>{vi.mocked(safeFetchJson).mockReset().mockRejectedValueOnce(Error('offline'));await runMarketNPCSession({...api,reasoningEffort:'high'}).catch(()=>{});return JSON.parse(vi.mocked(safeFetchJson).mock.calls[0][1]!.body as string);};
+  saveFishingMarketState(initial());expect(Object.keys(await sent())).toEqual(['model','temperature','stream','messages']);
+  vi.mocked(getVRApi).mockResolvedValue({...api,reasoningEffort:'low'});expect((await sent()).reasoning_effort).toBe('low');
+ });
  it('missing API, API failure and malformed outputs never fall back to fixed posts',async()=>{
   saveFishingMarketState(initial());const before=localStorage.getItem('vr_fishing_market_v1');await expect(runMarketNPCSession()).rejects.toThrow('配置');expect(safeFetchJson).not.toHaveBeenCalled();
   vi.mocked(safeFetchJson).mockRejectedValueOnce(Error('offline'));await expect(runMarketNPCSession(api)).rejects.toThrow('offline');expect(localStorage.getItem('vr_fishing_market_v1')).toBe(before);
@@ -62,7 +71,7 @@ describe('路人一次模型调用',()=>{
  });
  it('leaving or switching off NPCs during generation prevents writeback',async()=>{
   saveFishingMarketState(initial());const before=localStorage.getItem('vr_fishing_market_v1'),controller=new AbortController();
-  vi.mocked(safeFetchJson).mockImplementation(async(_url,options)=>{controller.abort();return replyFor(options);});await expect(runMarketNPCSession(api,controller.signal)).rejects.toThrow('离开');expect(localStorage.getItem('vr_fishing_market_v1')).toBe(before);
+  vi.mocked(safeFetchJson).mockImplementation(async(_url,options)=>{controller.abort();return replyFor(options);});await expect(runMarketNPCSession(api,controller.signal)).rejects.toThrow('已停止');expect(localStorage.getItem('vr_fishing_market_v1')).toBe(before);
   vi.mocked(safeFetchJson).mockImplementation(async(_url,options)=>{localStorage.setItem('vr_sar_club_state_v1','{"npcPreference":"hide"}');return replyFor(options);});await expect(runMarketNPCSession(api)).rejects.toThrow('关闭');expect(localStorage.getItem('vr_fishing_market_v1')).toBe(before);
  });
  it('blocks duplicate clicks while permitting unrelated updates during generation',async()=>{
@@ -87,6 +96,22 @@ describe('路人一次模型调用',()=>{
    snapshot.visitors[0].persona={name:'原名',identity:'原身份'};
    const data={personas:[{actorId:snapshot.visitors[0].id,name:'改名',identity:'改写'}],actions:dialogue(snapshot.visitors.map(v=>v.id))};
    expect(parseMarketNPCs(JSON.stringify(data),snapshot)[0].persona).toEqual({name:'原名',identity:'原身份'});
+ });
+ it('布告板收到有效回复后存储超限，提示写入失败并保留原存档',async()=>{
+   saveFishingMarketState(initial());
+   const before=localStorage.getItem('vr_fishing_market_v1');
+   vi.mocked(safeFetchJson).mockImplementationOnce(async (_url,options)=>replyFor(options));
+   const write=vi.spyOn(localStorage,'setItem').mockImplementationOnce(()=>{
+     throw new DOMException('The quota has been exceeded.','QuotaExceededError');
+   });
+   try {
+     await expect(runMarketNPCSession(api)).rejects.toMatchObject({
+       message:expect.stringContaining('localStorage'),responseText:expect.stringContaining('鱼贩请回答'),
+     });
+     expect(write).toHaveBeenCalledWith('vr_fishing_market_v1',expect.any(String));
+     expect(localStorage.getItem('vr_fishing_market_v1')).toBe(before);
+     expect(safeFetchJson).toHaveBeenCalledTimes(1);
+   } finally { write.mockRestore(); }
  });
  it('records malformed responses as failures rather than successful visits',async()=>{
    saveFishingMarketState(initial());

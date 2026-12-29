@@ -1,6 +1,7 @@
 import { familiarityCast } from './dialogueText';
 import { keepDialogueGuest } from '../sarDialogueStaging';
 import { addCatchToState, FISH_CATALOG, marketHash, marketRandom, mutateFishingMarket, readFishingMarketState, simulatedFishingWeather, type FishingMarketState, type FishingWeatherKind } from '../fishingMarket';
+import { artificialWeather } from '../fishingClimate';
 import { ensureSARCommerce } from '../sarCommerce';
 import { SAR_MODULE_CATALOG } from '../sarModuleShop';
 import { rememberSARCollections } from '../sarCollectionJournal';
@@ -156,7 +157,7 @@ export const advanceFamiliarity = async (npc: FamiliarityNpc, expected: Pick<Fam
             // An interrupted attempt grants nothing. Existing receipts also protect old saves.
             for(const nodeId of cursor.visitedNodes){
                 const appliedKey=`${scene.id}:${nodeId}`,visited=scene.nodes[nodeId];
-                if(!visited)throw new Error('这段对话的结算记录无法读取');
+                if(!visited)throw new Error('该对话的结算记录无法读取');
                 if(!state.applied.includes(appliedKey)){
                     for(const [i,reward] of (visited.rewards||[]).entries())next=grant(next,npc,{...cursor,nodeId},reward,`sar_story:${appliedKey}:${i}`,now);
                     state.applied.push(appliedKey);
@@ -177,10 +178,14 @@ export const saveFamiliarityDraft = (npc:FamiliarityNpc, expected:Pick<Familiari
 },storage);
 export const familiarityGreeting = (npc:FamiliarityNpc,market:FishingMarketState,now=Date.now(),weather?:FishingWeatherKind) => {
     const d=new Date(now),hour=d.getHours(),time=hour>=5&&hour<11?'morning':hour>=11&&hour<16?'noon':hour>=16&&hour<21?'evening':'night';
-    const data=FAMILIARITY_DAILY[npc],w=weather||simulatedFishingWeather(market.seed,now).kind;
+    const artificial = !weather && artificialWeather(market.fishingClimate, now);
+    const data=FAMILIARITY_DAILY[npc],w=weather||(artificial ? artificial.kind : simulatedFishingWeather(market.seed,now).kind);
     const weatherKey=w==='clear'?'clear':['rain','storm','snow'].includes(w)?'rain':'cloudy';
     const pick=(lines:string[],salt:string)=>lines[marketHash(`${market.seed}:${familiarityDay(now)}:${npc}:${salt}`)%lines.length]||'';
-    const timeLine=pick(data.time[time],time),weatherLine=pick(data.weather[weatherKey],weatherKey),weekdayLine=pick(data.weekday[d.getDay()],'weekday');
+    const timeLine=pick(data.time[time],time),weekdayLine=pick(data.weekday[d.getDay()],'weekday');
+    const weatherLine = artificial && w === 'snow' ? (npc === 'aiven' ? '雪落在浮标上了。' : '水池那边还在下雪呢！')
+        : artificial && w === 'fog' ? (npc === 'aiven' ? '起雾了。浮标看不清。' : '雾好大，差点一脚踩进水里！')
+        : pick(data.weather[weatherKey],weatherKey);
     return (npc==='aiven'?[weekdayLine,timeLine,weatherLine]:[timeLine,weatherLine,weekdayLine]).filter(Boolean);
 };
 /** Outbox retries after a crash; DB's delivery key makes the local Easter-egg message idempotent. */

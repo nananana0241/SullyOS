@@ -51,7 +51,7 @@ function renderSubmission(item) {
   const article = element('article', '', $('submissions')); const m = item.metadata;
   const visibility = m.allowPublicListing ? '作者同意公开展示（含静态预览包）' : '仅凭码领取，不进入公开库';
   const head = element('div', '', article); head.className = 'item-heading';
-  element('h2', m.name, head); badge(({ pending: '审核中', approved: '已通过', rejected: '已退回' })[item.status], item.status, head);
+  element('h2', m.name, head); badge(({ pending: '审核中', approved: '已通过', rejected: '已退回', withdrawn: '已撤回' })[item.status], item.status, head);
   element('p', visibility + (item.catalogHidden ? ' · 作者已取消公开' : ''), article);
   element('small', `${item.kind === 'appearance' ? '桌面主题' : '美化预设'} · ${m.credit} · ${new Date(item.updatedAt).toLocaleString()}`, article);
   const details = element('details', '', article); element('summary', '作品说明与作者规范', details);
@@ -66,7 +66,7 @@ function renderSubmission(item) {
     const reviewActions = element('div', '', article); reviewActions.className = 'actions';
     for (const [decision, text] of [['approved', '通过并开放分享'], ['rejected', '退回修改']]) action(text, async () => {
       const submit = async () => { await api(`admin/revisions/${item.pendingRevision}/review`, { method: 'POST', body: JSON.stringify({ decision, note: note.value }) }); await load(); notice(decision === 'approved' ? '已通过，分享码已开放。可在「已通过」查看。' : '已退回，作者可以查看审核说明。'); };
-      if (decision === 'approved') confirmAction(article, `确认已检查「${m.name}」的这份文件${m.allowPublicListing?'与公开封面，并同意进入装扮库':''}，并开放凭码下载？`, '确认通过并开放分享', submit);
+      if (decision === 'approved') confirmAction(article, `确认已检查「${m.name}」的文件${m.allowPublicListing?'与公开封面，并同意进入装扮库':''}，并开放凭码下载？`, '确认通过并开放分享', submit);
       else { if (!note.value.trim()) throw Error('请先填写退回原因。'); await submit(); }
     }, reviewActions, decision === 'approved' ? 'primary' : '');
   }
@@ -77,15 +77,21 @@ function renderRepo(item) {
   const head = element('div', '', article); head.className = 'item-heading';
   const label = element('label', '', head); label.className = 'select-repo'; const check = document.createElement('input'); check.type = 'checkbox'; check.setAttribute('aria-label', '选择 Repo：' + m.name + ' / ' + item.signature); label.append(check);
   check.onchange = () => { if (check.checked) selected.add(item.id); else selected.delete(item.id); $('export-selected').textContent = `生成所选 Repo 合集卡（${selected.size}）`; };
-  element('h2', m.name, head); badge(({ pending: '待转达', sent: '已转达', archived: '已归档' })[item.status], item.status, head);
+  element('h2', m.name, head); badge(({ pending: '待审核', sent: item.inbox_delivered_at ? '已投递收件箱' : '已手动转达', archived: '已归档' })[item.status], item.status, head);
   element('small', `作者：${m.credit} · ${item.author_code} · ${item.share_code}`, article);
   element('p', `${m.platforms.join(' / ')}${m.contact ? ' · ' + m.contact : ''}`, article);
   const quote = element('blockquote', item.message, article); element('footer', '— ' + item.signature, quote);
-  element('small', '收到于 ' + new Date(item.created_at).toLocaleString() + ' · 私密，仅供人工转达', article);
+  element('small', '收到于 ' + new Date(item.created_at).toLocaleString(), article);
   const actions = element('div', '', article); actions.className = 'actions';
-  action('生成 Repo 卡片', () => exportCards([item]), actions, 'primary');
-  action('只看这位作者', async () => { $('search').value = item.author_code; query = item.author_code; offset = 0; await load(); }, actions);
-  for (const [status, label] of [['sent', '标记已转达'], ['archived', '归档'], ['pending', '恢复待转达']]) {
+  if (item.status === 'pending') {
+    action('审核通过并投递', async () => {
+      await api(`admin/repos/${item.id}`, { method: 'POST', body: JSON.stringify({ action: 'deliver' }) });
+      await load(); notice('已投递至该作品的作者收件箱。');
+    }, actions, 'primary');
+  }
+  action('生成 Repo 卡片', () => exportCards([item]), actions);
+  action('仅看该作者', async () => { $('search').value = item.author_code; query = item.author_code; offset = 0; await load(); }, actions);
+  for (const [status, label] of [['sent', '标记已手动转达'], ['archived', item.inbox_delivered_at ? '从收件箱撤回并归档' : '归档'], ['pending', item.inbox_delivered_at ? '从收件箱撤回重审' : '恢复待审核']]) {
     if (item.status === status) continue;
     action(label, async () => { await api(`admin/repos/${item.id}`, { method: 'POST', body: JSON.stringify({ status }) }); await load(); notice('Repo 状态已更新。'); }, actions, 'quiet');
   }
@@ -93,7 +99,7 @@ function renderRepo(item) {
 async function exportCards(items) {
   if (!items.length) throw Error('请先勾选要整理的 Repo。');
   if (items.length > 3) throw Error('一张合集卡最多放 3 份 Repo，请分批整理。');
-  if (new Set(items.map(item => item.author_code)).size !== 1) throw Error('一张合集卡只整理同一位作者的 Repo，避免转达错人。');
+  if (new Set(items.map(item => item.author_code)).size !== 1) throw Error('一张合集卡仅支持同一位作者的 Repo。');
   const canvases = renderRepoCards(items);
   const preview = element('dialog', '', document.body); preview.className = 'repo-card-preview';
   const tools = element('div', '', preview); tools.className = 'actions';
@@ -117,7 +123,7 @@ async function load() {
   $('result-count').textContent = `共 ${result.total} ${view === 'repos' ? '份 Repo' : '份作品'} · 每页 ${pageSize} 份`;
   $('page-label').textContent = `第 ${Math.floor(offset / pageSize) + 1} / ${Math.max(1, Math.ceil(result.total / pageSize))} 页`;
   $('export-selected').hidden = view !== 'repos'; $('export-selected').textContent = '生成所选 Repo 合集卡';
-  if (!items.length) { const p = element('p', '这里暂时没有符合条件的内容。', $('submissions')); p.className = 'empty'; }
+  if (!items.length) { const p = element('p', '暂无符合条件的内容。', $('submissions')); p.className = 'empty'; }
   items.forEach(view === 'repos' ? renderRepo : renderSubmission); updatePaging();
   await loadCatalogStatus();
 }
@@ -136,8 +142,8 @@ function switchView(next) {
   view = next; offset = 0; query = ''; $('search').value = '';
   $('tab-submissions').setAttribute('aria-pressed', String(view === 'submissions')); $('tab-repos').setAttribute('aria-pressed', String(view === 'repos'));
   $('filter').replaceChildren();
-  for (const [value, label] of view === 'repos' ? [['pending','待转达'],['sent','已转达'],['archived','已归档'],['all','全部']] : [['pending','审核中'],['approved','已通过'],['rejected','已退回'],['all','全部']]) { const option = element('option', label, $('filter')); option.value = value; }
-  $('scope-note').textContent = view === 'repos' ? '仅管理员可见。按作者整理，最多选 3 份生成一张合集卡；发完 QQ 后再标记已转达。' : '文件内容请下载后人工检查，不直接执行投稿中的 CSS。';
+  for (const [value, label] of view === 'repos' ? [['pending','待审核'],['sent','已转达'],['archived','已归档'],['all','全部']] : [['pending','审核中'],['approved','已通过'],['rejected','已退回'],['all','全部']]) { const option = element('option', label, $('filter')); option.value = value; }
+  $('scope-note').textContent = view === 'repos' ? '审核后点击「审核通过并投递」，作者刷新收件箱即可看到。通过 QQ 转交的请点击「标记已手动转达」。同一位作者的 Repo 最多可选 3 份生成合集卡。' : '文件内容请下载后人工检查，不直接执行投稿中的 CSS。';
   return load();
 }
 $('login').onsubmit = event => { event.preventDefault(); void busy(async () => {
@@ -148,7 +154,7 @@ $('login').onsubmit = event => { event.preventDefault(); void busy(async () => {
     $('password-confirm').required = false; $('password-confirm-label').hidden = true;
     $('username').parentElement.hidden = false; $('username').required = true; $('username').value = result.username;
     $('password').autocomplete = 'current-password'; $('login-title').textContent = '管理员登录'; $('login-button').textContent = '登录'; $('setup-note').hidden = true;
-    notice('密码已重置，旧会话已注销。请用新密码登录。'); return;
+    notice('密码已重置，旧会话已注销。请使用新密码登录。'); return;
   }
   const body = { username: $('username').value.trim(), password: $('password').value, ...(setupToken ? { token: setupToken } : {}) };
   const result = await (await api(setupToken ? 'admin/setup' : 'admin/login', { method: 'POST', body: JSON.stringify(body) })).json();

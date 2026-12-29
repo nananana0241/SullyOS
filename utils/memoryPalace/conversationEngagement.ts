@@ -2,8 +2,10 @@
  * M3 v2 — Conversation Engagement / Subject Tracking
  *
  * 这一层不再判断“话有多深”，而是判断用户这一轮在谈话里做了什么、当前主题
- * 是否仍在展开，以及角色本轮应该怎样参与。所有检测和状态转移都在本地完成；
- * 不调用 LLM，也不把状态写回角色人格。
+ * 是否仍在展开，以及角色本轮应该怎样参与。检测和状态转移都在本地同步完成；
+ * 不调用 LLM，也不把状态写回角色人格。配了决策模型时，调用方可以传入一张信号覆盖表
+ * （contextDecisions.ts 按置信度挑过的是非题答案），只替换下面那些正则布尔，
+ * 分数公式、阈值和状态机不变；不传时行为与没有决策模型时完全相同。
  */
 
 import type { Message } from '../../types';
@@ -73,6 +75,45 @@ export type ConversationEngagementReason =
     | 'assistant_question_answer'
     | 'playful_surface'
     | 'repeated_low_information_turn';
+
+/** 决策模型能复核的布尔信号，一个信号一道是非题；题面在 contextDecisions.ts。 */
+export type ConversationSignalKey =
+    | 'opening'
+    | 'personalLoad'
+    | 'narrativeLead'
+    | 'update'
+    | 'stanceRequest'
+    | 'analysisInvitation'
+    | 'explicitAnalysisRequest'
+    | 'explicitSupport'
+    | 'emotionalPressure'
+    | 'closure'
+    | 'shift'
+    | 'playful'
+    | 'contradiction'
+    | 'incomplete'
+    | 'directQuestion'
+    | 'directRequest'
+    | 'socialOnly'
+    | 'negativeEmotion'
+    | 'previousGenericComfort';
+
+/** 已按置信度挑过的模型答案；表里没有的信号照正则算。 */
+export type ConversationSignalOverrides = Partial<Record<ConversationSignalKey, boolean>>;
+
+/** 给每个信号先算正则结果，覆盖表里有就换成模型的，并记下哪些用了模型、哪些和正则不同。 */
+function createSignalPicker(overrides?: ConversationSignalOverrides) {
+    const used: ConversationSignalKey[] = [];
+    const revised: ConversationSignalKey[] = [];
+    const pick = (key: ConversationSignalKey, ruleValue: boolean): boolean => {
+        const decided = overrides?.[key];
+        if (decided === undefined) return ruleValue;
+        used.push(key);
+        if (decided !== ruleValue) revised.push(key);
+        return decided;
+    };
+    return { pick, used, revised };
+}
 
 export interface GroundedConversationFact {
     /** 只在本地 subject state 中保存；Trace 和 prompt guidance 都不复制原文。 */
@@ -169,8 +210,16 @@ export interface ConversationEngagementAnalysis {
         analysisReadiness: number;
         closure: number;
         shift: number;
+        /** 仅用于当轮条件提醒；旧临时状态可能没有这两个字段。 */
+        negativeEmotion?: boolean;
+        previousGenericComfort?: boolean;
     };
     reasons: ConversationEngagementReason[];
+    /** 只在用了决策模型答案时出现：used 是采纳了模型答案的信号，revised 是其中和正则结论不同的。 */
+    decision?: {
+        used: ConversationSignalKey[];
+        revised: ConversationSignalKey[];
+    };
 }
 
 export interface ConversationEngagementAdvanceResult {
@@ -194,6 +243,8 @@ interface DetectedConversationAct {
     hasContradiction: boolean;
     currentText: string;
     currentMessageIds: number[];
+    decidedSignals: ConversationSignalKey[];
+    revisedSignals: ConversationSignalKey[];
 }
 
 const OPENING_RE = /(?:有件事|发生了(?:一件|点)?事|出了点事|有(?:个|些)事|事情(?:很多|好多|有点多)|好多事|之前.{0,18}(?:事|人|那个).{0,10}(?:后续|后来|又)|有后续|又有后续|刚(?:看到|听说|发现|想到)|突然想到|不知道怎么说|不知(?:道)?该怎么说|是不是我想多了|可能是我想多了|今天.{0,14}(?:奇怪|离谱|突然)|那个人又|那个事情又)/u;
@@ -217,6 +268,47 @@ const DIRECT_QUESTION_RE = /(?:[?？]\s*$|^(?:什么|怎么|为什么|为何|哪
 const DIRECT_REQUEST_RE = /^(?:请|麻烦|帮我|能否|可以帮我|给我|替我|告诉我|解释|写一?|生成|做一?|查一下|搜索|翻译)/u;
 const SOCIAL_ONLY_RE = /^(?:你?好|早上好|早安|中午好|下午好|晚上好|晚安|在吗|收到|知道了|好的?|好吧|行吧?|谢谢|谢啦|拜拜|回头见)[呀啊哦啦吧。.!！?？～~]*$/u;
 const SELF_ANCHOR_RE = /(?:我|自己|咱们|我们)/u;
+
+// 表面情绪信号，不分析角色人格，也不把“想要抱抱”一律视为负面情绪。
+const NEGATIVE_EMOTION_RE = /(?:难过|伤心|委屈|生气|愤怒|烦死|烦透|气死|郁闷|沮丧|焦虑|担心|恐惧|好怕|很怕|有点怕|不开心|不高兴)/u;
+// 只匹配独立的泛化安慰短句，避免“不要再说抱抱”“他只会说抱抱”等提及触发。
+const GENERIC_COMFORT_CLAUSE_RE = /^(?:(?:来|先|给你|给你一个|过来)\s*)?(?:抱抱(?:你)?|别难过(?:了)?|不要难过(?:了)?|别伤心(?:了)?|不要伤心(?:了)?|没关系(?:的)?|我(?:会)?一直(?:都)?在|我在(?:呢)?|都会过去的|一切都会过去的)[呀啊哦啦呢吧~～\s]*$/u;
+
+type EngagementGuardSignals = {
+    negativeEmotion: boolean;
+    previousGenericComfort: boolean;
+};
+
+const GUARD_SIGNAL_KEYS = ['negativeEmotion', 'previousGenericComfort'] as const;
+
+function detectEngagementGuardSignals(
+    messages: Message[],
+    charName: string | undefined,
+    userName: string | undefined,
+    pick: (key: ConversationSignalKey, ruleValue: boolean) => boolean,
+): EngagementGuardSignals {
+    // 先按原消息切轮，避免图片/表情被清洗掉后跨过一个用户轮去读更早的安慰。
+    const { current, context } = splitCurrentUserBurst(messages);
+    const currentText = sanitizeQuerySourceMessages(current, charName, userName)
+        .map(message => message.content).join('\n');
+    let previousGenericComfort = false;
+    for (let index = context.length - 1; index >= 0; index -= 1) {
+        const message = context[index];
+        if (message.role === 'system') continue;
+        if (message.role !== 'assistant') break;
+        if (message.type !== 'text' && message.type !== 'voice') continue;
+        const text = sanitizeQuerySourceMessages([message], charName, userName)
+            .map(item => item.content).join('\n');
+        if (text.split(/[。！？!?；;，,\n]+/u).some(clause => GENERIC_COMFORT_CLAUSE_RE.test(clause.trim()))) {
+            previousGenericComfort = true;
+            break;
+        }
+    }
+    return {
+        negativeEmotion: pick('negativeEmotion', EMOTIONAL_PRESSURE_RE.test(currentText) || NEGATIVE_EMOTION_RE.test(currentText)),
+        previousGenericComfort: pick('previousGenericComfort', previousGenericComfort),
+    };
+}
 
 const clamp01 = (value: number): number => Math.max(0, Math.min(1, value));
 
@@ -249,8 +341,10 @@ function previousAssistantAsked(context: Message[]): boolean {
 
 function detectConversationAct(
     messages: Message[],
-    previous?: StoredConversationEngagementState,
+    previous: StoredConversationEngagementState | undefined,
+    overrides?: ConversationSignalOverrides,
 ): DetectedConversationAct {
+    const { pick, used, revised } = createSignalPicker(overrides);
     const { current, context } = splitCurrentUserBurst(messages);
     const currentText = current.map(message => message.content.trim()).filter(Boolean).join('\n');
     const currentMessageIds = current.map(message => message.id);
@@ -258,28 +352,29 @@ function detectConversationAct(
     const hasPreviousSubject = Boolean(previous?.activeSubject)
         && previous?.engagementState !== 'idle'
         && previous?.engagementState !== 'closing';
-    const closureSignal = CLOSURE_RE.test(currentText);
-    const shiftSignal = SHIFT_RE.test(currentText);
-    const explicitSupport = SUPPORT_RE.test(currentText);
-    const emotionalPressure = EMOTIONAL_PRESSURE_RE.test(currentText);
-    const analysisInvitation = ANALYSIS_RE.test(currentText);
+    const closureSignal = pick('closure', CLOSURE_RE.test(currentText));
+    const shiftSignal = pick('shift', SHIFT_RE.test(currentText));
+    const explicitSupport = pick('explicitSupport', SUPPORT_RE.test(currentText));
+    const emotionalPressure = pick('emotionalPressure', EMOTIONAL_PRESSURE_RE.test(currentText));
+    const analysisInvitation = pick('analysisInvitation', ANALYSIS_RE.test(currentText));
     // “这背后的逻辑是什么？”本身就是要求角色参与判断，不必强制出现“你怎么看”。
-    const stanceRequest = STANCE_REQUEST_RE.test(currentText)
+    // 模型只替换其中的正则项，这条组合规则不变。
+    const stanceRequest = pick('stanceRequest', STANCE_REQUEST_RE.test(currentText))
         || (analysisInvitation && /[?？]/u.test(currentText))
-        || (!explicitSupport && EXPLICIT_ANALYSIS_REQUEST_RE.test(currentText));
-    const playful = PLAYFUL_RE.test(currentText);
-    const update = UPDATE_RE.test(currentText);
-    const narrativeLead = NARRATIVE_LEAD_RE.test(currentText);
-    const personalLoad = PERSONAL_LOAD_RE.test(currentText);
-    const incomplete = INCOMPLETE_END_RE.test(currentText)
-        || /(?:有件事|事情很多|事情好多|不知道怎么说|有后续)/u.test(currentText);
+        || (!explicitSupport && pick('explicitAnalysisRequest', EXPLICIT_ANALYSIS_REQUEST_RE.test(currentText)));
+    const playful = pick('playful', PLAYFUL_RE.test(currentText));
+    const update = pick('update', UPDATE_RE.test(currentText));
+    const narrativeLead = pick('narrativeLead', NARRATIVE_LEAD_RE.test(currentText));
+    const personalLoad = pick('personalLoad', PERSONAL_LOAD_RE.test(currentText));
+    const incomplete = pick('incomplete', INCOMPLETE_END_RE.test(currentText)
+        || /(?:有件事|事情很多|事情好多|不知道怎么说|有后续)/u.test(currentText));
     const lowInformation = length <= 4 || LOW_INFORMATION_RE.test(currentText);
     const answeredQuestion = previousAssistantAsked(context);
-    const contradiction = CONTRADICTION_RE.test(currentText);
-    const explicitOpeningSignal = OPENING_RE.test(currentText) || personalLoad || incomplete;
-    const directQuestion = DIRECT_QUESTION_RE.test(currentText);
-    const directRequest = DIRECT_REQUEST_RE.test(currentText) && !stanceRequest && !explicitSupport;
-    const socialOnly = SOCIAL_ONLY_RE.test(currentText);
+    const contradiction = pick('contradiction', CONTRADICTION_RE.test(currentText));
+    const explicitOpeningSignal = pick('opening', OPENING_RE.test(currentText)) || personalLoad || incomplete;
+    const directQuestion = pick('directQuestion', DIRECT_QUESTION_RE.test(currentText));
+    const directRequest = pick('directRequest', DIRECT_REQUEST_RE.test(currentText)) && !stanceRequest && !explicitSupport;
+    const socialOnly = pick('socialOnly', SOCIAL_ONLY_RE.test(currentText));
     const openEndedStatement = !explicitOpeningSignal
         && !closureSignal
         && !shiftSignal
@@ -384,6 +479,8 @@ function detectConversationAct(
         hasContradiction: contradiction,
         currentText,
         currentMessageIds,
+        decidedSignals: used,
+        revisedSignals: revised,
     };
 }
 
@@ -566,6 +663,8 @@ function advanceStance(
 
 function makeAnalysis(input: {
     detection: DetectedConversationAct;
+    guardSignals: EngagementGuardSignals;
+    guardDecision: { used: ConversationSignalKey[]; revised: ConversationSignalKey[] };
     previousEngagementState: EngagementState;
     engagementState: EngagementState;
     interactionMode: ConversationInteractionMode;
@@ -578,6 +677,8 @@ function makeAnalysis(input: {
     shouldGuide: boolean;
 }): ConversationEngagementAnalysis {
     const { detection, subject } = input;
+    const used = [...detection.decidedSignals, ...input.guardDecision.used];
+    const revised = [...detection.revisedSignals, ...input.guardDecision.revised];
     return {
         version: CONVERSATION_ENGAGEMENT_VERSION,
         analyzable: Boolean(detection.currentText),
@@ -610,21 +711,19 @@ function makeAnalysis(input: {
             analysisReadiness: detection.analysisReadiness,
             closure: detection.closure,
             shift: detection.shift,
+            ...input.guardSignals,
         },
         reasons: [...detection.reasons],
+        ...(used.length ? { decision: { used, revised } } : {}),
     };
 }
 
-export function advanceConversationEngagement(
+function resolvePreviousState(
     charId: string,
-    messages: Message[],
+    safeMessages: Message[],
     previousState?: StoredConversationEngagementState,
-    charName?: string,
-    userName?: string,
-): ConversationEngagementAdvanceResult {
-    const safeMessages = sanitizeQuerySourceMessages(messages, charName, userName);
-    const { current } = splitCurrentUserBurst(safeMessages);
-    const lastMessageId = current.at(-1)?.id;
+) {
+    const lastMessageId = splitCurrentUserBurst(safeMessages).current.at(-1)?.id;
     const storedPrevious = previousState?.version === CONVERSATION_ENGAGEMENT_VERSION
         && previousState.charId === charId
         ? previousState
@@ -636,11 +735,48 @@ export function advanceConversationEngagement(
         && storedPrevious.lastProcessedMessageId != null
         && !safeMessages.some(message => message.id === storedPrevious.lastProcessedMessageId);
     const previous = historyDisconnected ? initialState(charId) : storedPrevious;
-
-    if (lastMessageId != null
+    const cached = lastMessageId != null
         && previous.lastProcessedMessageId === lastMessageId
-        && previous.lastAnalysis) {
-        return { analysis: previous.lastAnalysis, state: previous };
+        && Boolean(previous.lastAnalysis);
+    return { previous, lastMessageId, cached };
+}
+
+/** 这条用户消息已经分析过、重建会直接走缓存；调用方据此省掉这轮的决策模型请求。 */
+export function isConversationEngagementCached(
+    charId: string,
+    messages: Message[],
+    charName?: string,
+    userName?: string,
+): boolean {
+    const safeMessages = sanitizeQuerySourceMessages(messages, charName, userName);
+    return resolvePreviousState(charId, safeMessages, loadConversationEngagementState(charId)).cached;
+}
+
+export function advanceConversationEngagement(
+    charId: string,
+    messages: Message[],
+    previousState?: StoredConversationEngagementState,
+    charName?: string,
+    userName?: string,
+    overrides?: ConversationSignalOverrides,
+): ConversationEngagementAdvanceResult {
+    const guardPicker = createSignalPicker(overrides);
+    const guardSignals = detectEngagementGuardSignals(messages, charName, userName, guardPicker.pick);
+    const guardDecision = { used: guardPicker.used, revised: guardPicker.revised };
+    const safeMessages = sanitizeQuerySourceMessages(messages, charName, userName);
+    const { previous, lastMessageId, cached } = resolvePreviousState(charId, safeMessages, previousState);
+
+    if (cached && previous.lastAnalysis) {
+        // 同一轮重建时重读这两个信号：兼容旧缓存，也让上一轮回复的编辑即时生效。
+        // 上次用的是决策模型的答案就保留它，重建不再问模型，正则重读会和本地首次构建对不上。
+        const modelDecided = previous.lastAnalysis.decision?.used ?? [];
+        const kept = Object.fromEntries(GUARD_SIGNAL_KEYS
+            .filter(key => modelDecided.includes(key))
+            .map(key => [key, previous.lastAnalysis!.signals[key]]));
+        return {
+            analysis: { ...previous.lastAnalysis, signals: { ...previous.lastAnalysis.signals, ...guardSignals, ...kept } },
+            state: previous,
+        };
     }
 
     const now = Date.now();
@@ -651,12 +787,14 @@ export function advanceConversationEngagement(
         ? { ...initialState(charId), lastProcessedMessageId: previous.lastProcessedMessageId }
         : previous;
     const previousEngagementState = effectivePrevious.engagementState;
-    const detection = detectConversationAct(safeMessages, effectivePrevious);
+    const detection = detectConversationAct(safeMessages, effectivePrevious, overrides);
 
     if (!detection.currentText) {
         const responsePlan: ResponsePlan = { primary: 'acknowledge', explicitQuestionBudget: 0 };
         const analysis = makeAnalysis({
             detection,
+            guardSignals,
+            guardDecision,
             previousEngagementState,
             engagementState: previousEngagementState,
             interactionMode: effectivePrevious.interactionMode,
@@ -756,6 +894,8 @@ export function advanceConversationEngagement(
         || (detection.primary === 'close' && Boolean(effectivePrevious.activeSubject));
     const analysis = makeAnalysis({
         detection,
+        guardSignals,
+        guardDecision,
         previousEngagementState,
         engagementState,
         interactionMode,
@@ -820,6 +960,7 @@ export function analyzeConversationEngagement(
     messages: Message[],
     charName?: string,
     userName?: string,
+    options?: { persist?: boolean; overrides?: ConversationSignalOverrides },
 ): ConversationEngagementAnalysis {
     const result = advanceConversationEngagement(
         charId,
@@ -827,8 +968,11 @@ export function analyzeConversationEngagement(
         loadConversationEngagementState(charId),
         charName,
         userName,
+        options?.overrides,
     );
-    saveConversationEngagementState(result.state);
+    // 主动消息打包会被同步重试反复调用，只读取/推演同一份语境，不推进聊天状态。
+    // 模型的答案会经状态机落进本地状态、影响下一轮，这是有意的：它就是这轮的判断。
+    if (options?.persist !== false) saveConversationEngagementState(result.state);
     return result.analysis;
 }
 
@@ -841,90 +985,48 @@ export function shouldUseLegacyDeepEngagement(): boolean {
     }
 }
 
-const ENGAGEMENT_LABELS: Record<EngagementState, string> = {
-    idle: '现在没有需要继续追踪的主题。',
-    opening: '对方正在开启一件还没有讲完的事情。',
-    engaged: '对方正在继续同一件事情；把新的补充接回已经出现的前文。',
-    resolving: '这件事已经展开到可以逐步形成判断的阶段。',
-    closing: '对方正在收束或结束这件事情。',
-};
+const BASE_ENGAGEMENT_RULE = `### 【谈话参与底线】
+既关注对方此刻的感受，也关注事情本身发生了什么；不要把聊天变成连续审讯或心理咨询。`;
 
-const RESPONSE_GUIDANCE: Record<ResponseAct, string> = {
-    acknowledge: '本轮优先接住刚刚出现的信息，让回应落在事情本身，而不是只对情绪给出一句泛化安慰。',
-    invite: '随后可以自然地给对方留下继续说的空间。这个入口可以只是一个有所察觉的陈述，不必固定变成“发生什么了”“然后呢”之类的问题。',
-    follow: '把这轮补充接到前文同一件事上，让对方感觉你知道事情讲到了哪里，不要重新开场。',
-    clarify: '只留意一个真正关键的未知点。如果确实需要确认，最多问一个容易回答的问题。',
-    reflect: '留意新信息与前文之间的联系、变化或反常之处，并自然地说出你察觉到了什么。',
-    evaluate: '回应事情本身，并给出属于你的判断。信息不足时保持暂定，不要为了安慰而自动站队。',
-    close: '顺着对方的收束停下来，不强迫对方继续，也不要在最后突然补上一串追问。',
-    shift: '接住新的主题并切换注意力，不要把旧主题的沉重语气机械地带到新话题。',
-};
+const ENGAGEMENT_ANCHORS = {
+    opening: '对方正在开启一件还没讲完的事。先接住刚刚出现的信息，落在事情本身，自然留出对方继续说的空间，不必固定用“发生什么了”“然后呢”这类机械问句。',
+    engaged: '对方正在继续同一件事。把这轮补充接回前文，别像重新开场；留意新信息与前文之间的联系、变化或反常之处，自然说出你的察觉。',
+    resolving: '这件事已展开到可以表态的阶段。联系前文已经出现的事实，直接回应事情本身并给出属于你的看法，而不只是泛泛安慰情绪。',
+    closing: '对方正在收束这件事。顺着对方的节奏停下来，不强迫继续，也不要在结尾突然补上一串追问。',
+    shift: '对方切换了新主题。自然接住新话题，不要把旧话题的沉重语气机械地带过来。',
+} as const;
+
+const ENGAGEMENT_GUARDS = {
+    unfinishedNegative: '目前没有结束信号，不要用“别想了”“都会过去的”这类话提前盖住这件事，也不要替对方概括还没说清的部分。',
+    playful: '你可以保持轻松或锐评，但别让玩笑使你丢掉正在发生的事，仍然要接住它的新进展。',
+    repeatedComfort: '本轮优先回应具体事实本身，不要再重复“抱抱”“别难过”这类泛化安抚。',
+} as const;
 
 export function renderConversationEngagementGuidance(
     analysis: ConversationEngagementAnalysis | undefined,
+    charName = '你',
 ): string {
-    const lines: string[] = [
-        '### 谈话参与原则',
-        '对方出现负面情绪，不代表当前谈话的目标是消除这种情绪。不要因为对方生气、难过、烦躁或抱怨，就自动进入安慰、保护或劝离模式，也不要用“别想了、别管了”提前结束对方正在谈论的事。',
+    if (!analysis?.analyzable || !analysis.shouldGuide || analysis.engagementState === 'idle') return '';
+
+    // TOPIC_SWITCH 必须先于内部已经切入的新话题 opening。
+    const phase = analysis.conversationAct === 'shift' ? 'shift' : analysis.engagementState;
+    const anchor = ENGAGEMENT_ANCHORS[phase];
+    const continuing = phase === 'opening' || phase === 'engaged';
+    let guard = '';
+    if (continuing && analysis.signals.negativeEmotion && analysis.signals.closure === 0) {
+        guard = ENGAGEMENT_GUARDS.unfinishedNegative;
+    } else if (phase !== 'closing'
+        && (analysis.interactionMode === 'playful' || analysis.reasons.includes('playful_surface'))) {
+        guard = ENGAGEMENT_GUARDS.playful;
+    } else if (continuing && analysis.signals.previousGenericComfort) {
+        guard = ENGAGEMENT_GUARDS.repeatedComfort;
+    }
+
+    return [
+        BASE_ENGAGEMENT_RULE,
+        anchor,
+        ...(guard ? [guard] : []),
+        `（以上仅供你把握当前聊到了哪一步，严禁提及这些状态或策略；具体是护短、追问、调侃还是沉稳分析，完全由 ${charName} 自己的性格决定。）`,
         '',
-        '先理解对方此刻想做什么：倾诉情绪、讲述事件、讨论问题、寻求判断，或只是开启一个尚未展开的话题。**情绪是谈话的一部分，不应覆盖谈话本身。**',
-        '',
-        '对于尚未讲完的事情，跟随信息继续展开；不要根据关键词、记忆或既有印象补全事件并提前站队。过去的信息用于理解当前内容，而不是替代尚未出现的信息。',
-        '',
-        '保持自己的兴趣、判断和性格。先听见，再了解，再形成看法；信息充分时可以自然表达立场。保持好奇但不要连续盘问，也不要把深入参与变成心理咨询。',
-        '',
-    ];
-
-    if (!analysis?.analyzable || !analysis.shouldGuide) {
-        return lines.join('\n');
-    }
-
-    lines.push(
-        '### 当前谈话参与策略',
-        ENGAGEMENT_LABELS[analysis.engagementState],
-    );
-
-    if (analysis.subject.active && analysis.engagementState !== 'closing') {
-        lines.push('把接下来的补充当作同一件正在展开的事。你不只需要留意对方现在感觉如何，也要持续关注对方正在经历什么、事情本身发生了什么。');
-    }
-    if (analysis.engagementState === 'opening') {
-        lines.push('目前没有明显的结束信号。不要用“别想了”“回来就好”“一切都会过去”之类的安慰提前盖住这件事，也不要替对方概括还没有说清的部分。');
-    }
-    if (analysis.subject.unresolvedHookKinds.length > 0 && analysis.engagementState !== 'closing') {
-        lines.push('有些地方你暂时还不知道答案，记住这些空缺即可，不必立刻逐个问出来。');
-    }
-
-    if (analysis.interactionMode === 'supportive') {
-        lines.push('先回应对方刚刚透露出来的东西，并保留对事情本身的兴趣。关心不只是表达保护、拥抱或安慰，也包括真的想知道发生了什么。');
-    } else if (analysis.interactionMode === 'playful') {
-        lines.push('你可以保持轻松或锐评，但不要让玩笑使你丢掉正在发生的事；仍然要接住它的新进展。');
-    } else if (analysis.interactionMode === 'exploratory') {
-        lines.push('保留真实的好奇，顺着已经知道的内容继续，不要急着替这件事定性。');
-    } else if (analysis.interactionMode === 'analytical') {
-        lines.push('对方已经邀请你形成判断。联系前文已经出现的事实，认真讨论事情本身，而不只是处理对方的情绪。');
-    }
-
-    lines.push(RESPONSE_GUIDANCE[analysis.responsePlan.primary]);
-    if (analysis.responsePlan.secondary) {
-        lines.push(RESPONSE_GUIDANCE[analysis.responsePlan.secondary]);
-    }
-    if (analysis.responsePlan.explicitQuestionBudget === 0) {
-        lines.push('这一轮不需要用明确问句推进。可以通过承接、联系或判断，自然地让谈话继续。');
-    } else {
-        lines.push('如果确实需要提问，最多问一个容易回答的问题。不要连续追问，也不要把好奇变成审讯。');
-    }
-
-    if (analysis.responsePlan.primary === 'evaluate' || analysis.responsePlan.secondary === 'evaluate') {
-        lines.push(analysis.stance.confidence >= 0.65
-            ? '已经有多条信息可以支撑较明确的倾向，但你的判断仍应只基于对方实际说过的事实。'
-            : '信息还不完整时，不要急着替事情定性。先保留你正在形成的印象；随着新信息出现，你可以逐渐表现出疑惑、察觉矛盾、形成倾向，最后再明确表达判断。');
-    } else if (analysis.stance.confidence < 0.45 && analysis.engagementState !== 'closing') {
-        lines.push('现在的信息还不足以形成完整判断。先听，先连接已经出现的信息；随着对方继续补充，再逐渐形成你的看法。');
-    }
-
-    lines.push(
-        '不要提及这些状态、分类或策略。',
-        '',
-    );
-    return lines.join('\n');
+    ].join('\n');
 }

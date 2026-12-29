@@ -1,4 +1,5 @@
 import type { Message } from '../types';
+import { stripDateVoiceTranslations } from './dateVoiceText';
 
 export type DateHistoryView = 'encounter' | 'date';
 export type DateHistorySortOrder = 'newest' | 'oldest';
@@ -33,7 +34,10 @@ export const formatDateHistoryTime = (timestamp: number, withDate = false): stri
     return withDate ? `${getLocalDateKey(timestamp)} ${time}` : time;
 };
 
-const sortMessagesChronologically = (messages: Message[]): Message[] => (
+/**
+ * 见面消息的先后，界面、模型上下文和见面记录都按它：云端回复晚到时编号比后面的消息大，时间戳才落在它自己那一轮。
+ */
+export const sortMessagesChronologically = <T extends Pick<Message, 'id' | 'timestamp'>>(messages: T[]): T[] => (
     [...messages].sort((left, right) => left.timestamp - right.timestamp || left.id - right.id)
 );
 
@@ -151,7 +155,7 @@ const exportedContent = (message: Message): string => {
     }
     if (message.type === 'emoji') return message.content?.trim() ? `[表情] ${message.content.trim()}` : '[表情]';
     if (message.type === 'voice') return message.content?.trim() ? `[语音] ${message.content.trim()}` : '[语音]';
-    return message.content?.trim() || '(无内容)';
+    return stripDateVoiceTranslations(message.content || '') || '(无内容)';
 };
 
 export function formatDateHistoryExport(

@@ -16,6 +16,10 @@ import { SongSheet, SongLine, APIConfig, CharacterProfile } from '../types';
 import { SONG_GENRES, SONG_MOODS } from './songPrompts';
 import { DB } from './db';
 import { getProxyWorkerUrl } from './proxyWorker';
+import { formatUnknownError } from './errorSelfCheck';
+import { summarizeHtmlErrorBody } from './networkFailureDiagnosis';
+import { extractContent } from './safeApi';
+import { requestCompletion } from './chatCompletion';
 
 // ── Endpoint config ──
 // Same Cloudflare Worker that hosts /netease, /xhs, /webdav etc. — address comes
@@ -303,33 +307,24 @@ ${trimmed || '(用户没填，请完全凭角色档案的怪癖和气质来决�
 ${trimmed ? '⚠️ 再次提醒: 用户 hint 里写明的具体音乐元素 (vocal 性别 / 风格 / 乐器 / BPM) 必须原样保留。' : ''}
 最终回复仅是那一行标签串本身 (不要前后缀 / 不要解释)。**即使 hint 模糊或为空, 也必须给出一段 8-15 个标签的完整字符串, 绝不能空回。**`;
 
-  const res = await fetch(`${apiConfig.baseUrl.replace(/\/+$/, '')}/chat/completions`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Authorization': `Bearer ${apiConfig.apiKey}`,
-    },
-    body: JSON.stringify({
-      model: apiConfig.model,
-      messages: [
-        { role: 'system', content: sysPrompt },
-        { role: 'user', content: userPrompt },
-      ],
-      // High temp for distinctive choices, but not so high it hallucinates
-      temperature: 0.95,
-      // Generous budget — modern models burn tokens on thinking.
-      // Output is one short line; we trust the prompt to keep the model concise.
-      max_tokens: 8000,
-    }),
-    signal,
-  });
-  if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    throw new Error(`LLM 调用失败 (HTTP ${res.status}): ${text.slice(0, 150)}`);
-  }
-  const data = await res.json();
-  const raw: string = data?.choices?.[0]?.message?.content || '';
-  if (!raw) throw new Error('LLM 没返回内容');
+  const data = await requestCompletion(apiConfig, {
+    messages: [
+      { role: 'system', content: sysPrompt },
+      { role: 'user', content: userPrompt },
+    ],
+    // High temp for distinctive choices, but not so high it hallucinates
+    temperature: 0.95,
+    // Generous budget — modern models burn tokens on thinking.
+    // Output is one short line; we trust the prompt to keep the model concise.
+    max_tokens: 8000,
+  }, {
+    appId: 'songwriting',
+    appName: '写歌',
+    ...(collaborator ? { charId: collaborator.id, charName: collaborator.name } : {}),
+    purpose: '编曲风格标签生成',
+  }, signal);
+  const raw = extractContent(data);
+  if (!raw) throw new Error('模型未返回内容。请重试，或更换模型。');
 
   // 清理：剥掉常见的引号/markdown/解释前缀
   return raw
@@ -381,6 +376,8 @@ export interface SynthesizeOptions {
   onStatus?: (status: string, progress?: number) => void;
   /** When true, skip the cache lookup and always make a fresh API call. */
   forceRegenerate?: boolean;
+  /** 写歌页由调用方在同一事务里保存录音和歌曲引用。 */
+  deferSave?: boolean;
 }
 
 export interface SynthesizeResult {
@@ -450,6 +447,15 @@ const extractOutputUrl = (output: unknown): string | null => {
 const VERSION_CACHE_KEY = `ace-step:version:${MODEL_OWNER}/${MODEL_NAME}`;
 const VERSION_CACHE_TTL = 24 * 60 * 60 * 1000;
 
+const formatReplicateRawError = (raw: string): string => {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return '';
+  if (/^\s*<(?:!doctype|html|head|body)\b/i.test(trimmed)) {
+    return summarizeHtmlErrorBody(trimmed).headline.slice(0, 200);
+  }
+  return trimmed.slice(0, 200);
+};
+
 async function resolveModelVersion(authHeader: string, signal?: AbortSignal): Promise<string> {
   try {
     const raw = localStorage.getItem(VERSION_CACHE_KEY);
@@ -466,19 +472,21 @@ async function resolveModelVersion(authHeader: string, signal?: AbortSignal): Pr
     headers: { 'Authorization': authHeader },
     signal,
   });
+  const resText = await res.text();
   let data: any;
   try {
-    data = await res.json();
+    data = resText ? JSON.parse(resText) : {};
   } catch {
-    throw new Error(`获取模型信息失败 (HTTP ${res.status})`);
+    const summary = formatReplicateRawError(resText);
+    throw new Error(`获取模型信息失败 (HTTP ${res.status})${summary ? `: ${summary}` : ''}`);
   }
   if (!res.ok) {
-    const detail = data?.detail || data?.error || `HTTP ${res.status}`;
+    const detail = formatUnknownError(data, '') || `HTTP ${res.status}`;
     throw new Error(`无法访问 ${MODEL_OWNER}/${MODEL_NAME}: ${detail}`);
   }
   const version: string | undefined = data?.latest_version?.id;
   if (!version) {
-    throw new Error('Replicate 没返回模型版本信息');
+    throw new Error('Replicate 未返回模型版本信息');
   }
   try {
     localStorage.setItem(VERSION_CACHE_KEY, JSON.stringify({ version, fetchedAt: Date.now() }));
@@ -498,7 +506,7 @@ export async function synthesizeSong(
 ): Promise<SynthesizeResult> {
   const { signal, onStatus } = options;
   const apiKey = (apiConfig.aceStepApiKey || '').trim();
-  if (!apiKey) throw new Error('请先在「设置」里填 Replicate API Token (r8_xxx)');
+  if (!apiKey) throw new Error('请先在「设置」中填写 Replicate API Token (r8_xxx)');
   if (!input.tags && !input.lyrics) {
     throw new Error('歌词和风格至少需要一个');
   }
@@ -550,24 +558,25 @@ export async function synthesizeSong(
     body: JSON.stringify(startBody),
     signal,
   });
+  const startText = await startRes.text();
   let startData: any;
   try {
-    startData = await startRes.json();
+    startData = startText ? JSON.parse(startText) : {};
   } catch {
-    const text = await startRes.text().catch(() => '');
-    throw new Error(`Replicate 起任务返回非 JSON (HTTP ${startRes.status}): ${text.slice(0, 200)}`);
+    throw new Error(`Replicate 创建任务时返回格式有误 (HTTP ${startRes.status}): ${formatReplicateRawError(startText)}`);
   }
   if (!startRes.ok) {
-    const detail = startData?.detail || startData?.error || JSON.stringify(startData).slice(0, 200);
-    throw new Error(`Replicate 起任务失败 (HTTP ${startRes.status}): ${detail}`);
+    const detail = formatUnknownError(startData, '') || JSON.stringify(startData).slice(0, 200);
+    throw new Error(`Replicate 创建任务失败 (HTTP ${startRes.status}): ${detail}`);
   }
   const predictionId: string | undefined = startData?.id;
-  if (!predictionId) throw new Error('Replicate 没返回 prediction id');
+  if (!predictionId) throw new Error('Replicate 未返回任务 ID');
 
   // ── 2. Poll until succeeded / failed / canceled ──
   const deadline = Date.now() + POLL_TIMEOUT_MS;
   let interval = POLL_INTERVAL_MS;
   let outputUrl: string | null = null;
+  let consecutivePollHttpErrors = 0;
 
   while (true) {
     checkAbort(signal);
@@ -582,25 +591,41 @@ export async function synthesizeSong(
       headers: { 'Authorization': authHeader },
       signal,
     });
-    let pollData: any;
+    const pollText = await pollRes.text().catch(() => '');
+    checkAbort(signal);
+    let pollData: any = null;
     try {
-      pollData = await pollRes.json();
+      pollData = pollText ? JSON.parse(pollText) : null;
     } catch {
-      // Transient parse failures shouldn't kill the whole job
+      // Transient gateway non-JSON on 502/503/504 can retry a couple times; 4xx fails fast.
+    }
+    if (!pollRes.ok) {
+      const detail = (pollData ? formatUnknownError(pollData, '') : '') || formatReplicateRawError(pollText) || `HTTP ${pollRes.status}`;
+      if (pollRes.status >= 400 && pollRes.status < 500 && pollRes.status !== 429) {
+        throw new Error(`Replicate 查询状态失败 (HTTP ${pollRes.status}): ${detail}`);
+      }
+      consecutivePollHttpErrors += 1;
+      if (consecutivePollHttpErrors >= 3) {
+        throw new Error(`Replicate 查询状态连续失败 (HTTP ${pollRes.status}): ${detail}`);
+      }
       continue;
     }
+    consecutivePollHttpErrors = 0;
+    if (!pollData) continue;
+
     const status = String(pollData?.status || '');
     onStatus?.(status);
 
     if (status === 'succeeded') {
       outputUrl = extractOutputUrl(pollData?.output);
       if (!outputUrl) {
-        throw new Error('Replicate 任务成功但没找到音频 URL');
+        throw new Error('Replicate 任务已完成，但未找到音频地址');
       }
       break;
     }
     if (status === 'failed') {
-      throw new Error(`Replicate 任务失败: ${pollData?.error || 'unknown'}`);
+      const failReason = formatUnknownError(pollData?.error, '') || 'unknown';
+      throw new Error(`Replicate 任务失败: ${failReason}`);
     }
     if (status === 'canceled') {
       throw new Error('Replicate 任务被取消');
@@ -616,14 +641,23 @@ export async function synthesizeSong(
     signal,
   });
   if (!fileRes.ok) {
-    throw new Error(`下载音频失败 (HTTP ${fileRes.status})`);
+    const errText = await fileRes.text().catch(() => '');
+    checkAbort(signal);
+    let detail = '';
+    try {
+      detail = errText ? formatUnknownError(JSON.parse(errText), '') : '';
+    } catch {
+      detail = formatReplicateRawError(errText);
+    }
+    throw new Error(`下载音频失败 (HTTP ${fileRes.status})${detail ? `: ${detail}` : ''}`);
   }
   const mimeType = fileRes.headers.get('Content-Type') || guessMimeFromUrl(outputUrl);
   const blob = await fileRes.blob();
   if (!blob.size) throw new Error('下载音频为空文件');
 
   // ── 4. Cache & return ──
-  saveCachedSong(cacheKey, blob, mimeType).catch(() => { /* ignore */ });
+  checkAbort(signal);
+  if (!options.deferSave) await saveCachedSong(cacheKey, blob, mimeType);
   onStatus?.('done', 1);
 
   return {

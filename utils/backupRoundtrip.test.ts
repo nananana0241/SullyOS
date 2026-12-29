@@ -1,16 +1,25 @@
+import { spaceMediaRow } from './userSpaceBackup';
+import { userProfileMedia } from './userProfileMedia';
+import { initialBankState, migrateBankStateToV3 } from './bank/bankMigration';
+import { openCafeDay } from './bank/cafeWeatherAndZine';
 import { describe, it, expect, beforeEach } from 'vitest';
 import { createHash } from 'node:crypto';
 import JSZip from 'jszip';
 import { DB, openDB } from './db';
+import { saveGroupGameRecap } from './groupChat/gameRecap';
+import { importChatRecordText, readChatRecordPage } from './chatRecordManagement';
+import { formatChatTextExport } from './chatTextExport';
 import { putImageBlob, dataUrlToBlob, getBlobForRef, deleteBlobRef, restoreBlobRef } from './blobRef';
-import { collectBlobRefs, writeBlobsToZip, readBlobsIndex, restoreBlobsFromZip, BLOBS_INDEX_FILE } from './backupBlobs';
-import { encodeVectorsForBackup, encodeVectorsForBackupChunked, MemoryVectorDB } from './memoryPalace/db';
-import { writeV2Backup, assembleV2Backup, shardFileName, type ShardLimits } from './backupFormat';
+import { collectBlobRefs, readBlobsIndex, restoreBlobsFromZip, BLOBS_INDEX_FILE } from './backupBlobs';
+import { encodeVectorsForBackup, MemoryVectorDB } from './memoryPalace/db';
+import { shardFileName } from './backupFormat';
 import { ActiveMsgStore } from './activeMsgStore';
 import {loadCreatorPartsForRender} from './creatorPartsBlob';
 import {homeFigureSeed} from './homeFigureSeed';
 import {healLocalStorageMirror} from './lsMirror';
 import {readPhotoLooks,PHOTO_LOOK_LIBRARY_KEY} from '../apps/room3d/photoLookStorage';
+import { createLegacyArchive, readLegacyFullData } from '../test/fixtures/legacyBackupWriter';
+import { assembleV2Backup, writeBlobsToZip, streamBackupVectors, writeV2Backup, type ShardLimits } from '../test/fixtures/legacyBackupWriter';
 
 // fake-indexeddb 已通过 test-setup.ts 注入。
 // 这组用例走「真实链路」：writeV2Backup → assembleV2Backup → DB.importFullData，钉死 v2 改造
@@ -74,6 +83,151 @@ function vecValues(v: any): number[] {
 }
 
 describe('v2 真实链路：分片 → 组装 → importFullData', () => {
+    it('咖啡厅餐牌、客单与签约档案通过真实 ZIP 恢复', async () => {
+        const date = '2026-12-05';
+        const state = openCafeDay(migrateBankStateToV3(null, [], date), [], [], date, 1);
+        const studio = state.shop.patisserieStudio!;
+        studio.savedCreations = [{ id:'demo-cake', name:'草莓', category:'cake', price:52, createdAt:1,
+            layers:{cake_s08:'cake_s08_p02', cake_s00:'cake_s00_p02'}, cakeColors:{cake_s00_p02:'#abc123'}, stirred:false }];
+        studio.companionStaffId = 'application-' + date;
+        studio.recruitment = {date, candidateId:'plum', signed:true};
+        state.shop.staff.push({...state.shop.staff[0], id:'application-' + date, inHouseCat:false, name:'梅子扣', recruitRarity:'SR', ownerCharId:'owner'});
+        await DB.saveBankState(state);
+        const archive = new JSZip();
+        await writeV2Backup(archive, await readLegacyFullData() as any);
+        const loaded = await JSZip.loadAsync(await archive.generateAsync({type:'uint8array'}), {checkCRC32:true});
+        const manifest = JSON.parse(await loaded.file('manifest.json')!.async('string'));
+        await DB.saveBankState(initialBankState(date));
+        await DB.importFullData(await assembleV2Backup(loaded, manifest) as any);
+        expect((await DB.getBankState())?.shop).toEqual(state.shop);
+    });
+    it('媒体 ZIP 按编号给已调班的店员补图，保留当前餐牌和营业进度', async () => {
+        const state = initialBankState('2026-12-05');
+        const avatar = 'data:image/png;base64,AQID';
+        const employee = { ...state.shop.staff[0], id: 'former', avatar };
+        state.shop.staff.push(employee, { ...employee, id: 'deleted' });
+        const media = spaceMediaRow('bank_data', { ...state, id: 'main_state' });
+        expect(media.shop.staff).toEqual([{ id: 'former', avatar }, { id: 'deleted', avatar }]);
+        expect(media.shop).not.toHaveProperty('actionPoints');
+        const zip = new JSZip();
+        await writeV2Backup(zip, { bankState: media, collaborationBackupMode: 'media_only' } as any);
+        const loaded = await JSZip.loadAsync(await zip.generateAsync({ type: 'uint8array' }), { checkCRC32: true });
+        state.shop.staff = [state.shop.staff[0]];
+        state.shop.actionPoints = 321;
+        state.shop.unlockedRecipes.push('new-recipe');
+        state.firedStaff = [{ ...employee, name: '新名字', avatar: '' }];
+        await DB.saveBankState(state);
+        const manifest = JSON.parse(await loaded.file('manifest.json')!.async('string'));
+        await DB.importFullData(await assembleV2Backup(loaded, manifest) as any);
+        const restored = await DB.getBankState();
+        expect(restored?.shop).toEqual(state.shop);
+        expect(restored?.firedStaff).toEqual([{ ...state.firedStaff[0], avatar }]);
+    });
+    it('纪念日规则、固定时段及待确认提议随原表导出并恢复', async () => {
+        const booking = {charId:'role-test', time:'15:00', activity:'去取蛋糕', timeZone:'Asia/Shanghai'};
+        const cover = await putImageBlob(new Blob([new Uint8Array([1,2,3])], {type:'image/png'}));
+        const event = {coverImage:cover,id:'cake-day', title:'生日', charId:booking.charId, date:'2000-02-29', kind:'annual' as const, appointment:booking};
+        const proposed = {id:'book-sale', title:'一起逛书店', charId:booking.charId, date:'2027-06-08', proposedAppointment:booking};
+        const task = {id:'send-letter',title:'寄信',deadline:'2027-01-03',supervisorId:booking.charId,createdAt:1,isCompleted:false,tone:'gentle' as const,appointment:booking};
+        try {
+            const habit: import('../types').Task = {...task,id:'habit',appointment:undefined,pactKind:'habit',targetCount:3,checkInDates:['2026-12-01']};
+            await DB.saveTask(habit);
+            const cardId = await DB.saveMessage({type:'contract_card',charId:booking.charId,role:'assistant',content:'见证',metadata:{contractCard:{action:'pact_witness',entryId:'capsule',entryKind:'capsule',title:'寄信',body:'一起拆信',author:'char'}}});
+            await DB.saveCharacter({id:booking.charId,name:'试用角色',lifeRecordTodoEnabled:false} as import('../types').CharacterProfile);
+            await DB.saveTask({...habit,createdBy:'char',witnessMessageId:cardId,startDate:'2026-12-01',timeSlot:'晚上',id:'capsule',pactKind:'capsule',capsuleNote:'冬日来信',witnessNote:'一起拆信',witnessedAt:32});
+            await DB.saveAnniversary(event);
+            await DB.saveAnniversary(proposed);
+            await DB.saveAnniversaryThought(proposed,'一起纪念');
+            const thought = (await DB.getAllAnniversaries(proposed.id))[0];
+            await DB.saveTask(task);
+            const zip = new FakeZip();
+            const refs = new Set<string>();
+            const manifest = await writeV2Backup(zip, await readLegacyFullData() as any, {onSerialized: text => collectBlobRefs(text,refs)});
+            expect(refs.has(cover)).toBe(true);
+            await writeBlobsToZip(zip,refs,getBlobForRef);
+            await DB.deleteAsset('time_contract_cover');
+            await deleteBlobRef(cover);
+            await restoreBlobsFromZip(zip, await readBlobsIndex(zip), restoreBlobRef);
+            await seedStore('anniversaries', []);
+            await seedStore('tasks', []);
+            await seedStore('messages', []);
+            await seedStore('characters', []);
+            await DB.importFullData(await assembleV2Backup(zip, manifest) as any);
+            expect(await DB.getAllAnniversaries()).toEqual(expect.arrayContaining([event, thought]));
+            const restored = await DB.getMessagesByCharId(booking.charId,true);
+            expect(restored.find(m=>m.id===thought.thoughtMessageId)?.metadata.contractCard.body).toBe('一起纪念');
+            expect(restored.find(m=>m.id===cardId)?.metadata.contractCard.entryId).toBe('capsule');
+            expect((await DB.getCharacter(booking.charId))?.lifeRecordTodoEnabled).toBe(false);
+            expect(await DB.getAllTasks()).toContainEqual(task);
+            expect(await DB.getAllTasks()).toEqual(expect.arrayContaining([expect.objectContaining({id:'habit',targetCount:3,checkInDates:['2026-12-01']}),expect.objectContaining({createdBy:'char',witnessMessageId:cardId,startDate:'2026-12-01',timeSlot:'晚上',pactKind:'capsule',capsuleNote:'冬日来信',witnessNote:'一起拆信',witnessedAt:32})]));
+            expect((await getBlobForRef(cover))?.size).toBe(3);
+        } finally {
+            await DB.deleteAsset('time_contract_cover');
+            await deleteBlobRef(cover);
+            await seedStore('anniversaries', []);
+            await seedStore('tasks', []);
+        }
+    });
+    it('Spark 主页卡片连同头像随聊天记录导出并恢复', async () => {
+        const avatar = await putImageBlob(new Blob([new Uint8Array([1,2,3])], {type:'image/png'}));
+        const sparkProfile = {name:'晚风', avatar, sparkId:'10240816', bio:'收集傍晚的云', followingCount:'86', followerCount:'12.5k', likeCount:'8902'};
+        const card = {charId:'spark-reader', role:'user' as const, type:'social_profile_card' as const, content:'[用户分享了自己的 Spark 主页]', metadata:{sparkProfile}};
+        try {
+            await DB.saveMessage(card);
+            await DB.saveMessage({...card, charId:'user', groupId:'spark-group'});
+            const zip = new FakeZip(), refs = new Set<string>();
+            const manifest = await writeV2Backup(zip, await readLegacyFullData() as any, {onSerialized: text => collectBlobRefs(text,refs)});
+            await writeBlobsToZip(zip,refs,getBlobForRef);
+            await deleteBlobRef(avatar);
+            await seedStore('messages', []);
+            await restoreBlobsFromZip(zip, await readBlobsIndex(zip), restoreBlobRef);
+            await DB.importFullData(await assembleV2Backup(zip, manifest) as any);
+            expect((await DB.getMessagesByCharId('spark-reader',true))[0]).toMatchObject(card);
+            expect((await DB.getGroupMessages('spark-group'))[0]).toMatchObject({type:card.type, metadata:card.metadata});
+            expect((await getBlobForRef(avatar))?.size).toBe(3);
+        } finally {
+            await deleteBlobRef(avatar);
+            await seedStore('messages', []);
+        }
+    });
+    it('群游戏战报只发一次，画稿和可读结果随群消息恢复', async () => {
+        const groupId = 'drawing-table';
+        const recap = { text: '你画我猜：猜中的是小雨，谜底是帽子。', html: '<svg viewBox="0 0 30 20"><path d="M2 14 Q15 1 28 14" /></svg>' };
+        const send = () => saveGroupGameRecap(groupId, 'round-1', recap);
+        const [first, second] = await Promise.all([send(), send()]);
+        expect(first).toBe(second);
+        const zip = new FakeZip();
+        const manifest = await writeV2Backup(zip, await readLegacyFullData() as any);
+        await seedStore('messages', []);
+        await DB.importFullData(await assembleV2Backup(zip, manifest) as any);
+        await send();
+        const rows = await DB.getGroupMessages(groupId);
+        expect(rows).toHaveLength(1);
+        expect(rows[0]).toMatchObject({ role: 'user', type: 'html_card', content: recap.text,
+            metadata: { groupGameRecap: true, htmlTextPreview: recap.text, htmlSource: recap.html } });
+        expect(await DB.getGroupMessages('other-group')).toEqual([]);
+        const page = await readChatRecordPage({ id: groupId, group: true });
+        const transcript = formatChatTextExport(page.messages);
+        expect(transcript).toContain(recap.text);
+        expect(transcript).not.toContain('<svg');
+        await importChatRecordText({ id: 'other-group', group: true }, transcript);
+        expect(await DB.getGroupMessages('other-group')).toMatchObject([{ type: 'text', content: recap.text }]);
+    });
+    it('群聊原消息日期随话题盒和已送达的私聊卡恢复', async () => {
+        const box = { id: 'topic', groupId: 'g', sourceDateRange: '2025-12-31 至 2026-01-01', title: '跨年夜', summary: '一起守岁。' };
+        const npcs = [{ id: 'npc_a', name: '阿杰', persona: '夜猫子', createdAt: 1, avatar: 'blobref:b_npc_avatar' }, { id: 'npc_b', name: '老王', persona: '', createdAt: 1, removedAt: 2 }];
+        await seedStore('groups', [{ id: 'g', name: '朋友群', members: ['a'], topicBoxes: [box], psycheEnabled: true, translationEnabled: true, voiceEnabled: true, npcs }]);
+        await seedStore('messages', [{ id: 901, charId: 'a', type: 'group_topic_card', role: 'system', content: box.summary, metadata: { groupTopicBox: box } }]);
+        const zip = new FakeZip();
+        const manifest = await writeV2Backup(zip, await readLegacyFullData() as any);
+        await seedStore('groups', []);
+        await seedStore('messages', []);
+        await DB.importFullData(await assembleV2Backup(zip, manifest) as any);
+        expect((await DB.getGroups())[0].topicBoxes).toEqual([box]);
+        expect((await DB.getGroups())[0]).toMatchObject({ psycheEnabled: true, translationEnabled: true, voiceEnabled: true, npcs });
+        expect((await DB.getMessageById(901))?.metadata?.groupTopicBox).toEqual(box);
+        await seedStore('groups', []);
+    });
     it('restored default home preferences cannot be resurrected by an older storage mirror',async()=>{
         localStorage.setItem('sully-home3d-quality','eco');
         await DB.importFullData({assets:[{id:'ls_mirror_v1',data:{savedAt:1,data:{'sully-home3d-quality':'eco',os_theme:'keep'}}}],home3DLocal:{}} as any);
@@ -98,7 +252,7 @@ describe('v2 真实链路：分片 → 组装 → importFullData', () => {
         await DB.saveAssetRaw('home_secrets_v1_home-owner',secret);
         localStorage.setItem(PHOTO_LOOK_LIBRARY_KEY,JSON.stringify(looks));
         localStorage.setItem('sully-home3d-quality','eco');
-        const exported = await DB.exportFullData(), zip = new FakeZip(), tokens = new Set<string>();
+        const exported = await readLegacyFullData(), zip = new FakeZip(), tokens = new Set<string>();
         const manifest = await writeV2Backup(zip,exported as any,{onSerialized:s=>collectBlobRefs(s,tokens)});
         expect(tokens.has(token)).toBe(true);
         expect((await writeBlobsToZip(zip,tokens,getBlobForRef)).missing).toEqual([]);
@@ -127,7 +281,7 @@ describe('v2 真实链路：分片 → 组装 → importFullData', () => {
         ]);
         await seedStore('messages', [{ id: 901, charId: 'camera-on', role: 'user', type: 'image', content: token }]);
         await seedStore('gallery', [{ id: 'camera-photo', url: token }]);
-        const exported = await DB.exportFullData();
+        const exported = await readLegacyFullData();
         const zip = new FakeZip(), tokens = new Set<string>();
         const manifest = await writeV2Backup(zip, exported as any, { onSerialized: s => collectBlobRefs(s, tokens) });
         expect(tokens.has(token)).toBe(true);
@@ -194,7 +348,7 @@ describe('v2 真实链路：分片 → 组装 → importFullData', () => {
         });
 
         // 勾了「包含后端连接」才带走（默认不带，见下面那条守卫）
-        const exported = await DB.exportFullData({ includeBackendConnection: true });
+        const exported = await readLegacyFullData({ includeBackendConnection: true });
         expect(exported.amsg2GlobalConfig?.workerUrl).toBe('https://amsg.example.workers.dev');
 
         const zip = new FakeZip();
@@ -225,7 +379,7 @@ describe('v2 真实链路：分片 → 组装 → importFullData', () => {
             workerUrl: 'https://amsg.example.workers.dev',
             instantChatSupported: false, // 备份那会儿那台 Worker 还是旧版
         });
-        const exported = await DB.exportFullData({ includeBackendConnection: true });
+        const exported = await readLegacyFullData({ includeBackendConnection: true });
 
         // 这台机器上的 Worker 早就更新过了
         await ActiveMsgStore.saveGlobalConfig({ workerUrl: '', instantChatSupported: true });
@@ -247,7 +401,7 @@ describe('v2 真实链路：分片 → 组装 → importFullData', () => {
             instantChatEnabled: true,
         });
 
-        const exported = await DB.exportFullData();
+        const exported = await readLegacyFullData();
         const config: any = exported.amsg2GlobalConfig;
 
         expect(config?.workerUrl).toBeUndefined();
@@ -284,15 +438,50 @@ describe('v2 真实链路：分片 → 组装 → importFullData', () => {
         expect(after.instantChatEnabled).toBe(false);
     });
 
-    it('没配过 Worker 的用户：备份里干脆不出现这一项', async () => {
-        await ActiveMsgStore.saveGlobalConfig({ workerUrl: '', masterKey: undefined });
-        const exported = await DB.exportFullData();
+    it('没配过 Worker、开关也都是默认的用户：备份里干脆不出现这一项', async () => {
+        await ActiveMsgStore.saveGlobalConfig({ workerUrl: '', masterKey: undefined, instantChatEnabled: undefined, cloudGen: undefined });
+        const exported = await readLegacyFullData();
         expect(exported.amsg2GlobalConfig).toBeUndefined();
+    });
+
+    it.each(['旧', '新'])('%s单用户媒体包只补本人同版桌宠的缺图，档案和新造型不会回退', async version => {
+        const local = {id:'me',name:'当前用户',bio:'现有简介',avatar:'',vrState:{enabled:true,currentRoom:'新房间',chibi:{img:''}}};
+        const slot = {updatedAt:7,project:{color:'蓝',art:''},img:''};
+        const incoming = {updatedAt:7,project:{color:'红',art:'data:image/png;base64,QUJD'},img:'blobref:pic'};
+        const profile = {...local,name:'旧名字',bio:'旧简介',avatar:'原头像',
+            vrState:{enabled:false,currentRoom:'旧房间',chibi:{img:'原手办'}},chibiStudio:{vectorPet:incoming}};
+        const backup = {mediaAssets:[],collaborationBackupMode:'media_only',
+            ...(version==='旧'?{userProfile:profile}:{userProfileMedia:userProfileMedia(profile)})};
+        const archive = new JSZip();
+        await writeV2Backup(archive,backup);
+        const zip = await JSZip.loadAsync(await archive.generateAsync({type:'uint8array'}));
+        const manifest = JSON.parse(await zip.file('manifest.json')!.async('string'));
+        if (version==='新') {
+            const metadata = await zip.file('metadata.json')!.async('string');
+            expect(metadata).not.toMatch(/旧名字|旧简介|旧房间|color/);
+            expect(JSON.parse(metadata).userProfile).toBeUndefined();
+        }
+        const restore = async () => DB.importFullData(await assembleV2Backup(zip,manifest) as any);
+        await seedStore('user_profile',[{...local,chibiStudio:{vectorPet:slot}}]);
+        await restore();
+        expect(await DB.getUserProfile()).toMatchObject({name:local.name,bio:local.bio,avatar:'原头像',
+            vrState:{enabled:true,currentRoom:'新房间',chibi:{img:'原手办'}},
+            chibiStudio:{vectorPet:{...incoming,project:{...incoming.project,color:'蓝'}}}});
+        const updated = {...slot,updatedAt:8};
+        await seedStore('user_profile',[{...local,chibiStudio:{vectorPet:updated}}]);
+        await restore();
+        expect((await DB.getUserProfile())?.chibiStudio?.vectorPet).toEqual(updated);
+        await seedStore('user_profile',[local]);
+        await restore();
+        expect((await DB.getUserProfile())?.chibiStudio?.vectorPet).toBeUndefined();
     });
 
     it('media_only 补丁：文字角色字段 + 文字消息存活，只有媒体被更新（R4·F1）', async () => {
         await seedStore('characters', [{ id: 'c1', name: 'Alice', bio: 'text-bio', avatar: 'old-avatar' }]);
-        await seedStore('messages', [{ id: 1, charId: 'c1', type: 'text', content: 'hello' }]);
+        await seedStore('messages', [
+            { id: 1, charId: 'c1', type: 'text', content: 'hello' },
+            { id: 2, charId: 'c1', role: 'user', timestamp: 10, type: 'image', content: '' },
+        ]);
 
         // media_only 形状：没有 characters 字段（关键！），只有 mediaAssets + 过滤后的 image 消息
         const backupData = {
@@ -316,7 +505,7 @@ describe('v2 真实链路：分片 → 组装 → importFullData', () => {
                 backgrounds: {},
             }],
             messages: [
-                { id: 2, charId: 'c1', type: 'image', content: 'img' },
+                { id: 2, charId: 'c1', role: 'user', timestamp: 10, type: 'image', content: 'img' },
                 {
                     id: 3,
                     charId: 'c1',
@@ -342,9 +531,8 @@ describe('v2 真实链路：分片 → 组装 → importFullData', () => {
         expect(c1.companionTouchSettings.activeTouchPresetId).toBe('touch-preset-1');
         expect(c1.companionTouchSettings.touchPresets[0].reactions.head[0].voiceAssetId)
             .toBe('companion-touch-voice:c1:pack:head:0');
-        // 老文字消息 id1 没被清，新 image id2 加上（patch/merge，不 clear）
-        const msgIds = (await DB.getRawStoreData('messages')).map((m: any) => m.id).sort();
-        expect(msgIds).toEqual([1, 2, 3]);
+        const messages = await DB.getRawStoreData('messages');
+        expect(messages.map(m => [m.id, m.content])).toEqual([[1, 'hello'], [2, 'img']]);
     });
 
     it('空数组按 shape 还原：clear-and-add 清、merge 不动、单例省略不动（test 9）', async () => {
@@ -371,7 +559,7 @@ describe('v2 真实链路：分片 → 组装 → importFullData', () => {
             id: 'ft1', name: '小调', avatar: '',
             chatFineTune: { enabled: true, chatBubbleFontSize: 15, chatAvatarVisibility: 'hide_ai' },
         };
-        const theme = { chatAvatarVisibility: 'hide_both', chatSnapToEdge: true, chatBubbleLineHeight: 1.5, chatEmojiSize: 'large' };
+        const theme = { timeContractPinnedCovers:{all:'day',c1:'event'},launcherWidgetInstances:{'widget:calendar':{config:{scope:'c1'}},'widget:anniversary':{config:{style:'classic'}}}, chatAvatarVisibility: 'hide_both', chatSnapToEdge: true, chatBubbleLineHeight: 1.5, chatEmojiSize: 'large' };
         // 分角色聊天头像（URL 形态）随 user_profile 单例走；data: 形态在 full/media 模式
         // 走 assets 抽取回填（restoreAssetsInPlace），text_only 剥掉——与整体头像同规则。
         const userProfile = { name: 'me', avatar: 'https://img.example/me.png', bio: '', perCharAvatars: { ft1: 'https://img.example/me-ft1.png' } };
@@ -549,21 +737,11 @@ describe('v2 真实链路：向量二进制旁路', () => {
         const expectedDigest = await seedLargeVectorLibrary();
         const sourceNodes = await DB.getRawStoreData('memory_nodes');
 
-        const payload = await encodeVectorsForBackupChunked(async (onBatch) => {
-            await DB.streamRawStoreData('memory_vectors', item => onBatch([item]));
-        });
-        expect(payload.index).toHaveLength(LARGE_VECTOR_COUNT);
-        expect(payload.bin.byteLength).toBe(LARGE_VECTOR_COUNT * LARGE_VECTOR_DIMENSIONS * 4);
-
-        const zip = new JSZip();
-        await writeV2Backup(zip as any, { memoryNodes: sourceNodes }, { vectors: payload, mode: 'text_only' });
-        const archive = await zip.generateAsync({
-            type: 'uint8array',
-            streamFiles: true,
-            compression: 'DEFLATE',
-            compressionOptions: { level: 6 },
-        });
-        const loaded = await JSZip.loadAsync(archive);
+        const zip = createLegacyArchive();
+        const prewrittenVectors = await streamBackupVectors(zip);
+        expect(prewrittenVectors).toEqual({ count: LARGE_VECTOR_COUNT, byteLength: LARGE_VECTOR_COUNT * LARGE_VECTOR_DIMENSIONS * 4 });
+        await writeV2Backup(zip, { memoryNodes: sourceNodes }, { prewrittenVectors, mode: 'text_only' });
+        const loaded = await JSZip.loadAsync(await (await zip.generateBlob()).arrayBuffer(), { checkCRC32: true });
         const manifest = JSON.parse(await loaded.file('manifest.json')!.async('string'));
         const data: any = await assembleV2Backup(loaded as any, manifest);
 

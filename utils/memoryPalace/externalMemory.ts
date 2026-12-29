@@ -8,12 +8,16 @@
  * - 输出可直接转成 MemoryNode，供后续 embedding / 建链。
  */
 
+import { throwIfAborted } from '../abortSignal';
 import type { MemoryNode, MemoryRoom } from './types';
 import type { LightLLMConfig } from './pipeline';
 import { safeFetchJson } from '../safeApi';
+import { isOutputLimitReason, readFinishReason } from '../outputLimit';
+import { withReasoningEffort } from '../reasoningEffort';
 
 export const EXTERNAL_MEMORY_MAX_CHARS = 50_000;
-export const EXTERNAL_MEMORY_CHUNK_CHARS = 10_000;
+export const EXTERNAL_MEMORY_CHUNK_CHARS = 3_000;
+export const EXTERNAL_MEMORY_TIMEOUT_MS = 600_000;
 export const EXTERNAL_MEMORY_MIN_CONTENT_RATIO = 0.72;
 
 export interface ExternalMemoryLengthInfo {
@@ -60,6 +64,8 @@ export interface ExternalMemoryBatchResult {
     extracted: number;
     ok: boolean;
     error?: string;
+    /** 原始错误，界面用它换成原因说明 */
+    cause?: unknown;
 }
 
 export interface ExternalMemoryExtractionResult {
@@ -154,9 +160,10 @@ B. 对原文做无损搬运：只整理时间和结构，不压缩内容；不�
 
 /** 搬家不能使用通用 JSON 的“截断抢救”：只接受完整、独立、可解析的 JSON 数组。 */
 export function parseCompleteExternalMemoryReply(raw: string): any[] {
-    const cleaned = raw.trim();
+    // A complete fenced array is still complete JSON. Never salvage partial objects.
+    const cleaned = raw.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i, '$1').trim();
     if (!cleaned.startsWith('[') || !cleaned.endsWith(']')) {
-        throw new Error('模型没有返回完整 JSON 数组');
+        throw new Error('模型未返回完整 JSON 数组');
     }
     let parsed: unknown;
     try {
@@ -220,33 +227,34 @@ function parseExternalDate(value: unknown): number | null {
 /** 确认模型不只是“能解析”，而是每一项都严格符合搬家契约。 */
 export function assertExternalMemorySchema(parsed: any[]): void {
     parsed.forEach((item, index) => {
-        const label = `第 ${index + 1} 条`;
+        // 界面说第几条的哪一项有误，字段名和取值范围放进 cause，随日志给排查用
+        const invalid = (field: string, detail: string) => new Error(`第 ${index + 1} 条的${field}有误`, { cause: detail });
         if (!item || typeof item !== 'object' || Array.isArray(item)) {
-            throw new Error(`${label}不是 JSON 对象`);
+            throw invalid('格式', '不是 JSON 对象');
         }
         if (typeof item.content !== 'string' || !item.content.trim()) {
-            throw new Error(`${label}缺少有效 content`);
+            throw invalid('内容', '缺少有效 content');
         }
         if (item.date !== null && (typeof item.date !== 'string' || parseExternalDate(item.date) === null)) {
-            throw new Error(`${label}的 date 格式无效`);
+            throw invalid('日期', 'date 格式无效');
         }
         if (!VALID_ROOMS.includes(item.room as MemoryRoom)) {
-            throw new Error(`${label}的 room 不在允许范围内`);
+            throw invalid('房间', 'room 不在允许范围内');
         }
         if (typeof item.importance !== 'number' || item.importance < 1 || item.importance > 10) {
-            throw new Error(`${label}的 importance 必须是 1-10 的数字`);
+            throw invalid('重要性', 'importance 必须是 1-10 的数字');
         }
         if (typeof item.mood !== 'string' || !VALID_MOODS.has(item.mood)) {
-            throw new Error(`${label}的 mood 不在允许范围内`);
+            throw invalid('情绪', 'mood 不在允许范围内');
         }
         if (typeof item.valence !== 'number' || item.valence < -1 || item.valence > 1) {
-            throw new Error(`${label}的 valence 必须是 -1 到 1 的数字`);
+            throw invalid('情绪数值', 'valence 必须是 -1 到 1 的数字');
         }
         if (typeof item.arousal !== 'number' || item.arousal < -1 || item.arousal > 1) {
-            throw new Error(`${label}的 arousal 必须是 -1 到 1 的数字`);
+            throw invalid('情绪数值', 'arousal 必须是 -1 到 1 的数字');
         }
         if (!Array.isArray(item.tags) || item.tags.some((tag: unknown) => typeof tag !== 'string')) {
-            throw new Error(`${label}的 tags 必须是字符串数组`);
+            throw invalid('标签', 'tags 必须是字符串数组');
         }
     });
 }
@@ -309,23 +317,28 @@ export async function extractExternalMemoryText(
     const importedAt = Date.now();
 
     for (let index = 0; index < chunks.length; index++) {
-        onProgress?.(`正在清洗第 ${index + 1}/${chunks.length} 批（只整理时间，不压缩内容）…`);
+        throwIfAborted(llmConfig.signal);
+        onProgress?.(`正在清洗第 ${index + 1} / ${chunks.length} 批`);
         let lastError: unknown;
         let completed = false;
         for (let attempt = 0; attempt < 2 && !completed; attempt++) {
+            let receivedResponse = false;
             try {
                 if (attempt > 0) {
-                    onProgress?.(`第 ${index + 1}/${chunks.length} 批格式或完整性未通过，正在无损重试…`);
+                    onProgress?.(`第 ${index + 1} / ${chunks.length} 批未通过完整性检查，正在重新清洗`);
                 }
                 const data = await safeFetchJson(
                     `${llmConfig.baseUrl.replace(/\/+$/, '')}/chat/completions`,
                     {
                         method: 'POST',
+                        signal: llmConfig.signal,
+                        // 下面自己认「达到输出上限」并给了专门的处理
+                        __sullyAllowEmptyOutput: true,
                         headers: {
                             'Content-Type': 'application/json',
-                            'Authorization': `Bearer ${llmConfig.apiKey}`,
+                            'Authorization': `Bearer ${llmConfig.apiKey || 'sk-none'}`,
                         },
-                        body: JSON.stringify({
+                        body: JSON.stringify(withReasoningEffort({
                             model: llmConfig.model,
                             messages: [
                                 { role: 'system', content: systemPrompt },
@@ -339,13 +352,14 @@ export async function extractExternalMemoryText(
                             temperature: 0.05,
                             max_tokens: 16_000,
                             stream: false,
-                        }),
+                        }, llmConfig)),
                     },
                     2,
-                    180_000,
-                    { appName: '记忆搬家', purpose: '外部记忆清洗' },
+                    EXTERNAL_MEMORY_TIMEOUT_MS,
+                    { appId: 'memorypalace', appName: '记忆搬家', charId, charName, purpose: '外部记忆清洗' },
                 );
-                if (data.choices?.[0]?.finish_reason === 'length') {
+                receivedResponse = true;
+                if (isOutputLimitReason(readFinishReason(data))) {
                     throw new Error('模型输出达到长度上限，内容可能被截断');
                 }
                 const reply = data.choices?.[0]?.message?.content || '';
@@ -357,7 +371,11 @@ export async function extractExternalMemoryText(
                 batches.push({ index: index + 1, total: chunks.length, extracted: nodes.length, ok: true });
                 completed = true;
             } catch (error) {
+                throwIfAborted(llmConfig.signal);
                 lastError = error;
+                console.warn(`🏰 [ExternalImport] 第 ${index + 1}/${chunks.length} 批第 ${attempt + 1} 次清洗未通过`, error, (error as Error)?.cause ?? '');
+                // A timeout/network failure may still be generating upstream; do not bill twice.
+                if (!receivedResponse) break;
             }
         }
         if (!completed) {
@@ -367,6 +385,7 @@ export async function extractExternalMemoryText(
                 extracted: 0,
                 ok: false,
                 error: (lastError as any)?.message || String(lastError),
+                cause: lastError,
             });
             // 搬家按整次原子处理：一批失败后不再消耗后续 API，caller 也不会写入前面批次。
             break;

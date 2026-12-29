@@ -37,11 +37,26 @@ describe('pickStartupUpdateAction', () => {
 
   it('版本对得上、有自更新能力 → 敲门让它按指纹自查', () => {
     expect(pickStartupUpdateAction({ state: 'current', autoUpdate: { supported: true, state: null } })).toBe('check');
+    // Worker 比 App 新：App 是缓存的旧构建，催 Worker 更新只会把同一份代码重传一遍。
+    expect(pickStartupUpdateAction({ state: 'ahead', autoUpdate: { supported: true, state: null } })).toBe('none');
   });
 
   it('版本对得上但没钥匙 / 探不到版本 → 什么都不做', () => {
     expect(pickStartupUpdateAction({ state: 'current', autoUpdate: { supported: false, state: null } })).toBe('none');
     expect(pickStartupUpdateAction({ state: 'current', autoUpdate: null })).toBe('none');
     expect(pickStartupUpdateAction({ state: 'unknown', autoUpdate: null })).toBe('none');
+  });
+});
+
+describe('pickStartupUpdateAction · 通道（docs/canary-channel.md）', () => {
+  /** 回归守卫：Worker 跟的通道和前端不一样就更新，哪怕版本号对得上或 Worker 更新。 */
+  it('通道对不上 → 直接更新，排在版本号前面', () => {
+    expect(pickStartupUpdateAction({ state: 'current', autoUpdate: { supported: true, state: null }, channel: 'canary' }, 'stable')).toBe('self-update');
+    expect(pickStartupUpdateAction({ state: 'ahead', autoUpdate: null, channel: 'stable' }, 'canary')).toBe('self-update');
+  });
+
+  it('通道对得上 / 老 Worker 不报通道 → 照旧只看版本号', () => {
+    expect(pickStartupUpdateAction({ state: 'current', autoUpdate: { supported: true, state: null }, channel: 'canary' }, 'canary')).toBe('check');
+    expect(pickStartupUpdateAction({ state: 'ahead', autoUpdate: null, channel: null }, 'canary')).toBe('none');
   });
 });

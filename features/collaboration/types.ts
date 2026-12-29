@@ -1,6 +1,6 @@
 export type CollaborationMode = 'immersive' | 'focused';
 
-export type CollaborationUiTheme = 'sully' | 'gpt' | 'claude' | 'gemini' | 'kimi' | 'deepseek';
+export type CollaborationUiTheme = 'sully' | 'gpt' | 'claude' | 'gemini' | 'kimi' | 'deepseek' | 'charcoal' | 'warm-night' | 'midnight';
 
 /** Avatar visibility is independent from the workspace skin. */
 export type CollaborationAvatarMode = 'theme' | 'both' | 'character' | 'user' | 'none';
@@ -24,8 +24,11 @@ export type CollaborationMakerKind =
   | 'journal-css'
   | 'schedule-css'
   | 'psyche-css'
+  | 'launcher-widget'
+  | 'launcher-widget-css'
   | 'character-card'
-  | 'worldbook';
+  | 'worldbook'
+  | 'custom-app';
 
 export type CollaborationArtifactFormat = 'txt' | 'md' | 'html' | 'json' | 'docx' | 'pdf';
 
@@ -85,6 +88,8 @@ export interface CollaborationSession {
   lastMessagePreview?: string;
   /** Focused-mode baseline; live ChatApp rows and task memory are rebuilt per send. */
   contextSnapshot?: string;
+  /** Old focused snapshots contain the thinking rules that applied when the window was created. */
+  focusedSnapshotWithoutThinking?: true;
   /** 旧版本冻结的 ChatApp 上下文，仅为备份兼容保留；新请求会实时重建。 */
   chatContextSnapshot?: CollaborationContextMessage[];
   /** 当前窗口选择的制作类型；只向这个窗口注入对应制作规范。 */
@@ -107,9 +112,14 @@ export interface CollaborationCategory {
 }
 
 export interface CollaborationApiProfile {
+  apiType?: 'openai' | 'anthropic';
   baseUrl: string;
   apiKey: string;
   model: string;
+  maxTokens?: number;
+  reasoningEffort?: import('../../utils/reasoningEffort').ReasoningEffort;
+  presetId?: string;
+  presetFp?: string;
   stream: boolean;
   temperature: number;
   /**
@@ -125,6 +135,8 @@ export interface CollaborationSettings {
   id: 'main';
   /** Optional for backups created before collaboration skins existed. */
   uiTheme?: CollaborationUiTheme;
+  /** Scoped overrides layered over the selected collaboration skin. */
+  customCss?: string;
   /** `theme` follows each skin's layout; every other value is an explicit user override. */
   avatarMode?: CollaborationAvatarMode;
   avatarStyle?: CollaborationAvatarStyle;
@@ -176,6 +188,7 @@ export const EMPTY_COLLABORATION_API_PROFILE: CollaborationApiProfile = {
 export const DEFAULT_COLLABORATION_SETTINGS: CollaborationSettings = {
   id: 'main',
   uiTheme: 'sully',
+  customCss: '',
   avatarMode: 'theme',
   avatarStyle: 'circle',
   recentChatContextCount: 'configured',

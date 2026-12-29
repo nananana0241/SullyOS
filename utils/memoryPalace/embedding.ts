@@ -6,7 +6,32 @@
  */
 
 import { waitForPalaceRequest, readMaintenanceSettings } from './maintenanceMode';
+import { formatApiErrorPayload } from '../safeApi';
+import { summarizeHtmlErrorBody } from '../networkFailureDiagnosis';
 import type { EmbeddingConfig } from './types';
+import { throwIfAborted } from '../abortSignal';
+import { isShownInPlace, logShownInPlace } from '../requestFailure';
+
+/**
+ * 获取全局记忆宫殿 embedding 配置。
+ * 优先使用全局配置（localStorage），如果没有则回退到角色级别配置。
+ */
+export function getEmbeddingConfig(charEmbeddingConfig?: any): EmbeddingConfig | null {
+    try {
+        const raw = localStorage.getItem('os_memory_palace_config');
+        if (raw) {
+            const global = JSON.parse(raw);
+            if (global.embedding?.baseUrl && global.embedding?.apiKey) {
+                return global.embedding as EmbeddingConfig;
+            }
+        }
+    } catch {}
+    // 回退到角色级别（兼容旧数据）
+    if (charEmbeddingConfig?.baseUrl && charEmbeddingConfig?.apiKey) {
+        return charEmbeddingConfig as EmbeddingConfig;
+    }
+    return null;
+}
 
 // ─── 核心 API 调用 ────────────────────────────────────
 
@@ -47,7 +72,7 @@ export async function getEmbeddings(texts: string[], config: EmbeddingConfig): P
     const truncatedNotes: string[] = [];
     const safeTexts = texts.map((t, i) => {
         if (t.length <= MAX_ITEM_CHARS) return t;
-        truncatedNotes.push(`第${i + 1}条(${t.length}字, 开头"${t.slice(0, 30).replace(/\n/g, ' ')}")`);
+        truncatedNotes.push(`第${i + 1}条(${t.length}字)`);
         return t.slice(0, MAX_ITEM_CHARS);
     });
     // 正常聊天 query（≤2000 字）和记忆内容（LLM 总结, 几百字）都够不着这条线，
@@ -79,10 +104,21 @@ export async function getEmbeddings(texts: string[], config: EmbeddingConfig): P
     const results: Float32Array[] = [];
     // 每次并行跑 MAX_CONCURRENCY 个块；块间顺序、块内顺序都严格保持
     for (let i = 0; i < chunks.length; i += MAX_CONCURRENCY) {
+        throwIfAborted(config.signal);
         const window = chunks.slice(i, i + MAX_CONCURRENCY);
         const windowResults = await Promise.all(
             window.map(chunk => callEmbeddingAPI(chunk, config)),
-        );
+        ).catch(error => {
+            throwIfAborted(config.signal); // 用户停止不是失败，不进「查看报错」
+            let host = '';
+            try { host = new URL(config.baseUrl).hostname; } catch { /* nonstandard endpoint */ }
+            const isSilicon = /^(?:ai|api)\.siliconflow\.(?:cn|com)$/.test(host);
+            const tag = isSilicon ? '[记忆宫殿·硅基流动]' : `[Embedding] (${host || config.baseUrl} · model=${config.model})`;
+            // 带停止信号的是用户点的，原因写在原处；后台的才点亮「查看报错」
+            if (config.signal) logShownInPlace(tag, error);
+            else console.error(tag, error);
+            throw error;
+        });
         // Promise.all 保序：windowResults[j] 对应 window[j]，按序展开
         for (const batchResult of windowResults) {
             results.push(...batchResult.map(v => new Float32Array(v)));
@@ -103,12 +139,7 @@ function modelSupportsDimensions(model: string): boolean {
     return /qwen3?-?embedding/i.test(model);
 }
 
-/**
- * 实际调用 Embedding API
- */
-async function callEmbeddingAPI(
-    input: string[], config: EmbeddingConfig, retryCount: number = 0
-): Promise<number[][]> {
+function embeddingRequest(input: string[], config: EmbeddingConfig) {
     // 自动修正常见 URL 错误
     let baseUrl = config.baseUrl.replace(/\/+$/, '');
     baseUrl = baseUrl.replace('ai.siliconflow.cn', 'api.siliconflow.cn');
@@ -123,43 +154,139 @@ async function callEmbeddingAPI(
     if (modelSupportsDimensions(config.model) && config.dimensions) {
         body.dimensions = config.dimensions;
     }
+    return { url, body, headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${config.apiKey}`,
+    } };
+}
 
+/** 短查询只发一次，不执行批量降级、重试或正文诊断。错误页可能回显查询词。 */
+export async function embedQueriesOnce(
+    input: string[], config: EmbeddingConfig, signal: AbortSignal, canSend:()=>boolean=()=>true,
+): Promise<Float32Array[]> {
+    const cancelled = () => new DOMException('已取消向量查询', 'AbortError');
+    if (signal.aborted) throw cancelled();
+    if (!Array.isArray(input) || input.length < 1 || input.length > 3
+        || Array.from(input).some(q => typeof q !== 'string' || !q.trim() || q.length > 64)) {
+        throw new Error('向量查询需要 1–3 条不超过 64 字的短句');
+    }
+    const { url, body, headers } = embeddingRequest([...input], config);
+    const count = input.length;
+    let response: Response;
     try {
-        await waitForPalaceRequest();
+        await waitForPalaceRequest(signal);
+        if (signal.aborted || !canSend()) throw cancelled();
+        response = await fetch(url, {
+            method: 'POST', headers, body: JSON.stringify(body), signal,
+            __sullyHandlesFailure: true,
+        } as RequestInit);
+    } catch {
+        if (signal.aborted || !canSend()) throw cancelled();
+        throw new Error('向量查询未完成');
+    }
+    if (signal.aborted) throw cancelled();
+    if (!response.ok) throw new Error(`向量查询失败 (HTTP ${response.status})`);
+    const result = await response.json().catch(() => null);
+    if (signal.aborted) throw cancelled();
+    const invalid = new Error('向量查询返回格式异常');
+    if (!Array.isArray(result?.data) || result.data.length !== count) throw invalid;
+    const vectors: Float32Array[] = [];
+    let dimensions = body.dimensions;
+    for (const row of result.data) {
+        const index = row?.index, values = row?.embedding;
+        if (!Number.isInteger(index) || index < 0 || index >= count || vectors[index]
+            || !Array.isArray(values) || !values.length || !values.every(Number.isFinite)) throw invalid;
+        dimensions ??= values.length;
+        if (values.length !== dimensions) throw invalid;
+        const vector = new Float32Array(values);
+        if (!vector.every(Number.isFinite) || !vector.some(v => v !== 0)) throw invalid;
+        vectors[index] = vector;
+    }
+    return vectors;
+}
+
+/**
+ * 实际调用 Embedding API
+ */
+async function callEmbeddingAPI(
+    input: string[], config: EmbeddingConfig, retryCount: number = 0
+): Promise<number[][]> {
+    const { url, body, headers } = embeddingRequest(input, config);
+
+    await waitForPalaceRequest(config.signal);
+    throwIfAborted(config.signal);
+    const controller = new AbortController();
+    const forwardStop = () => controller.abort(config.signal?.reason);
+    config.signal?.addEventListener('abort', forwardStop, { once: true });
+    const timeout = setTimeout(() => controller.abort(), 180_000);
+    try {
         const response = await fetch(url, {
             method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                'Authorization': `Bearer ${config.apiKey}`,
-            },
+            signal: controller.signal,
+            __sullyShownInPlace: isShownInPlace({ signal: config.signal }),
+            headers,
+            // 首轮可自动重试（网络/5xx/429）或批量 400 自动降级为单条的失败暂不弹系统红条；401/402/404 等终态错误及最终轮次放开全局网络/HTTP 诊断
             body: JSON.stringify(body),
-        });
+            __sullyHandlesFailure: retryCount === 0
+                ? ({ status }: { status?: number }) => (
+                    status === undefined
+                    || status >= 500
+                    || (status === 429 && !readMaintenanceSettings().enabled)
+                    || (status === 400 && input.length > 1)
+                )
+                : false,
+        } as RequestInit);
 
         if (!response.ok) {
-            const errorText = await response.text().catch(() => 'Unknown error');
-            // 完整响应 + 请求形状落日志（设置里的日志面板抓 console.error）——
-            // 400 类排查全靠这条：能看出是哪一批、每条多长
-            console.error(
+            const rawErrorText = await response.text().catch(() => 'Unknown error');
+            const trimmedErr = rawErrorText.trim();
+            let cleanErrorText = trimmedErr;
+            if (/^(?:<!doctype\s+html|<html\b|<head\b|<body\b|<title\b|<!--)/i.test(trimmedErr)) {
+                cleanErrorText = summarizeHtmlErrorBody(trimmedErr).headline;
+            } else if (trimmedErr.startsWith('{') || trimmedErr.startsWith('[')) {
+                try {
+                    cleanErrorText = formatApiErrorPayload(JSON.parse(trimmedErr), response.status);
+                } catch {
+                    cleanErrorText = trimmedErr.slice(0, 240);
+                }
+            } else {
+                cleanErrorText = trimmedErr.slice(0, 240);
+            }
+            // 保留本次尝试的诊断，最终失败时才发出系统提醒。
+            console.warn(
                 `❌ [Embedding] API ${response.status} (model=${config.model}, batch=${input.length} 条, 各条字符数=[${input.map(s => s.length).join(', ')}])`,
-                errorText,
+                cleanErrorText,
             );
-            const err = new Error(`Embedding API error ${response.status}: ${errorText}`) as Error & { status?: number };
+            const err = new Error(`Embedding API error ${response.status}: ${cleanErrorText}`) as Error & { status?: number };
             err.status = response.status;
             throw err;
         }
 
         const data = await response.json();
-
-        if (!data.data || !Array.isArray(data.data)) {
-            throw new Error(`Embedding API returned unexpected format: ${JSON.stringify(data).slice(0, 200)}`);
+        const rows = data?.data;
+        // Some compatible endpoints omit every index and return input order.
+        // A partial or duplicate index cannot reliably associate text with its vector.
+        const invalidResponse = (message: string) => Object.assign(new Error(message), { status: response.status });
+        if (!Array.isArray(rows) || rows.length !== input.length) {
+            throw invalidResponse('Embedding 返回的向量条数与本批输入不符');
         }
-
-        // OpenAI 格式: data[].embedding[]
-        // 按 index 排序确保顺序正确
-        const sorted = [...data.data].sort((a: any, b: any) => a.index - b.index);
-        return sorted.map((item: any) => item.embedding as number[]);
+        const indexed = rows.some(row => row?.index !== undefined);
+        const vectors: number[][] = [];
+        for (const [position, row] of rows.entries()) {
+            const index = indexed ? row?.index : position;
+            if (!Number.isInteger(index) || index < 0 || index >= input.length || vectors[index] !== undefined) {
+                throw invalidResponse('Embedding 返回了缺失、重复或越界的向量序号');
+            }
+            if (!Array.isArray(row?.embedding) || !row.embedding.length || !row.embedding.every(Number.isFinite)) {
+                throw invalidResponse('Embedding 返回的向量为空或包含无效数值');
+            }
+            vectors[index] = row.embedding;
+        }
+        return vectors;
 
     } catch (err: any) {
+        throwIfAborted(config.signal);
+        if (controller.signal.aborted) throw new Error('Embedding 请求超时，请检查连接后重试');
         const status: number | undefined = err?.status;
         // 参数类 4xx 重试同样的请求不会变好；网络错误 / 5xx / 429 才值得重试一次
         const retryable = status === undefined || status >= 500 || status === 429;
@@ -185,15 +312,15 @@ async function callEmbeddingAPI(
                     );
                 }
             }
-            // 降级成功也走 error 通道昭告一声：日志面板里紧挨着上面那条 400，
-            // 用户才知道"报了 400 但已自动恢复、结果完整"，不然只看到 400 会
-            // 以为这轮记忆丢了。频繁出现则说明有异常输入或服务商校验变严。
-            console.error(
+            console.info(
                 `⚠️ [Embedding] 上面的批量 400 已自动降级为逐条向量化并全部成功，本次结果完整无缺。若频繁出现，请把日志里 400 那条的完整响应反馈给开发者`,
             );
             return results;
         }
         throw err;
+    } finally {
+        config.signal?.removeEventListener('abort', forwardStop);
+        clearTimeout(timeout);
     }
 }
 

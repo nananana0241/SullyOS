@@ -55,6 +55,13 @@ const ActionPanel: React.FC<{
     const [npcEmoji, setNpcEmoji] = useState(NPC_STYLE_OPTIONS[0]);
     const [personalities, setPersonalities] = useState<string[]>([]);
     const [familyId, setFamilyId] = useState('');
+    // 点「入住」时还没填完：在按钮上方列出还差哪几项（不弹系统对话框）
+    const [showMissing, setShowMissing] = useState(false);
+    const missingFields = [
+        !npcName.trim() && '名字',
+        personalities.length === 0 && '性格',
+        !familyId && '入住公寓',
+    ].filter((field): field is string => !!field);
 
     const handleStir = () => {
         const shuffledNpcs = [...gameState.npcs].sort(() => Math.random() - 0.5);
@@ -71,8 +78,8 @@ const ActionPanel: React.FC<{
     };
 
     const handleAdd = () => {
-        if (!familyId || !npcName.trim() || personalities.length === 0) {
-            alert('请填写名字、选择性格、并选择入住公寓！'); return;
+        if (missingFields.length > 0) {
+            setShowMissing(true); return;
         }
         onAdd({ name: npcName.trim(), emoji: npcEmoji, personalities, familyId });
         // 只发事件名：名字/头像/性格/公寓都是用户自己填选的，一律不采。
@@ -80,11 +87,12 @@ const ActionPanel: React.FC<{
     };
 
     return (
-        <div className="absolute inset-0 z-40 flex items-end justify-center"
+        <div className="sully-side-inset absolute inset-0 z-40 flex items-end justify-center"
             style={{ background: 'rgba(0,0,0,0.3)' }}
             onClick={e => { if (e.target === e.currentTarget) onClose(); }}>
-            <div className="retro-window w-full mx-2 mb-2" style={{
-                maxHeight: '70vh', display: 'flex', flexDirection: 'column',
+            <div className="retro-window w-full mx-2 mb-2 short:!max-h-[calc(100%-var(--chrome-top,0px)-0.5rem)]" style={{
+                maxHeight: 'min(78vh, calc(100% - 3rem))', // 弹出键盘时外层会缩短，vh 不会
+                display: 'flex', flexDirection: 'column',
                 boxShadow: '4px 4px 0px rgba(0,0,0,0.2), inset 0 0 0 1px rgba(255,255,255,0.5)',
             }}>
                 {/* Titlebar */}
@@ -95,7 +103,7 @@ const ActionPanel: React.FC<{
                             : <><UserPlus size={11} weight="bold" /> 新邻居 — 搬入</>}
                     </span>
                     <span className="retro-dots">
-                        <span className="retro-dot" style={{ background: '#f87171' }} onClick={onClose}>×</span>
+                        <span className="relative before:absolute before:-top-[5px] before:-bottom-[27px] before:-right-2 before:-left-6 before:content-[''] retro-dot" style={{ background: '#f87171' }} onClick={onClose}>×</span>
                     </span>
                 </div>
 
@@ -105,18 +113,18 @@ const ActionPanel: React.FC<{
                     {mode === 'stir' && (
                         <div className="space-y-2.5">
                             <div className="retro-inset" style={{ padding: '5px 8px' }}>
-                                <p style={{ fontSize: 9, color: '#8b6bb8', lineHeight: 1.5 }}>
+                                <p style={{ fontSize: 12, color: '#553a80', lineHeight: 1.5 }}>
                                     选择搅局方式，系统将自动卷入相关NPC
                                 </p>
                             </div>
 
-                            <p style={{ fontSize: 10, fontWeight: 700, color: '#666' }}>搅局方式</p>
+                            <p style={{ fontSize: 12, fontWeight: 700, color: '#666' }}>搅局方式</p>
                             <div className="grid grid-cols-3 gap-1">
                                 {EVENT_TYPES.map(et => (
                                     <button key={et.type} onClick={() => setEventType(et.type)}
                                         className="retro-btn flex items-center justify-center gap-1"
                                         style={{
-                                            padding: '5px 4px', fontSize: 10,
+                                            padding: '5px 4px', fontSize: 12,
                                             ...(eventType === et.type ? {
                                                 background: 'linear-gradient(180deg, #a594d0, #8b7bb8)',
                                                 color: 'white', borderColor: '#8b7bb8',
@@ -130,7 +138,7 @@ const ActionPanel: React.FC<{
                             <input value={eventDesc} onChange={e => setEventDesc(e.target.value)}
                                 placeholder="描述剧情（可选）"
                                 style={{
-                                    width: '100%', padding: '5px 8px', fontSize: 10,
+                                    width: '100%', padding: '5px 8px', fontSize: 12,
                                     background: 'white', border: '2px solid rgba(0,0,0,0.15)',
                                     borderRadius: 4, outline: 'none', color: '#333',
                                     boxShadow: 'inset 1px 1px 3px rgba(0,0,0,0.08)',
@@ -146,22 +154,22 @@ const ActionPanel: React.FC<{
 
                     {mode === 'add' && (
                         <div className="space-y-2">
-                            <p style={{ fontSize: 10, fontWeight: 700, color: '#666' }}>名字</p>
+                            <p style={{ fontSize: 12, fontWeight: 700, color: '#666' }}>名字</p>
                             <input value={npcName} onChange={e => setNpcName(e.target.value)}
                                 placeholder="给TA取个名字"
                                 style={{
-                                    width: '100%', padding: '5px 8px', fontSize: 10,
+                                    width: '100%', padding: '5px 8px', fontSize: 12,
                                     background: 'white', border: '2px solid rgba(0,0,0,0.15)',
                                     borderRadius: 4, outline: 'none', color: '#333',
                                     boxShadow: 'inset 1px 1px 3px rgba(0,0,0,0.08)',
                                 }} />
 
-                            <p style={{ fontSize: 10, fontWeight: 700, color: '#666' }}>头像风格</p>
-                            <div className="flex flex-wrap gap-1">
+                            <p style={{ fontSize: 12, fontWeight: 700, color: '#666' }}>头像风格</p>
+                            <div className="flex flex-wrap gap-px">
                                 {NPC_STYLE_OPTIONS.map(e => (
                                     <button key={e} onClick={() => setNpcEmoji(e)}
                                         style={{
-                                            borderRadius: 4, overflow: 'hidden', padding: 2,
+                                            borderRadius: 4, overflow: 'hidden', padding: 5,
                                             border: npcEmoji === e ? '2px solid #8b7bb8' : '2px solid transparent',
                                             background: npcEmoji === e ? 'rgba(139,123,184,0.15)' : 'transparent',
                                         }}>
@@ -170,7 +178,7 @@ const ActionPanel: React.FC<{
                                 ))}
                             </div>
 
-                            <p style={{ fontSize: 10, fontWeight: 700, color: '#666' }}>性格（至少选1个）</p>
+                            <p style={{ fontSize: 12, fontWeight: 700, color: '#666' }}>性格（至少选择1个）</p>
                             <div className="flex flex-wrap gap-1">
                                 {NPC_PERSONALITY_OPTIONS.map(p => {
                                     const sel = personalities.includes(p);
@@ -178,7 +186,7 @@ const ActionPanel: React.FC<{
                                         <button key={p} onClick={() => setPersonalities(
                                             sel ? personalities.filter(x => x !== p) : [...personalities, p]
                                         )} className="retro-btn" style={{
-                                            padding: '2px 8px', fontSize: 9,
+                                            padding: '2px 8px', fontSize: 12,
                                             ...(sel ? {
                                                 background: 'linear-gradient(180deg, #a594d0, #8b7bb8)',
                                                 color: 'white', borderColor: '#8b7bb8',
@@ -190,13 +198,13 @@ const ActionPanel: React.FC<{
                                 })}
                             </div>
 
-                            <p style={{ fontSize: 10, fontWeight: 700, color: '#666' }}>入住公寓</p>
+                            <p style={{ fontSize: 12, fontWeight: 700, color: '#666' }}>入住公寓</p>
                             <div className="grid grid-cols-2 gap-1">
                                 {gameState.families.map(f => (
                                     <button key={f.id} onClick={() => setFamilyId(f.id)}
                                         className="retro-btn flex items-center justify-center gap-1"
                                         style={{
-                                            padding: '4px 6px', fontSize: 10,
+                                            padding: '4px 6px', fontSize: 12,
                                             ...(familyId === f.id ? {
                                                 background: 'linear-gradient(180deg, #a594d0, #8b7bb8)',
                                                 color: 'white', borderColor: '#8b7bb8',
@@ -207,6 +215,11 @@ const ActionPanel: React.FC<{
                                 ))}
                             </div>
 
+                            {showMissing && missingFields.length > 0 && (
+                                <p role="alert" style={{ fontSize: 12, color: '#a33a37', fontWeight: 700 }}>
+                                    请补全：{missingFields.join('、')}
+                                </p>
+                            )}
                             <button onClick={handleAdd}
                                 className="retro-btn retro-btn-primary w-full flex items-center justify-center gap-1"
                                 style={{ padding: '7px 12px', marginTop: 4, background: 'linear-gradient(180deg, #7badc4, #5b8fa8)', borderColor: '#5b8fa8' }}>
@@ -217,7 +230,7 @@ const ActionPanel: React.FC<{
                 </div>
 
                 {/* Close button */}
-                <div style={{ padding: '6px 10px', borderTop: '1px solid rgba(0,0,0,0.08)' }}>
+                <div className="shrink-0 short-kb:hidden" style={{ padding: '6px 10px', borderTop: '1px solid rgba(0,0,0,0.08)' }}>
                     <button onClick={onClose} className="retro-btn w-full" style={{ padding: '5px 12px' }}>
                         关闭
                     </button>

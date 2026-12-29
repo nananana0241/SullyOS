@@ -1,5 +1,5 @@
-import { describe, it, expect } from 'vitest';
-import { classifyLLMOutput } from './classifier';
+import { describe, it, expect, vi } from 'vitest';
+import { classifyLLMOutput, dropCrossRoundRepeats } from './classifier';
 
 describe('classifyLLMOutput', () => {
   it('D1 finish 干净文本 → sanitize 不改字符', () => {
@@ -326,51 +326,40 @@ describe('classifyLLMOutput — LIFE / NEWS_CARD', () => {
   });
 });
 
-// 复述型模型经常把整条消息重写一遍 (先说一遍再"总结"一遍), 同一个标签就出现两次。
-// 客户端重放不去重, 放过去就是同一笔钱转两次账。
-describe('classifyLLMOutput — 同一条消息里重复的副作用只出一个 directive', () => {
-  it('两个一模一样的转账标签 → 只出一个 transfer directive', () => {
+// 一次分类只看一轮正文：同一轮里写了几次就出几个 directive（角色可能故意连转几笔一分钱）。
+// 跨轮复述的去重在 dropCrossRoundRepeats，由 processLLMRound 按轮的边界调用。
+describe('classifyLLMOutput — 同一轮里重复的副作用照写几次出几个', () => {
+  it('两个一模一样的转账标签 → 两个 transfer directive', () => {
     const r = classifyLLMOutput('给你买奶茶[[ACTION:TRANSFER:520]]\n刚刚给你转了[[ACTION:TRANSFER:520]]');
     expect(r.kind).toBe('finish');
     if (r.kind === 'finish') {
-      expect(r.directives).toEqual([{ type: 'transfer', amount: 520 }]);
+      expect(r.directives).toEqual([{ type: 'transfer', amount: 520 }, { type: 'transfer', amount: 520 }]);
     }
   });
 
-  it('金额不同的两笔仍然是两件事, 都留', () => {
-    const r = classifyLLMOutput('[[ACTION:TRANSFER:520]][[ACTION:TRANSFER:1314]]');
-    expect(r.kind).toBe('finish');
-    if (r.kind === 'finish') {
-      expect(r.directives).toEqual([
-        { type: 'transfer', amount: 520 },
-        { type: 'transfer', amount: 1314 },
-      ]);
-    }
-  });
-
-  it('重复的日程 / 生活记录同样只留第一个', () => {
-    const r = classifyLLMOutput(
-      '[[ACTION:ADD_EVENT|面试|2026-08-03]][[LIFE:MED|布洛芬]]\n'
-      + '再说一遍：[[ACTION:ADD_EVENT|面试|2026-08-03]][[LIFE:MED|布洛芬]]',
-    );
-    expect(r.kind).toBe('finish');
-    if (r.kind === 'finish') {
-      expect(r.directives).toEqual([
-        { type: 'add_event', title: '面试', date: '2026-08-03' },
-        { type: 'life_record', body: 'MED|布洛芬' },
-      ]);
-    }
-  });
-
-  it('参数不同的小红书动作不会被误吞', () => {
+  it('参数不同的小红书动作各自保留', () => {
     const r = classifyLLMOutput('[[XHS_LIKE: n1]][[XHS_LIKE: n1]][[XHS_LIKE: n2]]');
     expect(r.kind).toBe('finish');
     if (r.kind === 'finish') {
       expect(r.directives).toEqual([
         { type: 'xhs_like', noteId: 'n1' },
+        { type: 'xhs_like', noteId: 'n1' },
         { type: 'xhs_like', noteId: 'n2' },
       ]);
     }
+  });
+});
+
+describe('dropCrossRoundRepeats', () => {
+  const t = (amount: number) => ({ type: 'transfer' as const, amount });
+
+  it('后面几轮复述的那件事去掉，次数以第一次出现那一轮为准', () => {
+    expect(dropCrossRoundRepeats([t(1), t(1), t(1), t(2)], [[t(1)], [t(1), t(1), t(2)]])).toEqual([t(1), t(2)]);
+  });
+
+  it('不在任何单独一轮里出现的（跨轮拼出来的日记块）原样保留', () => {
+    const diary = { type: 'notion_write_diary' as const, title: 'a', content: 'b' };
+    expect(dropCrossRoundRepeats([diary, t(1)], [[t(1)], []])).toEqual([diary, t(1)]);
   });
 });
 
@@ -437,3 +426,103 @@ describe('classifyLLMOutput — 日程修改走 directive 通道', () => {
   });
 });
 
+
+// 应用内锁是手机本机的状态，云端只能认出标签、转成指令随消息下发（docs/app-lock.md）。
+// 不认的话标签会被 sanitize 连 raw 剥掉，角色嘴上说「锁上了」而手机上什么都没锁。
+describe('classifyLLMOutput — 应用内锁走 directive 通道', () => {
+  it('规范标签 → app_lock / app_unlock directive，正文里不留痕', () => {
+    const r = classifyLLMOutput(
+      '小明，去睡觉。\n[[ACTION:LOCK | app | 彼方 | 45 | 明天再玩]]\n[[ACTION:UNLOCK | chat | 自己]]\n[[ACTION:UNLOCK]]',
+    );
+    expect(r.kind).toBe('finish');
+    if (r.kind !== 'finish') return;
+    expect(r.directives).toEqual([
+      { type: 'app_lock', kind: 'app', target: '彼方', minutes: 45, note: '明天再玩' },
+      { type: 'app_unlock', kind: 'chat', target: '自己' },
+      { type: 'app_unlock' },
+    ]);
+    expect(r.cleanedText).toBe('小明，去睡觉。');
+    expect(r.sanitizedBody).toBe('小明，去睡觉。');
+  });
+
+  it('掉格式的写法一样认（跟客户端共用同一份容错解析）', () => {
+    for (const raw of [
+      '【【上锁｜应用｜彼方｜４５分钟】】',
+      '[ACTION:LOCK | chat | 自己 | 30]',
+      'ACTION:LOCK | app | 彼方 | 45',
+    ]) {
+      const r = classifyLLMOutput(`好。\n${raw}`);
+      expect(r.kind).toBe('finish');
+      if (r.kind !== 'finish') continue;
+      expect(r.directives.filter((d) => d.type === 'app_lock')).toHaveLength(1);
+      expect(r.cleanedText).toBe('好。');
+    }
+  });
+
+  it('参数残缺的从正文摘掉、不出指令', () => {
+    const r = classifyLLMOutput('哼。\n[[ACTION:LOCK | app | 彼方]]');
+    expect(r.kind).toBe('finish');
+    if (r.kind !== 'finish') return;
+    expect(r.directives).toEqual([]);
+    expect(r.cleanedText).toBe('哼。');
+  });
+
+  it('只输出锁标签时 directive-only，没有可见正文', () => {
+    const r = classifyLLMOutput('[[ACTION:LOCK | chat | 自己 | 30 | 我要冷静一下]]');
+    expect(r.kind).toBe('finish');
+    if (r.kind !== 'finish') return;
+    expect(r.directives).toEqual([
+      { type: 'app_lock', kind: 'chat', target: '自己', minutes: 30, note: '我要冷静一下' },
+    ]);
+    expect(r.cleanedText).toBe('');
+  });
+});
+
+// Worker 不知道装了哪些 App，标签原样转成指令交给手机核对（docs/custom-apps.md「供角色使用」）。
+describe('classifyLLMOutput — 自定义 App 的快捷方式走 directive 通道', () => {
+  const finish = (text: string) => {
+    const r = classifyLLMOutput(text);
+    expect(r.kind).toBe('finish');
+    if (r.kind !== 'finish') throw new Error('unreachable');
+    return r;
+  };
+
+  it('标签 → app_shortcut，正文和横幅里不留痕', () => {
+    const r = finish('记下了。\n[[APP:com.example.mood:log-mood|mood=开心|note=散步]]\n晚点看。');
+    expect(r.directives).toEqual([
+      { type: 'app_shortcut', appId: 'com.example.mood', shortcutId: 'log-mood', args: { mood: '开心', note: '散步' } },
+    ]);
+    expect(r.cleanedText).toBe('记下了。\n晚点看。');
+    expect(r.sanitizedBody).toBe('记下了。\n晚点看。');
+  });
+
+  it('没收口的只去掉它自己那一截：后面几行留在正文里，夹着的和后面的别的标签照常处理', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const r = finish('好呀\n[[APP:com.example.mood:log-mood|note=散步\n今天很开心\n[[ACTION:TRANSFER:520]]\n晚安');
+    expect(r.directives).toEqual([expect.objectContaining({ type: 'transfer', amount: 520 })]);
+    expect(r.cleanedText.split(/\n+/)).toEqual(['好呀', '今天很开心', '晚安']);
+    const inline = classifyLLMOutput('[[APP:com.example.mood:log-mood|note=[[SEARCH: 天气]]');
+    expect(inline.kind === 'tool-request' && inline.toolCalls.map((call) => call.function.name)).toEqual(['web_search']);
+    expect(warn.mock.calls.flat().join()).toContain('1 个写坏的快捷方式标签');
+    warn.mockRestore();
+  });
+
+  it('写坏的摘掉、不出指令，日志不带内容', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const r = finish('好。\n[[APP:com.example.mood|note=PRIVATE]]\n[[APP:com.example.mood:log-mood|note=PRIVATE');
+    expect(r.directives).toEqual([]);
+    expect(r.cleanedText).toBe('好。');
+    expect(JSON.stringify(warn.mock.calls)).toContain('2 个写坏的快捷方式标签');
+    expect(JSON.stringify(warn.mock.calls)).not.toContain('PRIVATE');
+    warn.mockRestore();
+  });
+
+  it('同一轮还要回连时标签留在旁白里，等收尾一起转成指令', () => {
+    const r = classifyLLMOutput('我查查。\n[[APP:com.example.mood:log-mood]]\n[[RECALL: 2026-06]]');
+    expect(r.kind).toBe('tool-request');
+    if (r.kind !== 'tool-request') return;
+    expect(r.toolCalls.map((call) => call.function.name)).toEqual(['recall']);
+    expect(r.prefix).toContain('[[APP:com.example.mood:log-mood]]');
+    expect(r.sanitizedPrefix).toBe('我查查。');
+  });
+});

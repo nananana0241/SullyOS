@@ -1,4 +1,7 @@
 import { loadCharacterContextMessages } from '../utils/chatContextRange';
+import { SESSION_SPACE_ID, spaceCreatorDraftKey } from '../utils/userSpaces';
+import { flushLocalDocuments } from '../utils/localDocuments';
+import { createCreatorDraftStorage } from '../utils/creatorDraftStorage';
 /**
  * Like520Event.tsx
  * 520 特别活动 (2026.5.20) — "如果 char 变得小小的"
@@ -10,15 +13,21 @@ import { loadCharacterContextMessages } from '../utils/chatContextRange';
  */
 
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
-import { useOS } from '../context/OSContext';
+import { useGeneration, type GenerationView } from '../hooks/useGeneration';
+import { createLocalId } from '../utils/localId';
+import { useOS, useOptionalOS } from '../context/OSContext';
 import { DB } from '../utils/db';
 import { creatorPartToBlobRefs, loadCreatorPartsForRender } from '../utils/creatorPartsBlob';
 import { CharacterProfile, SpecialMomentRecord } from '../types';
 import { safeResponseJson } from '../utils/safeApi';
-import { assetMirrors, attachAudioMirrorFallback } from '../utils/assetUrl';
+import { attachAudioMirrorFallback } from '../utils/assetUrl';
+import puzzlePhotoBg from '../assets/like520/photo-frame.webp';
 import { shareOrDownloadBlob } from '../utils/shareExport';
 import TokenImg from './os/TokenImg';
+import ApiSlotEditor from './settings/ApiSlotEditor';
+import { pickDialogueApi } from '../utils/characterApi';
 import { dataUrlToBlob, isImageValue, putImageBlob } from '../utils/blobRef';
+import { useConfirmDialog } from '../hooks/useConfirmDialog';
 import {
     runLike520CallA,
     runLike520CallB,
@@ -93,7 +102,7 @@ type Phase =
     | 'intro' | 'char_creator' | 'loading_a'
     | 'yangcheng'           // 持久化养成容器：opening → tucao → 锚点 → reveal_transition → 自我意识
     | 'user_creator' | 'uncovered_line' | 'ending_screen'
-    | 'loading_b' | 'wake_up' | 'letter' | 'puzzle' | 'done' | 'error';
+    | 'loading_b' | 'wake_up' | 'letter' | 'puzzle' | 'done';
 
 export interface ChibiResult {
     dataUrl: string;
@@ -130,6 +139,8 @@ export const sullyPresets = (): Record<string, string> => ({
 // ============================================================
 
 export interface CreatorIframeProps {
+    /** One-off receipt portraits use the editor without reading or writing wardrobe drafts. */
+    temporary?: boolean;
     mode: 'char' | 'user';
     charName?: string;
     presets?: Record<string, any>;
@@ -147,8 +158,15 @@ export interface CreatorIframeProps {
 
 const CHAR_CREATOR_URL = (((import.meta as any).env?.BASE_URL ?? '/') + 'like520/character_creator.html').replace(/\/+/g, '/');
 
-export const CreatorIframe: React.FC<CreatorIframeProps> = ({ mode, charName, presets, savedState, isSully, draftKey, title, subtitle, onConfirm }) => {
+export const CreatorIframe: React.FC<CreatorIframeProps> = ({ mode, charName, presets, savedState, isSully, draftKey, title, subtitle, onConfirm, temporary = false }) => {
     const iframeRef = useRef<HTMLIFrameElement>(null);
+    const { requestConfirm, confirmDialog } = useConfirmDialog({ portal: !temporary, zIndex: 10010 });
+    const requestConfirmRef = useRef(requestConfirm);
+    requestConfirmRef.current = requestConfirm;
+    // 没有 OSProvider 的独立渲染（测试）里没有提示条
+    const addToast = useOptionalOS()?.addToast;
+    const addToastRef = useRef(addToast);
+    addToastRef.current = addToast;
     // 自定义部件（开发模式上传）—— 异步从 DB 读出
     const extraItemsRef = useRef<any[]>([]);
     const readyRef = useRef(false);
@@ -161,11 +179,31 @@ export const CreatorIframe: React.FC<CreatorIframeProps> = ({ mode, charName, pr
     const onConfirmRef = useRef(onConfirm);
     onConfirmRef.current = onConfirm;
 
+    // 同源 iframe 直接调用宿主出口，保留保存按钮的用户手势，也能使用原生壳的 Share 插件。
+    const connectImageExport = () => {
+        const frameWindow = iframeRef.current?.contentWindow as (Window & {
+            sullySharePng?: (dataUrl: string, fileName: string) => ReturnType<typeof shareOrDownloadBlob>;
+        }) | null;
+        if (!frameWindow) return;
+        frameWindow.sullySharePng = (dataUrl, fileName) => shareOrDownloadBlob({
+            blob: dataUrlToBlob(dataUrl), fileName, shareTitle: '保存 Chibi 图片',
+        });
+    };
+
     // init 只发一次（首次 ready）；之后绝不重发，保住用户的选择
     const postInit = () => {
-        const w = iframeRef.current?.contentWindow;
+        const w = iframeRef.current?.contentWindow as (Window & {
+            sullyCreatorDraft?: ReturnType<typeof createCreatorDraftStorage>;
+        }) | null;
         if (!w) return;
         const p = paramsRef.current;
+        // 仍向旧版 iframe 传原来的物理键，新版从宿主的空间视图读取一份草稿。
+        const key = spaceCreatorDraftKey(p.draftKey, p.mode, p.charName);
+        if (!temporary) {
+            const expected = key ? 'like520_cc_draft_k_' + key
+                : 'like520_cc_draft_' + p.mode + '_' + (p.charName || 'default');
+            w.sullyCreatorDraft = createCreatorDraftStorage(SESSION_SPACE_ID, expected, localStorage, flushLocalDocuments);
+        }
         // iframe 内 env(safe-area-inset-bottom) 在 iOS standalone PWA 不可靠（多为 0），
         // 把外层 JS probe 写到 :root 的 --standalone-safe-area-bottom 透传进去。
         const rootStyles = typeof window !== 'undefined' ? getComputedStyle(document.documentElement) : null;
@@ -175,6 +213,9 @@ export const CreatorIframe: React.FC<CreatorIframeProps> = ({ mode, charName, pr
             type: 'like520_init',
             payload: {
                 ...p,
+                temporary,
+                draftKey: key,
+                hostedDraft: !temporary,
                 isSully: !!p.isSully,
                 extraItems: extraItemsRef.current,
                 safeBottomPx,
@@ -213,6 +254,7 @@ export const CreatorIframe: React.FC<CreatorIframeProps> = ({ mode, charName, pr
             if (e.source !== iframeWin) return;
 
             if (e.data.type === 'like520_ready') {
+                connectImageExport();
                 readyRef.current = true;
                 if (!initSentRef.current) postInit();
             } else if (e.data.type === 'like520_result' && e.data.payload) {
@@ -226,19 +268,46 @@ export const CreatorIframe: React.FC<CreatorIframeProps> = ({ mode, charName, pr
                 // 捏人器界面内上传的自定义部件 → 落库（IndexedDB），刷新/换 app 都还在。
                 // 落库前把 base64 src/shadowSrc 转成 Blob 令牌（省配额）；内存里仍留 base64 喂 iframe。
                 const p = e.data.payload.part;
+                const item = {
+                    categoryKey: p.categoryKey, id: p.id, name: p.name,
+                    src: p.src, tintable: !!p.tintable, shadowSrc: p.shadowSrc,
+                };
+                if (!extraItemsRef.current.some(x => x.id === p.id)) {
+                    extraItemsRef.current = [...extraItemsRef.current, item];
+                }
                 const part = {
                     id: p.id, categoryKey: p.categoryKey, name: p.name,
                     src: p.src, tintable: !!p.tintable, shadowSrc: p.shadowSrc, createdAt: Date.now(),
                 };
                 creatorPartToBlobRefs(part)
                     .then(stored => DB.saveCustomCreatorPart(stored))
-                    .then(() => { extraItemsRef.current = [...extraItemsRef.current, { categoryKey: p.categoryKey, id: p.id, name: p.name, src: p.src, tintable: !!p.tintable, shadowSrc: p.shadowSrc }]; })
                     .catch(() => { /* 落库失败：内存里仍可用，仅本次会话有效 */ });
             } else if (e.data.type === 'like520_delete_custom_part' && e.data.payload?.id) {
-                const id = e.data.payload.id;
-                DB.deleteCustomCreatorPart(id)
-                    .then(() => { extraItemsRef.current = extraItemsRef.current.filter(x => x.id !== id); })
-                    .catch(() => {});
+                const { id, categoryKey, name } = e.data.payload;
+                const target = extraItemsRef.current.find(x => x.id === id);
+                const resolvedName = (typeof name === 'string' && name.trim()) ? name.trim() : target?.name;
+                const partName = resolvedName ? `「${resolvedName}」` : '此自定义部件';
+                void requestConfirmRef.current({
+                    title: '删除自定义部件？',
+                    message: `确定从素材库永久删除${partName}吗？删除后捏人器里将无法再选用。`,
+                    confirmText: '确认删除',
+                    variant: 'danger',
+                }).then(async ok => {
+                    if (!ok) return;
+                    // 库里删掉了才让捏人器把它拿走；删不掉就留在列表里，提示一句
+                    try {
+                        await DB.deleteCustomCreatorPart(id);
+                    } catch (error) {
+                        console.warn('[Like520] 自定义部件删除失败', error);
+                        addToastRef.current?.('删除失败，请重试', 'error');
+                        return;
+                    }
+                    extraItemsRef.current = extraItemsRef.current.filter(x => x.id !== id);
+                    iframeRef.current?.contentWindow?.postMessage(
+                        { type: 'like520_confirm_delete_custom_part', payload: { categoryKey: categoryKey || target?.categoryKey, id } },
+                        '*',
+                    );
+                });
             }
         };
         window.addEventListener('message', handleMessage);
@@ -246,13 +315,18 @@ export const CreatorIframe: React.FC<CreatorIframeProps> = ({ mode, charName, pr
     }, []);
 
     return (
-        <iframe
-            ref={iframeRef}
-            src={CHAR_CREATOR_URL}
-            title={mode === 'char' ? '捏 char chibi' : '捏 user chibi'}
-            className="w-full h-full border-0"
-            style={{ background: 'linear-gradient(180deg, #FFF1E6 0%, #FFE4EC 100%)' }}
-        />
+        <>
+            <iframe
+                ref={iframeRef}
+                src={CHAR_CREATOR_URL}
+                onLoad={connectImageExport}
+                allow="web-share"
+                title={mode === 'char' ? '捏 char chibi' : '捏 user chibi'}
+                className="w-full h-full border-0"
+                style={{ background: 'linear-gradient(180deg, #FFF1E6 0%, #FFE4EC 100%)' }}
+            />
+            {confirmDialog}
+        </>
     );
 };
 
@@ -342,7 +416,7 @@ const LIKE520_CSS = `
 .l520-topbar {
   position: relative; z-index: 5;
   /* in-flow 自吃刘海让位（外壳 .l520-root 不能加 padding，否则 absolute mask/装饰被推出露色块） */
-  padding: calc(14px + var(--safe-top)) 18px 6px;
+  padding: calc(14px + var(--chrome-top)) 18px 6px;
   display: flex; flex-direction: column; gap: 8px;
   flex-shrink: 0;
 }
@@ -733,7 +807,7 @@ const LIKE520_CSS = `
   color: var(--burgundy);
   font-family: 'Noto Serif SC', serif;
   font-weight: 500;
-  font-size: 10.5px;
+  font-size: 12px;
   cursor: pointer;
   box-shadow: 0 3px 8px rgba(122,46,58,0.12), inset 0 1px 0 rgba(255,255,255,0.8);
   transition: transform .2s ease, opacity .2s ease;
@@ -960,7 +1034,7 @@ const LIKE520_CSS = `
   filter: drop-shadow(0 2px 3px rgba(139,105,20,0.3));
 }
 .l520-item .label {
-  font-size: 10px;
+  font-size: 12px;
   color: var(--burgundy);
   font-family: 'Noto Serif SC', serif;
   font-weight: 500;
@@ -986,7 +1060,7 @@ const LIKE520_CSS = `
 .l520-letter-stage {
   flex: 1; overflow-y: auto;
   /* in-flow 自吃刘海 + home 条让位 */
-  padding: calc(14px + var(--safe-top)) 18px calc(18px + var(--safe-bottom));
+  padding: calc(14px + var(--chrome-top)) 18px calc(18px + var(--safe-bottom));
   position: relative; z-index: 5;
 }
 .l520-letter-paper {
@@ -1253,6 +1327,7 @@ const WishPaperOverlay: React.FC<{
     return (
         <div
             onClick={onDismiss}
+            data-statusbar-tone="light"
             style={{
                 position: 'absolute',
                 inset: 0,
@@ -1386,16 +1461,18 @@ const WishPaperOverlay: React.FC<{
                     animation: l520-wish-caption-in 0.6s ease-out 0.4s forwards;
                 }
                 .l520-wish-hint {
+                    position: relative;
                     text-align: center;
                     margin-top: 22px;
                     font-family: 'Cormorant Garamond', serif;
                     font-style: italic;
-                    font-size: 10px;
+                    font-size: 12px;
                     letter-spacing: 4px;
-                    color: rgba(122,46,58,0.5);
+                    color: rgba(122,46,58,0.95);
                     opacity: 0;
                     animation: l520-wish-caption-in 0.5s ease-out 2.3s forwards;
                 }
+                .l520-wish-hint::before { content: ''; position: absolute; inset: -13px 0; }
             `}</style>
             <div className="l520-wish-paper" onClick={(e) => e.stopPropagation()}>
                 <span className="corner tl" />
@@ -1436,6 +1513,7 @@ const EyesOpeningOverlay: React.FC<{ onDone: () => void }> = ({ onDone }) => {
     return (
         <div
             onClick={() => { setPhase(3); setTimeout(onDone, 400); }}
+            data-statusbar-tone={phase < 2 ? 'light' : undefined}
             style={{
                 position: 'absolute',
                 inset: 0,
@@ -1491,7 +1569,7 @@ const EyesOpeningOverlay: React.FC<{ onDone: () => void }> = ({ onDone }) => {
             }}>
                 <div style={{ fontSize: 10, letterSpacing: 10, marginBottom: 6 }}>—— 慢慢 ——</div>
                 <div>睁&nbsp;开&nbsp;眼&nbsp;睛</div>
-                <div style={{ fontSize: 10, letterSpacing: 4, marginTop: 12, opacity: 0.6 }}>（点击跳过）</div>
+                <div style={{ fontSize: 12, letterSpacing: 4, marginTop: 12, opacity: 1 }}>（点击跳过）</div>
             </div>
         </div>
     );
@@ -1522,6 +1600,7 @@ const EyesClosingOverlay: React.FC<{ onDone: () => void }> = ({ onDone }) => {
 
     return (
         <div
+            data-statusbar-tone={phase >= 1 ? 'light' : undefined}
             style={{
                 position: 'absolute',
                 inset: 0,
@@ -2089,6 +2168,7 @@ const WakeUpView: React.FC<{
     return (
         <div
             className="l520-root"
+            data-statusbar-tone={stage !== 'dialog' ? 'light' : undefined}
             style={{
                 background: bg,
                 transition: 'background 1.8s cubic-bezier(0.4, 0, 0.2, 1)',
@@ -2315,11 +2395,11 @@ const EndingScreen: React.FC<{
     }, [step]);
 
     return (
-        <div className="absolute inset-0 bg-black flex flex-col items-center justify-center px-6">
+        <div className="absolute inset-0 bg-black flex flex-col items-center justify-center px-6 short:justify-start short:overflow-y-auto short:py-8" data-statusbar-tone="light">
             {step >= 1 && (
-                <div className="flex items-end justify-center gap-2 mb-8 animate-fade-in">
-                    <img src={charChibi} alt="char" className="h-40 object-contain" style={{ filter: 'drop-shadow(0 0 1.5px #fff) drop-shadow(0 0 1.5px #fff) drop-shadow(0 0 3px rgba(255,255,255,0.85))' }} />
-                    <img src={userChibi} alt="user" className="h-40 object-contain" style={{ filter: 'drop-shadow(0 0 1.5px #fff) drop-shadow(0 0 1.5px #fff) drop-shadow(0 0 3px rgba(255,255,255,0.85))' }} />
+                <div className="flex shrink-0 items-end justify-center gap-2 mb-8 short:mb-3 animate-fade-in">
+                    <img src={charChibi} alt="char" className="h-40 short:h-24 object-contain" style={{ filter: 'drop-shadow(0 0 1.5px #fff) drop-shadow(0 0 1.5px #fff) drop-shadow(0 0 3px rgba(255,255,255,0.85))' }} />
+                    <img src={userChibi} alt="user" className="h-40 short:h-24 object-contain" style={{ filter: 'drop-shadow(0 0 1.5px #fff) drop-shadow(0 0 1.5px #fff) drop-shadow(0 0 3px rgba(255,255,255,0.85))' }} />
                 </div>
             )}
             {step >= 2 && (
@@ -2340,7 +2420,7 @@ const EndingScreen: React.FC<{
             {step >= 5 && (
                 <button
                     onClick={onNext}
-                    className="mt-10 px-8 py-2.5 rounded-full bg-white/15 backdrop-blur text-white text-sm tracking-widest border border-white/30 active:scale-95 transition-transform animate-fade-in"
+                    className="mt-10 short:mt-4 shrink-0 px-8 py-2.5 rounded-full bg-white/15 backdrop-blur text-white text-sm tracking-widest border border-white/30 active:scale-95 transition-transform animate-fade-in"
                 >
                     继 续
                 </button>
@@ -2354,11 +2434,11 @@ const EndingScreen: React.FC<{
 // ============================================================
 
 const ExitButton: React.FC<{ onClick: () => void }> = ({ onClick }) => (
-    <button
+    <button className="before:absolute before:-inset-1.5 before:content-['']"
         onClick={onClick}
         title="关闭"
         style={{
-            position: 'absolute', top: 'calc(10px + var(--safe-top))', right: 10, zIndex: 50,
+            position: 'absolute', top: 'calc(10px + var(--chrome-top))', right: 10, zIndex: 50,
             width: 30, height: 30, borderRadius: '50%',
             background: 'rgba(255,248,236,0.92)',
             border: '1px solid #b8923f',
@@ -2381,15 +2461,7 @@ const LetterView: React.FC<{ text: string; onNext: () => void; onClose: () => vo
         if (saving) return;
         setSaving(true);
         try {
-            const h2c = (window as any).html2canvas;
-            const loadH2C = h2c ? Promise.resolve(h2c) : new Promise<any>((resolve, reject) => {
-                const s = document.createElement('script');
-                s.src = 'https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js';
-                s.onload = () => resolve((window as any).html2canvas);
-                s.onerror = reject;
-                document.head.appendChild(s);
-            });
-            const html2canvas = await loadH2C;
+            const { default: html2canvas } = await import('html2canvas');
             // 等字体加载完再截图 —— 否则 'Cormorant Garamond' / 'Noto Serif SC'
             // 还没就绪时会退回系统 serif，header 颜色和字距看起来都不一样
             try { await (document as any).fonts?.ready; } catch { /* ignore */ }
@@ -2398,7 +2470,7 @@ const LetterView: React.FC<{ text: string; onNext: () => void; onClose: () => vo
             // backgroundColor 用 wrapper 顶部的颜色 —— html2canvas 渲染不出
             // radial-gradient 时会拿这个色填整块 wrapper，挑顶端色能让"上面那一节"
             // 不再突变
-            const canvas = await html2canvas(target, { backgroundColor: '#fefbf4', scale: 2, useCORS: true });
+            const canvas = await html2canvas(target, { backgroundColor: '#fefbf4', scale: 2, useCORS: true, logging: false });
             const blob = await new Promise<Blob>((resolve, reject) => {
                 canvas.toBlob((result: Blob | null) => result ? resolve(result) : reject(new Error('信件图片生成失败')), 'image/png');
             });
@@ -2503,24 +2575,16 @@ const LetterView: React.FC<{ text: string; onNext: () => void; onClose: () => vo
  * 1200×780 左右的横版 520 DAY 装饰框（蕾丝 doily + 爱心/星星/小花），
  * 中间是空白的圆形 doily，让两个 chibi 居中靠下排进去。
  */
-// 拼图合影底图（仓库相对路径，多 CDN 镜像兜底）。canvas 需 CORS，各 CDN 均返回 CORS 头。
-const LIKE520_PHOTO_BG_PATH = 'img/2.png';
-
 async function composePuzzlePhoto(charChibiUrl: string, userChibiUrl: string): Promise<string> {
     const load = (src: string): Promise<HTMLImageElement> => new Promise((resolve, reject) => {
         const img = new Image();
         img.crossOrigin = 'anonymous';
         img.onload = () => resolve(img);
-        img.onerror = reject;
+        img.onerror = () => reject(new Error('拼图素材加载失败'));
         img.src = src;
     });
-    // 底图逐个镜像试，拉到就用；用户 chibi 是本机数据、无镜像可切，直接 load。
-    const loadFirst = async (mirrors: string[]): Promise<HTMLImageElement> => {
-        for (const u of mirrors) { try { return await load(u); } catch { /* 换下一个镜像 */ } }
-        throw new Error('拼图底图全部镜像加载失败');
-    };
     const [bg, charImg, userImg] = await Promise.all([
-        loadFirst(assetMirrors(LIKE520_PHOTO_BG_PATH)),
+        load(puzzlePhotoBg),
         load(charChibiUrl),
         load(userChibiUrl),
     ]);
@@ -2595,7 +2659,7 @@ const PuzzleView: React.FC<{
             <CornerOrnaments />
             <AmbientLayer />
             <ExitButton onClick={onClose} />
-            <div style={{ flex: 1, overflowY: 'auto', padding: 'calc(24px + var(--safe-top)) 16px calc(24px + var(--safe-bottom))', position: 'relative', zIndex: 5, display: 'flex', flexDirection: 'column', alignItems: 'center', maxWidth: 420, margin: '0 auto' }}>
+            <div style={{ flex: 1, overflowY: 'auto', padding: 'calc(24px + var(--chrome-top)) 16px calc(24px + var(--safe-bottom))', position: 'relative', zIndex: 5, display: 'flex', flexDirection: 'column', alignItems: 'center', maxWidth: 420, margin: '0 auto' }}>
                 <div style={{ color: '#7a2e3a', fontFamily: "'Noto Serif SC', serif", fontSize: 13, letterSpacing: 5, marginBottom: 4 }}>♥ 拼 图 卡 片 ♥</div>
                 <div style={{ color: '#9D7585', fontFamily: "'Cormorant Garamond', serif", fontStyle: 'italic', fontSize: 11, letterSpacing: 3, marginBottom: 14 }}>{title}</div>
                 {photoUrl ? (
@@ -2692,6 +2756,7 @@ const DoneView: React.FC<{
                 );
             })}
 
+            <div className="absolute inset-0 overflow-y-auto">
             <div className="relative flex flex-col items-center justify-center min-h-full px-6 py-12 max-w-md mx-auto" style={{ animation: 'l520-done-fadein 0.8s ease-out' }}>
                 {/* 头像 + chibi 合影 */}
                 <div className="flex items-end justify-center gap-2 mb-5" style={{ animation: 'l520-done-pulse 3.5s ease-in-out infinite' }}>
@@ -2747,8 +2812,8 @@ const DoneView: React.FC<{
                         letterSpacing: 0.5,
                     }}>
                         醒过来之后，<br />
-                        身上还带着一点 ta 的温度。<br />
-                        ——好像 ta 还在看着。
+                        身上还带着一点 TA 的温度。<br />
+                        ——好像 TA 还在看着。
                     </p>
                 </div>
 
@@ -2775,8 +2840,9 @@ const DoneView: React.FC<{
                 >回到日常</button>
 
                 <div style={{ marginTop: 10, fontSize: 10, color: '#9D7585', letterSpacing: 1 }}>
-                    ta 一直在的 ♥
+                    TA 一直在的 ♥
                 </div>
+            </div>
             </div>
         </div>
     );
@@ -2786,10 +2852,30 @@ const DoneView: React.FC<{
 // Loading 视图
 // ============================================================
 
-const LoadingView: React.FC<{ hint?: string }> = ({ hint }) => (
+const LoadingView: React.FC<{ hint: string; generation: GenerationView; onRetry: () => void; onClose: () => void }> = ({ hint, generation, onRetry, onClose }) => (
     <div className="flex flex-col items-center justify-center min-h-full px-6 py-12 max-w-md mx-auto">
-        <div className="text-2xl mb-4 animate-pulse">♥</div>
-        <div className="text-[#9D7585] text-xs tracking-widest">{hint ?? '正在准备这个下午…'}</div>
+        {generation.running ? (
+            <>
+                <div className="text-2xl mb-4 animate-pulse">♥</div>
+                <div role="status" className="text-[#9D7585] text-xs tracking-widest">{hint}</div>
+                <button onClick={generation.stop} disabled={generation.canStop === false} className="disabled:invisible mt-8 px-7 py-2.5 rounded-full bg-white text-[#C76182] text-sm font-bold border border-[#FFB6C8] active:scale-95 transition-transform">
+                    停止
+                </button>
+            </>
+        ) : (
+            <>
+                <div role="alert" className="text-[#5C3A4A] text-sm leading-relaxed text-center mb-6">
+                    <p className="font-bold">{generation.failure?.title ?? '已停止'}</p>
+                    {generation.failure?.action && <p>{generation.failure.action}</p>}
+                </div>
+                <button onClick={onRetry} className="px-7 py-2.5 rounded-full bg-gradient-to-r from-[#FFB6C8] to-[#F18AAA] text-white text-sm font-bold active:scale-95 transition-transform">
+                    {generation.failure ? '重试' : '重新生成'}
+                </button>
+            </>
+        )}
+        <button onClick={onClose} className="mt-3 px-7 py-2.5 text-[#9D7585] text-sm">
+            关闭
+        </button>
     </div>
 );
 
@@ -3031,7 +3117,7 @@ const BGMToggle: React.FC = () => {
 
     return (
         <div style={{ position: 'relative', display: 'inline-block' }}>
-            <button
+            <button className="relative before:absolute before:-inset-[7px] before:content-['']"
                 onClick={handleClick}
                 title={muted ? '播放 BGM' : '静音'}
                 style={{
@@ -3113,6 +3199,7 @@ type SessionMode = 'fresh' | 'replay' | 'skip-to-letter';
 
 export const Like520Session: React.FC<SessionProps> = ({ charId, onClose }) => {
     const { characters, userProfile, apiConfig, updateCharacter, addToast } = useOS();
+    const { requestConfirm, confirmDialog } = useConfirmDialog({ portal: true, zIndex: 10010 });
     const char = characters.find(c => c.id === charId);
 
     // 已有完成记录？拿出来判断要不要弹回放选择卡
@@ -3130,10 +3217,16 @@ export const Like520Session: React.FC<SessionProps> = ({ charId, onClose }) => {
     const [sessionMode, setSessionMode] = useState<SessionMode | null>(hasExisting ? null : 'fresh');
 
     const [phase, setPhase] = useState<Phase>('intro');
-    const [errorMsg, setErrorMsg] = useState<string>('');
+    // 剧本和信在「收下」之前只在这一页里，离开就停掉请求
+    const [visitId] = useState(createLocalId);
+    const runA = useGeneration(`like520:${visitId}:script`);
+    const runB = useGeneration(`like520:${visitId}:letter`);
+    const leaveRef = useRef(() => {});
+    leaveRef.current = () => { runA.stop(); runB.stop(); };
+    useEffect(() => () => leaveRef.current(), []);
 
     // BGM：根据当前 phase 切换 4 组 BGM。intro / 选择卡 阶段不启动（等用户点击进入再开始，避开 autoplay policy）
-    const bgmActive = sessionMode !== null && phase !== 'intro' && phase !== 'error';
+    const bgmActive = sessionMode !== null && phase !== 'intro';
     const bgmGroup = phaseToBGMGroup(phase);
     const bgm = useLike520BGM(bgmActive, bgmGroup);
 
@@ -3178,32 +3271,27 @@ export const Like520Session: React.FC<SessionProps> = ({ charId, onClose }) => {
     const startCallA = useCallback(async () => {
         if (callAStartedRef.current || !char || !apiConfig) return;
         callAStartedRef.current = true;
-        try {
-            const recent = await loadCharacterContextMessages(char);
-            const result = await runLike520CallA(char, userProfile, apiConfig, recent || []);
-            setCallA(result);
-        } catch (err: any) {
-            console.error('[520] Call A failed:', err);
-            setErrorMsg(`生成剧本失败：${err?.message || '请重试'}`);
-            setPhase('error');
-        }
-    }, [char, userProfile, apiConfig]);
+        // 失败时用户多半还在捏人，留在原处，捏完进等待页再显示原因和重试
+        const result = await runA.run('TA 在准备这个下午', async gen =>
+            runLike520CallA(char, userProfile, apiConfig, await loadCharacterContextMessages(char) || [], gen.signal));
+        if (result) setCallA(result);
+    }, [char, userProfile, apiConfig, runA.run]);
 
     const startCallB = useCallback(async (aResult: Like520CallAResult, tucao: Like520TucaoKey) => {
         if (callBStartedRef.current || !char || !apiConfig) return;
         callBStartedRef.current = true;
-        try {
-            const recent = await loadCharacterContextMessages(char);
-            const r = await runLike520CallB(char, userProfile, apiConfig, aResult, tucao, recent || []);
-            setCallB(r);
-        } catch (err) {
-            console.error('[520] Call B failed:', err);
-            setCallB({
-                wake_up: ['……我们好像一起做了一个梦呀。', '不过，不是坏的那种。'],
-                letter: '（信生成出了点小问题。这是一段属于你的、未完成的话——但它一直在。）',
-            });
-        }
-    }, [char, userProfile, apiConfig]);
+        const result = await runB.run('正在写信', async gen =>
+            runLike520CallB(char, userProfile, apiConfig, aResult, tucao, await loadCharacterContextMessages(char) || [], gen.signal));
+        if (result) setCallB(result);
+    }, [char, userProfile, apiConfig, runB.run]);
+
+    // 已启动标记在失败和停止后也保持为真，避免角色资料一变就自动再发；只有点重试才放开
+    const retryCallA = () => { callAStartedRef.current = false; void startCallA(); };
+    const retryCallB = () => {
+        if (!callA || !chosenTucao) return;
+        callBStartedRef.current = false;
+        void startCallB(callA, chosenTucao);
+    };
 
     // === Phase 导航 ===
 
@@ -3256,7 +3344,6 @@ export const Like520Session: React.FC<SessionProps> = ({ charId, onClose }) => {
         } catch (e) {
             console.warn('[520] 定妆照落库失败，本次记录不带图', e);
         }
-        const previousRecords = char.specialMomentRecords || {};
         const record: SpecialMomentRecord = {
             content: callB.letter,
             image: framedRef,
@@ -3270,9 +3357,9 @@ export const Like520Session: React.FC<SessionProps> = ({ charId, onClose }) => {
                 userChibi: { dataUrl: userChibi.transparentDataUrl, state: userChibi.state },
             },
         };
-        updateCharacter(char.id, {
-            specialMomentRecords: { ...previousRecords, [LIKE520_RECORD_KEY]: record },
-        });
+        updateCharacter(char.id, prev => ({
+            specialMomentRecords: { ...(prev.specialMomentRecords || {}), [LIKE520_RECORD_KEY]: record },
+        }));
         try {
             localStorage.setItem(LIKE520_COMPLETED_KEY, '1');
         } catch { /* ignore */ }
@@ -3320,31 +3407,20 @@ export const Like520Session: React.FC<SessionProps> = ({ charId, onClose }) => {
         );
     }
 
-    if (phase === 'error') {
-        return (
-            <div className="fixed inset-0 z-[9997] flex flex-col items-center justify-center bg-[#FFF1E6] px-8">
-                <div className="text-[#C76182] mb-3">⚠</div>
-                <div className="text-[#5C3A4A] text-sm text-center mb-6">{errorMsg}</div>
-                <button onClick={onClose} className="px-7 py-2.5 rounded-full bg-white text-[#C76182] text-sm font-bold border border-[#FFB6C8] active:scale-95 transition-transform">
-                    关闭
-                </button>
-            </div>
-        );
-    }
-
     // === Phase 渲染 ===
     const background = 'linear-gradient(180deg, #FFF1E6 0%, #FFE4EC 100%)';
 
     // 有完成记录但用户还没在选择卡上选模式：先弹回放选择卡
     if (hasExisting && sessionMode === null) {
-        const pickMode = (mode: SessionMode) => {
+        const pickMode = async (mode: SessionMode) => {
             if (mode === 'fresh') {
-                // 重来：清掉记录
-                const prev = char.specialMomentRecords || {};
-                const updated = { ...prev };
-                delete updated[LIKE520_RECORD_KEY];
-                updateCharacter(char.id, { specialMomentRecords: updated });
-                try { localStorage.removeItem(LIKE520_COMPLETED_KEY); } catch { /* ignore */ }
+                const ok = await requestConfirm({
+                    title: '重新开始 520 特别活动？',
+                    message: '将重新捏人并生成一段新的下午记忆。收下新的信之后，会替换已保存的 520 记录。',
+                    confirmText: '确认重来',
+                    variant: 'warning',
+                });
+                if (!ok) return;
             }
             setSessionMode(mode);
         };
@@ -3363,19 +3439,19 @@ export const Like520Session: React.FC<SessionProps> = ({ charId, onClose }) => {
                                 <h3>这个下午已经度过过</h3>
                                 <div className="sub">— Your Treasured Moment —</div>
                             </div>
-                            <button className="l520-choice-row" onClick={() => pickMode('replay')}>
+                            <button className="l520-choice-row" onClick={() => void pickMode('replay')}>
                                 <span className="num">I</span>
                                 <span className="text">重 看 — 把那个下午再过一遍</span>
                             </button>
-                            <button className="l520-choice-row" onClick={() => pickMode('skip-to-letter')}>
+                            <button className="l520-choice-row" onClick={() => void pickMode('skip-to-letter')}>
                                 <span className="num">II</span>
-                                <span className="text">看 信 — 直接打开 ta 写的信</span>
+                                <span className="text">看 信 — 直接打开 TA 写的信</span>
                             </button>
-                            <button className="l520-choice-row" onClick={() => pickMode('fresh')}>
+                            <button className="l520-choice-row" onClick={() => void pickMode('fresh')}>
                                 <span className="num">III</span>
-                                <span className="text">重 来 — 清掉记录，重新做一次</span>
+                                <span className="text">重 来 — 重新度过一个下午</span>
                             </button>
-                            <button
+                            <button className="relative before:absolute before:-inset-x-2 before:-inset-y-1.5 before:content-['']"
                                 onClick={onClose}
                                 style={{
                                     display: 'block',
@@ -3384,7 +3460,7 @@ export const Like520Session: React.FC<SessionProps> = ({ charId, onClose }) => {
                                     background: 'transparent',
                                     border: 'none',
                                     color: 'var(--ink-soft)',
-                                    fontSize: 11,
+                                    fontSize: 12,
                                     fontFamily: "'Cormorant Garamond', serif",
                                     fontStyle: 'italic',
                                     letterSpacing: 2,
@@ -3396,6 +3472,7 @@ export const Like520Session: React.FC<SessionProps> = ({ charId, onClose }) => {
                         </div>
                     </div>
                 </div>
+                {confirmDialog}
             </div>
         );
     }
@@ -3409,7 +3486,7 @@ export const Like520Session: React.FC<SessionProps> = ({ charId, onClose }) => {
                     <div className="text-[#C76182] text-xl font-bold mb-1 tracking-widest">特别活动</div>
                     <div className="text-[#5C3A4A] text-lg leading-relaxed text-center my-8">
                         如果<span className="mx-1 text-[#C76182]">{char.name}</span>变得小小的，<br />
-                        那ta会是——？
+                        那TA会是——？
                     </div>
                     <button
                         onClick={() => { startCallA(); setPhase('char_creator'); }}
@@ -3419,7 +3496,7 @@ export const Like520Session: React.FC<SessionProps> = ({ charId, onClose }) => {
                     </button>
                     <button
                         onClick={onClose}
-                        className="mt-4 text-xs text-[#9D7585]"
+                        className="relative before:absolute before:-inset-x-4 before:-inset-y-3 before:content-[''] mt-4 text-xs text-[#7d5767]"
                     >
                         以后再说
                     </button>
@@ -3430,7 +3507,7 @@ export const Like520Session: React.FC<SessionProps> = ({ charId, onClose }) => {
                 // wrapper 顶让位刘海给 iframe 用，背景染成跟 iframe 内顶部同色，看不出色块；
                 // 底由 iframe 内 .panel 自己的 calc(12px + env(safe-area-inset-bottom)) 让位 home 条（viewport-fit=cover 已开）。
                 // 浮动 X 退出 —— iframe HTML 自身没有返回键，不给的话进了捏脸只能"出件"才能往下走。
-                <div className="absolute inset-0" style={{ paddingTop: 'var(--safe-top)', background: '#FFF1E6' }}>
+                <div className="absolute inset-0" style={{ paddingTop: 'var(--chrome-top)', background: '#FFF1E6' }}>
                     <ExitButton onClick={onClose} />
                     <CreatorIframe
                         mode="char"
@@ -3443,7 +3520,7 @@ export const Like520Session: React.FC<SessionProps> = ({ charId, onClose }) => {
                 </div>
             )}
 
-            {phase === 'loading_a' && <LoadingView hint="ta 在准备这个下午…" />}
+            {phase === 'loading_a' && <LoadingView hint="TA 在准备这个下午…" generation={runA} onRetry={retryCallA} onClose={onClose} />}
 
             {phase === 'yangcheng' && callA && charChibi && (
                 <Y520Scene
@@ -3465,11 +3542,12 @@ export const Like520Session: React.FC<SessionProps> = ({ charId, onClose }) => {
             )}
 
             {phase === 'user_creator' && (
-                <div className="absolute inset-0" style={{ paddingTop: 'var(--safe-top)', background: '#FFF1E6' }}>
+                <div className="absolute inset-0" style={{ paddingTop: 'var(--chrome-top)', background: '#FFF1E6' }}>
                     <ExitButton onClick={onClose} />
                     <CreatorIframe
                         mode="user"
                         charName={char.name}
+                        savedState={existingData?.userChibi?.state}
                         onConfirm={handleUserChibiConfirm}
                     />
                 </div>
@@ -3499,7 +3577,7 @@ export const Like520Session: React.FC<SessionProps> = ({ charId, onClose }) => {
                 />
             )}
 
-            {phase === 'loading_b' && <LoadingView hint="醒过来之前…" />}
+            {phase === 'loading_b' && <LoadingView hint="醒过来之前…" generation={runB} onRetry={retryCallB} onClose={onClose} />}
 
             {phase === 'wake_up' && callB && (
                 <WakeUpView
@@ -3553,97 +3631,7 @@ export const Like520Session: React.FC<SessionProps> = ({ charId, onClose }) => {
 
 // 520 弹窗内嵌的 API 配置面板 —— 配完直接传送进活动，不再绕去设置 App
 const Like520InlineApiSetup: React.FC<{ onDone: () => void; onBack: () => void }> = ({ onDone, onBack }) => {
-    const { apiConfig, updateApiConfig, addToast, availableModels, setAvailableModels, apiPresets } = useOS();
-
-    const [localUrl, setLocalUrl] = useState(apiConfig.baseUrl);
-    const [localKey, setLocalKey] = useState(apiConfig.apiKey);
-    const [localModel, setLocalModel] = useState(apiConfig.model);
-    const [localStream, setLocalStream] = useState(apiConfig.stream === true);
-    const [isLoadingModels, setIsLoadingModels] = useState(false);
-    const [statusMsg, setStatusMsg] = useState('');
-    const [showModelList, setShowModelList] = useState(false);
-    const [testing, setTesting] = useState(false);
-    const [testResult, setTestResult] = useState<string | null>(null);
-
-    const loadPreset = (preset: typeof apiPresets[0]) => {
-        setLocalUrl(preset.config.baseUrl);
-        setLocalKey(preset.config.apiKey);
-        setLocalModel(preset.config.model);
-        setLocalStream(preset.config.stream === true);
-        setTestResult(null);
-        addToast(`已加载预设: ${preset.name}`, 'info');
-    };
-
-    const handleSave = () => {
-        updateApiConfig({ baseUrl: localUrl, apiKey: localKey, model: localModel, stream: localStream });
-        setStatusMsg('配置已保存');
-        addToast('API 配置已保存', 'success');
-        setTimeout(() => setStatusMsg(''), 2000);
-    };
-
-    const fetchModels = async () => {
-        if (!localUrl) { setStatusMsg('请先填写 URL'); return; }
-        setIsLoadingModels(true);
-        setStatusMsg('正在连接...');
-        try {
-            const baseUrl = localUrl.replace(/\/+$/, '');
-            const response = await fetch(`${baseUrl}/models`, {
-                method: 'GET',
-                headers: { 'Authorization': `Bearer ${localKey}`, 'Content-Type': 'application/json' }
-            });
-            if (!response.ok) throw new Error(`Status ${response.status}`);
-            const data = await safeResponseJson(response);
-            const list = data.data || data.models || [];
-            if (Array.isArray(list)) {
-                const models = list.map((m: any) => m.id || m);
-                setAvailableModels(models);
-                if (models.length > 0 && !models.includes(localModel)) setLocalModel(models[0]);
-                setStatusMsg(`获取到 ${models.length} 个模型`);
-                setShowModelList(true);
-            } else { setStatusMsg('格式不兼容'); }
-        } catch {
-            setStatusMsg('连接失败');
-        } finally {
-            setIsLoadingModels(false);
-        }
-    };
-
-    const handleTest = async () => {
-        if (!localUrl.trim() || !localKey.trim() || !localModel.trim()) return;
-        setTesting(true);
-        setTestResult(null);
-        try {
-            const res = await fetch(`${localUrl.trim().replace(/\/+$/, '')}/chat/completions`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${localKey.trim()}` },
-                body: JSON.stringify({
-                    model: localModel.trim(),
-                    messages: [{ role: 'user', content: 'Hi' }],
-                    max_tokens: 5,
-                    stream: localStream,
-                }),
-            });
-            if (res.ok) {
-                const data = await safeResponseJson(res);
-                const reply = data.choices?.[0]?.message?.content || '';
-                setTestResult(`✅ 连接成功 — 模型回复: "${reply.slice(0, 30)}"`);
-            } else {
-                const text = await res.text().catch(() => '');
-                setTestResult(`❌ HTTP ${res.status}: ${text.slice(0, 100)}`);
-            }
-        } catch (err: any) {
-            setTestResult(`❌ 连接失败: ${err.message}`);
-        } finally {
-            setTesting(false);
-        }
-    };
-
-    const handleContinue = () => {
-        updateApiConfig({ baseUrl: localUrl, apiKey: localKey, model: localModel, stream: localStream });
-        onDone();
-    };
-
-    const testDisabled = testing || !localUrl.trim() || !localKey.trim() || !localModel.trim();
+    const { apiConfig, updateApiConfig } = useOS();
 
     return (
         <div className="fixed inset-0 z-[9998] flex items-center justify-center p-5 animate-fade-in">
@@ -3655,80 +3643,26 @@ const Like520InlineApiSetup: React.FC<{ onDone: () => void; onBack: () => void }
                     <p className="text-[11px] text-slate-400 mt-1">配置完成后即可前往今天的特别活动</p>
                 </div>
 
-                <div className="px-6 py-4 space-y-4 overflow-y-auto no-scrollbar flex-1">
-                    {apiPresets.length > 0 && (
-                        <div>
-                            <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-1.5 block pl-1">我的预设</label>
-                            <div className="flex gap-2 flex-wrap">
-                                {apiPresets.map(preset => (
-                                    <button
-                                        key={preset.id}
-                                        onClick={() => loadPreset(preset)}
-                                        className="text-xs font-medium text-slate-600 bg-white border border-slate-200 rounded-lg px-3 py-1.5 shadow-sm hover:text-pink-500 hover:border-pink-200 active:scale-95 transition-all"
-                                    >
-                                        {preset.name}
-                                    </button>
-                                ))}
-                            </div>
-                        </div>
-                    )}
-
-                    <div>
-                        <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-1.5 block pl-1">URL</label>
-                        <input type="text" value={localUrl} onChange={(e) => setLocalUrl(e.target.value)} placeholder="https://..." className="w-full bg-white/50 border border-slate-200/60 rounded-xl px-4 py-2.5 text-sm font-mono focus:bg-white transition-all" />
+                <div className="px-6 py-4 overflow-y-auto no-scrollbar flex-1">
+                    <div className="bg-white rounded-2xl p-4 text-slate-800 shadow-sm">
+                        <ApiSlotEditor
+                            slotName="节日活动"
+                            allowFollow={false}
+                            value={pickDialogueApi(apiConfig)}
+                            onCommit={(next) => {
+                                if (next) updateApiConfig(next);
+                            }}
+                            helperText="此处直接修改全局主对话 API，自动保存生效。"
+                            meta={{ appId: 'event', appName: '节日活动' }}
+                        />
                     </div>
-                    <div>
-                        <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-1.5 block pl-1">Key</label>
-                        <input type="password" value={localKey} onChange={(e) => setLocalKey(e.target.value)} placeholder="sk-..." className="w-full bg-white/50 border border-slate-200/60 rounded-xl px-4 py-2.5 text-sm font-mono focus:bg-white transition-all" />
-                    </div>
-                    <div>
-                        <div className="flex justify-between items-center mb-1.5 pl-1">
-                            <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Model</label>
-                            <button onClick={fetchModels} disabled={isLoadingModels} className="text-[10px] text-pink-500 font-bold">{isLoadingModels ? 'Fetching...' : '刷新模型列表'}</button>
-                        </div>
-                        <input type="text" value={localModel} onChange={(e) => setLocalModel(e.target.value)} placeholder="gpt-4o-mini" className="w-full bg-white/50 border border-slate-200/60 rounded-xl px-4 py-2.5 text-sm font-mono focus:bg-white transition-all" />
-
-                        {showModelList && availableModels.length > 0 && (
-                            <div className="mt-2 max-h-32 overflow-y-auto no-scrollbar bg-slate-50 rounded-xl border border-slate-200/60 p-1">
-                                {availableModels.map(m => (
-                                    <button key={m} onClick={() => { setLocalModel(m); setShowModelList(false); }} className={`w-full text-left px-3 py-2 rounded-lg text-xs font-mono ${m === localModel ? 'bg-pink-500/10 text-pink-500 font-bold' : 'text-slate-600 hover:bg-slate-100'}`}>
-                                        {m}
-                                    </button>
-                                ))}
-                            </div>
-                        )}
-                    </div>
-
-                    <button onClick={handleSave} className="w-full py-3 rounded-2xl font-bold text-white shadow-lg shadow-pink-200 bg-gradient-to-r from-[#FFB6C8] to-[#F18AAA] active:scale-95 transition-all">
-                        {statusMsg || '保存配置'}
-                    </button>
-
-                    <button
-                        onClick={handleTest}
-                        disabled={testDisabled}
-                        className={`w-full py-2.5 rounded-2xl font-bold text-sm border active:scale-95 transition-all ${
-                            testDisabled
-                                ? 'border-slate-200 text-slate-400 bg-slate-50'
-                                : 'border-pink-300 text-pink-500 bg-pink-50 hover:bg-pink-100'
-                        }`}
-                    >
-                        {testing ? '测试中...' : '🧪 测试连接'}
-                    </button>
-
-                    {testResult && (
-                        <div className={`text-xs px-3 py-2 rounded-xl ${
-                            testResult.startsWith('✅') ? 'bg-emerald-50 text-emerald-700' : 'bg-red-50 text-red-600'
-                        }`}>
-                            {testResult}
-                        </div>
-                    )}
                 </div>
 
                 <div className="px-6 pb-6 pt-2 flex gap-3 shrink-0">
                     <button onClick={onBack} className="flex-1 py-3 bg-slate-100 text-slate-500 font-bold rounded-2xl active:scale-95 transition-transform text-sm">
                         返回
                     </button>
-                    <button onClick={handleContinue} className="flex-1 py-3 bg-gradient-to-r from-pink-500 to-rose-500 text-white font-bold rounded-2xl shadow-lg shadow-pink-200 active:scale-95 transition-transform text-sm">
+                    <button onClick={onDone} className="flex-1 py-3 bg-gradient-to-r from-pink-500 to-rose-500 text-white font-bold rounded-2xl shadow-lg shadow-pink-200 active:scale-95 transition-transform text-sm">
                         前往活动 ♥
                     </button>
                 </div>
@@ -3790,26 +3724,26 @@ export const Like520Controller: React.FC<Like520ControllerProps> = ({ onClose, i
             : '特别活动';
         const popupBody = defaultChar
             ? (isSullyDefault
-                ? 'ta 突然变得小小的——\n要不要去看看？'
+                ? 'TA 突然变得小小的——\n要不要去看看？'
                 : `${charName} 今天有点不一样——\nta 突然变得小小的。`)
             : '今天是 5 月 20 号——\n但还没有可以陪你的角色。';
 
         return (
             <div className="fixed inset-0 z-[9998] flex items-center justify-center p-5 animate-fade-in">
                 <div className="absolute inset-0 bg-black/50 backdrop-blur-md" />
-                <div className="relative w-full max-w-sm bg-white/95 backdrop-blur-xl rounded-[2.5rem] shadow-2xl border border-pink-200/50 overflow-hidden animate-slide-up">
+                <div className="relative w-full max-w-sm bg-white/95 backdrop-blur-xl rounded-[2.5rem] shadow-2xl border border-pink-200/50 overflow-hidden animate-slide-up short:max-h-full short:overflow-y-auto">
                     <div className="absolute top-0 right-0 w-32 h-32 bg-gradient-to-bl from-pink-100/60 to-transparent rounded-bl-full pointer-events-none" />
                     <div className="absolute bottom-0 left-0 w-24 h-24 bg-gradient-to-tr from-rose-50/40 to-transparent rounded-tr-full pointer-events-none" />
 
-                    <div className="pt-8 pb-4 px-6 text-center relative">
-                        <div className="text-4xl mb-3">🌸</div>
+                    <div className="pt-8 pb-4 short:pt-5 px-6 text-center relative">
+                        <div className="text-4xl mb-3 short:hidden">🌸</div>
                         <div className="text-[10px] tracking-[8px] text-[#C76182] mb-2">5 · 2 · 0</div>
                         <h2 className="text-lg font-extrabold text-slate-800">{popupHeading}</h2>
                         <p className="text-[11px] text-pink-400 mt-1.5 font-medium">2026 May 20 Special</p>
                         <p className="text-[12px] text-slate-500 mt-3 leading-relaxed whitespace-pre-line">{popupBody}</p>
                         <p className="text-[10px] text-slate-400 mt-3 leading-relaxed">
                             {defaultChar && !isSullyDefault
-                                ? '（想换个 ta？桌面「特别时光」里所有 ta 都在）'
+                                ? '（想换个 TA？桌面「特别时光」里所有 TA 都在）'
                                 : '（这条提醒只会出现一次，活动随时可以在桌面「特别时光」里找到）'}
                         </p>
                     </div>
@@ -3866,7 +3800,7 @@ export const Like520Controller: React.FC<Like520ControllerProps> = ({ onClose, i
                 <div className="absolute inset-0 bg-black/40 backdrop-blur" onClick={onClose} />
                 <div className="relative w-full max-w-sm bg-white/95 backdrop-blur-xl rounded-[2rem] shadow-2xl border border-white/40 overflow-hidden max-h-[80vh] flex flex-col">
                     <div className="px-6 pt-6 pb-3 text-center shrink-0">
-                        <h3 className="text-lg font-bold text-[#5C3A4A]">选一个 ta</h3>
+                        <h3 className="text-lg font-bold text-[#5C3A4A]">选一个 TA</h3>
                         <p className="text-[11px] text-[#9D7585] mt-1">一起度过这个下午</p>
                     </div>
                     <div className="px-4 pb-4 overflow-y-auto flex-1">

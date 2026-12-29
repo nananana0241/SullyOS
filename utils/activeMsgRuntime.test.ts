@@ -1,4 +1,12 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, it, expect, vi } from 'vitest';
+import { subscribePageForeground } from './pageForeground';
+
+// iOS 包的系统推送和第三方推送一样，页面只能从账本拿正文；默认按网页版跑，个别用例打开。
+const iosNative = vi.hoisted(() => ({ on: false }));
+vi.mock('./iosNativePush', async (importOriginal) => ({
+  ...await importOriginal<typeof import('./iosNativePush')>(),
+  isIosNativePushPlatform: () => iosNative.on,
+}));
 import {
   AMSG2_TASKS_ADOPTED_EVENT,
   INBOX_FRESH_DELIVERY_WINDOW_MS,
@@ -29,6 +37,16 @@ import {
   handleInstantErrorPushMessage,
   startLateEmotionPoll,
   sweepLocalInbox,
+  sweepThirdPartyOutbox,
+  sweepCloudGenOutbox,
+  CLOUD_GEN_FOREGROUND_DRAIN_INTERVAL_MS,
+  THIRD_PARTY_FOREGROUND_DEBOUNCE_MS,
+  THIRD_PARTY_DUE_DRAIN_INTERVAL_MS,
+  THIRD_PARTY_DUE_LEAD_MS,
+  THIRD_PARTY_DUE_TAIL_MS,
+  THIRD_PARTY_PENDING_DRAIN_INTERVAL_MS,
+  THIRD_PARTY_SLOW_DRAIN_INTERVAL_MS,
+  isNearScheduledSend,
   shouldRenderInstantly,
   isOutboxBackfill,
 } from './activeMsgRuntime';
@@ -49,6 +67,9 @@ import { ActiveMsgStore } from './activeMsgStore';
 import { amsgStateNamespace } from './amsgFirePack';
 import { CHAT_GEN_EVENTS } from './chatGenEvents';
 import { DB } from './db';
+import type { ActiveMsg2TaskRecord } from '../types';
+import { CLOUD_GEN_JOBS_KEY, CLOUD_GEN_STALE_MS, getCloudGenJobById, putCloudGenJob } from './cloudGen/registry';
+import type { CloudGenJobRecord } from './cloudGen/types';
 import { readAllInstantTraces } from './instantTraceLog';
 import {
   createSARModuleEventMeta,
@@ -365,6 +386,15 @@ describe('shouldRenderInstantly（这条要不要跳过打字慢放）', () => {
  * 要看的东西全顶出缓冲区。
  */
 describe('本地收件箱守望', () => {
+  it('多用户时为其他空间保留本地收件，不误认领', async () => {
+    await ActiveMsgStore.consumeInboxMessages();
+    localStorage.setItem('sully_user_spaces_v1', JSON.stringify([{ id: 'default', name: '甲' }, { id: 'u_other', name: '乙' }]));
+    try {
+      await ActiveMsgStore.saveInboxMessage({ messageId: 'other-space-inbox', charId: 'only-in-other-space', charName: '乙的角色', body: '保留给乙', messageType: 'text', receivedAt: Date.now(), sentAt: Date.now() } as any);
+      await sweepLocalInbox();
+      expect((await ActiveMsgStore.consumeInboxMessages()).map(row => row.messageId)).toEqual(['other-space-inbox']);
+    } finally { localStorage.removeItem('sully_user_spaces_v1'); await ActiveMsgStore.consumeInboxMessages(); }
+  });
   it('库里没货：不动收件箱，也不留下冲刷记录', async () => {
     await ActiveMsgStore.consumeInboxMessages();  // 先清干净
     const before = readAllInstantTraces().length;
@@ -901,6 +931,21 @@ describe('flushInboxToChat 落库时间戳（走真库）', () => {
     expect((await assistantMsgs(charId)).length, '第二次到达不能再上屏').toBe(first.length);
   }, 20000);
 
+  it.each([0, 2])('采用校准后归档，迟到的推送（已尝试 %i 次）不会恢复被舍弃的回复', async attempts => {
+    const charId = `calibrated-cloud-${attempts}`;
+    const messageId = 'msg_task_15@89_hook_0';
+    await DB.saveCharacter({ id: charId, name: '测试角色' } as any);
+    await DB.saveMessage({ charId, role: 'assistant', type: 'text', content: '误发的旧回复',
+      metadata: { source: 'active_msg_2', activeMsg2: {messageId} } });
+    const { loadRevisionTurn, acceptRevision } = await import('./chatTurnRevision');
+    await acceptRevision({ originals: await loadRevisionTurn(charId), mode: 'reroll', bubbles: [{ type: 'text', content: '确认的新版' }] });
+    const [accepted] = await DB.getRecentMessagesByCharId(charId, 10, true);
+    localStorage.setItem(`mp_lastMsgId_${charId}`, String(accepted.id));
+    await ActiveMsgStore.saveInboxMessage(inboxMsg({ charId, messageId, body: '误发的旧回复', processAttempts: attempts }));
+    await flushInboxToChat('SW通知');
+    expect((await DB.getRecentMessagesByCharId(charId, 10, true)).map(row => row.content)).toEqual(['确认的新版']);
+  });
+
   // 即时对话的情绪评估在 worker 里跟主回复并行跑，结果挂在最后一条推送的 metadata 上。
   // 收侧得跟单独一条 emotion_update 消息走同一条链：同一个 applyEmotionEvalRaw 落 buff、
   // 同一个 'instant-emotion-done' 熄灯。漏了这一段，用户看到的是「回复来了、情绪永远不更新、
@@ -951,6 +996,65 @@ describe('flushInboxToChat 落库时间戳（走真库）', () => {
       expect(seen.some((e) => e.type === 'instant-emotion-done' && e.detail?.charId === charId)).toBe(true);
       // 正文照常上屏：情绪只是附赠，不能把这条消息带跑
       expect((await assistantMsgs(charId)).length).toBeGreaterThan(0);
+    }, 20000);
+
+    // 定时类主动消息到点也由 worker 跑评估（T7），结论挂在最后一条，收侧走同一条链落 buff。
+    it('定时主动消息带回来的评估结论同样落 buff', async () => {
+      const charId = 'char-emotion-scheduled';
+      await DB.saveCharacter({ id: charId, name: '定时角色' } as any);
+      await ActiveMsgStore.saveInboxMessage(inboxMsg({
+        messageId: 'msg_task_3@1700000000000_hook_0',
+        charId,
+        charName: '定时角色',
+        messageType: 'auto',
+        // 带上任务 uuid：缺了它会被当成即时对话那一轮（getInstantChatPending 的 uuid 也是 undefined）。
+        taskUuid: 'scheduled-emotion-uuid',
+        metadata: {
+          charId,
+          amsgMode: 'auto',
+          amsgEmotionDone: true,
+          amsgEmotionUpdate: JSON.stringify({ changed: true, buffs: [{ label: '想念', emoji: '🌙', intensity: 2 }], injection: '你有点想他。', innerState: '' }),
+        },
+      }));
+      await flushInboxToChat('SW通知');
+      const updated = (await DB.getAllCharacters()).find((c) => c.id === charId)!;
+      expect(updated.activeBuffs?.map((b: any) => b.label)).toContain('想念');
+    }, 20000);
+
+    // 打包时带进模板的回执，定时消息真的落地了才算告知过（与本地私聊回复成功后销账同一口径）。
+    it('定时主动消息落地后把带过的回执标成已告知', async () => {
+      const charId = 'char-notice-scheduled';
+      await DB.saveCharacter({ id: charId, name: '回执角色' } as any);
+      await ActiveMsgStore.upsertExpiredNotices(charId, [
+        { id: 'n-1', charId, occurrenceMs: 1, mode: 'auto', recurrenceType: 'none', reason: 'min-gap', createdAt: Date.now() },
+        { id: 'n-2', charId, occurrenceMs: 2, mode: 'auto', recurrenceType: 'none', reason: 'min-gap', createdAt: Date.now() },
+      ] as any);
+      await ActiveMsgStore.saveInboxMessage(inboxMsg({
+        messageId: 'msg_task_5@1700000000000_hook_0',
+        charId, charName: '回执角色', messageType: 'auto', taskUuid: 'scheduled-task-uuid',
+        metadata: { charId, amsgMode: 'auto', amsgNoticeIds: ['n-1'] },
+      }));
+      await flushInboxToChat('SW通知');
+      const notices = await ActiveMsgStore.getExpiredNotices(charId);
+      expect(notices.find((r) => r.id === 'n-1')?.notifiedAt).toBeTruthy();
+      expect(notices.find((r) => r.id === 'n-2')?.notifiedAt).toBeFalsy();
+    }, 20000);
+
+    // 没带任务 uuid 的推送，不能因为「当前没有欠着的即时对话（uuid 也是 undefined）」就被当成即时对话那一轮。
+    it('没带 taskUuid 的推送不会被当成即时对话那一轮', async () => {
+      const charId = 'char-no-task-uuid';
+      await DB.saveCharacter({ id: charId, name: '无编号角色' } as any);
+      await ActiveMsgStore.upsertExpiredNotices(charId, [
+        { id: 'n-x', charId, occurrenceMs: 1, mode: 'auto', recurrenceType: 'none', reason: 'min-gap', createdAt: Date.now() },
+      ] as any);
+      await ActiveMsgStore.saveInboxMessage(inboxMsg({
+        messageId: 'msg_task_6@1700000000000_hook_0',
+        charId, charName: '无编号角色', messageType: 'auto',
+        metadata: { charId, amsgMode: 'auto', amsgNoticeIds: ['n-x'] },
+      }));
+      await flushInboxToChat('SW通知');
+      // 定时消息那一支才销账；被误判成即时对话就走不到这里。
+      expect((await ActiveMsgStore.getExpiredNotices(charId))[0]?.notifiedAt).toBeTruthy();
     }, 20000);
 
     it('云端评估没跑出东西 → 照样熄灯，并把 worker 捎回来的原因原样给用户看', async () => {
@@ -1069,7 +1173,7 @@ describe('flushInboxToChat 落库时间戳（走真库）', () => {
       clearSpy.mockRestore();
     }, 20000);
 
-    it('补落轮询：跳数用尽还没等到 → 报「最终没等到」+ 熄灯', async () => {
+    it('补落轮询：跳数用尽还没等到 → 报「未等到结果」+ 熄灯', async () => {
       const charId = 'char-emotion-late-timeout';
       await DB.saveCharacter({ id: charId, name: '超时角色' } as any);
       const ref = 'emotion_update:client-task-timeout';
@@ -1088,7 +1192,7 @@ describe('flushInboxToChat 落库时间戳（走真库）', () => {
 
       const failed = seen.find((e) => e.type === CHAT_GEN_EVENTS.emotionFailed && e.detail?.charId === charId);
       expect(failed).toBeTruthy();
-      expect(failed!.detail.reason).toContain('最终没等到');
+      expect(failed!.detail.reason).toContain('未等到云端情绪评估结果');
       expect(readSpy).toHaveBeenCalledTimes(3);
       readSpy.mockRestore();
     }, 20000);
@@ -1244,6 +1348,24 @@ describe('flushInboxToChat 落库时间戳（走真库）', () => {
       expect(clearSpy).toHaveBeenCalledWith(amsgStateNamespace(charId), ref);
       readSpy.mockRestore();
       clearSpy.mockRestore();
+    }, 20000);
+
+    it('不可变附件按引用取回心象，成功落库后仍保留云端副本', async () => {
+      const charId = 'char-reasoning-attachment';
+      await DB.saveCharacter({ id: charId, name: '心象角色', showThinkingChain: true } as any);
+      const ref = { version: 1 as const, namespace: 'amsg:attachments', key: 'unique-reasoning', taskUuid: 'task-attachment',
+        occurrenceMs: Date.now(), expiresAt: Date.now() + 86_400_000 };
+      const read = vi.spyOn(ActiveMsgClient, 'readAttachment').mockResolvedValue('这次慢慢说给你听。');
+      const clear = vi.spyOn(ActiveMsgClient, 'clearClientStateValue').mockResolvedValue(undefined as any);
+      await ActiveMsgStore.saveInboxMessage(inboxMsg({ messageId: 'reasoning-attachment-message', charId,
+        metadata: { charId, messageIndex: 1, amsgReasoningAttachment: ref },
+      }));
+      await flushInboxToChat('SW通知');
+      expect(await thinkingChainOf(charId)).toEqual(['这次慢慢说给你听。']);
+      expect(read).toHaveBeenCalledWith(ref);
+      expect(clear).not.toHaveBeenCalled();
+      read.mockRestore();
+      clear.mockRestore();
     }, 20000);
 
     // 卡片只能挂第一条气泡。后面几段要是也认，同一段思考会在这轮对话里重复冒出来。
@@ -1566,6 +1688,63 @@ describe('认领角色自排任务后广播 amsg2-tasks-adopted', () => {
 
     expect(events.filter((e) => e.type === AMSG2_TASKS_ADOPTED_EVENT)).toHaveLength(0);
   }, 20000);
+
+  // 认领 / 消账只改任务清单：先读角色、再整份写回的话，两步之间用户存下的记忆会被旧快照盖掉。
+  // 这里在第一次读到该角色之后立刻模拟用户存了一条记忆，旧写法会把它抹掉。
+  it.each([
+    ['认领', (charId: string, now: number) => ({
+      metadata: { charId, amsgSelfScheduled: [selfScheduledTask('amsgself-race-new', now)] },
+      expectTasks: ['amsgself-race-keep', 'amsgself-race-new'],
+    })],
+    ['消账', (charId: string) => ({
+      metadata: { charId, amsgTaskMutations: { cancelled: ['amsgself-race-keep'] } },
+      expectTasks: [] as string[],
+    })],
+  ])('%s任务时不盖掉同时写入的记忆', async (label, build) => {
+    const charId = `char-task-race-${label}`;
+    const now = Date.now();
+    await DB.saveCharacter({
+      id: charId, name: '自排角色', memories: [],
+      activeMsg2Config: { enabled: true, tasks: [selfScheduledTask('amsgself-race-keep', now)] },
+    } as any);
+    const { metadata, expectTasks } = build(charId, now);
+    await ActiveMsgStore.saveInboxMessage({
+      messageId: `msg-task-race-${label}`, charId, charName: '自排角色', body: '……',
+      messageType: 'forum', receivedAt: Date.now(), metadata,
+    } as any);
+
+    const realGetAll = DB.getAllCharacters.bind(DB);
+    const realGet = DB.getCharacter.bind(DB);
+    let injected = false;
+    const userSavesMemory = async () => {
+      if (injected) return;
+      injected = true;
+      const fresh = (await realGet(charId))!;
+      await DB.saveCharacter({ ...fresh, memories: [{ id: 'mem-race', summary: '用户刚存的记忆' }] } as any);
+    };
+    const spies = [
+      vi.spyOn(DB, 'getAllCharacters').mockImplementation(async () => {
+        const all = await realGetAll();
+        if (all.some((c) => c.id === charId)) await userSavesMemory();
+        return all;
+      }),
+      vi.spyOn(DB, 'getCharacter').mockImplementation(async (id: string) => {
+        const char = await realGet(id);
+        if (id === charId) await userSavesMemory();
+        return char;
+      }),
+    ];
+    try {
+      await flushInboxToChat('SW通知');
+    } finally {
+      spies.forEach((s) => s.mockRestore());
+    }
+    await userSavesMemory(); // 整个过程都没整份读过这个角色时，用户的写入就发生在之后
+
+    const char = await DB.getCharacter(charId);
+    expect(char?.memories?.map((m: any) => m.id), '任务落库不该抹掉用户刚存的记忆').toEqual(['mem-race']);
+    expect((char?.activeMsg2Config?.tasks ?? []).map((t: any) => t.taskUuid).sort()).toEqual(expectTasks);
+  }, 20000);
 });
 
 // ─── ⑤ 多段消息的等齐守卫 ───
@@ -1884,6 +2063,59 @@ describe('即时对话的待收记录（走真库）', () => {
     },
   }];
 
+  it('刷新后没有 pending 仍能逐次记账，气泡已落库的重复推送也能补回用量', async () => {
+    const charId = 'char-instant-call-log';
+    const uuid = 'uuid-instant-call-log';
+    await DB.saveCharacter({ id: charId, name: '即时角色' } as any);
+    const message = { messageId: 'msg-instant-call-log', charId, charName: '即时角色', body: '查到了',
+      messageType: 'instant', taskUuid: uuid, receivedAt: Date.now(), sentAt: Date.now(),
+      metadata: { charId, amsgInstantChat: true, amsgModelCalls: [
+        { index: 1, completedAt: Date.now(), causes: [], ok: true, promptTokens: 1000, completionTokens: 30 },
+        { index: 2, completedAt: Date.now() + 1, causes: ['recall'], ok: true, promptTokens: 1100, completionTokens: 50 },
+      ] } } as any;
+    expect(getInstantChatPending(charId)).toBeNull();
+    await ActiveMsgStore.saveInboxMessage(message);
+    await flushInboxToChat('SW通知');
+    const rows = () => DB.getApiCallLog().then(entries => entries.filter(entry => entry.id.startsWith(`cloud-${uuid}`)));
+    expect(await rows()).toHaveLength(2);
+    // Simulate an older frontend having persisted the bubble without the new usage records.
+    await DB.clearApiCallLog();
+    await ActiveMsgStore.saveInboxMessage(message);
+    await flushInboxToChat('SW通知');
+    expect(await rows()).toHaveLength(2);
+    expect((await rows()).find(row => row.cloudCallIndex === 2)).toMatchObject({ purpose: '查记忆后回复', promptTokens: 1100 });
+    const messages = await DB.getMessagesByCharId(charId);
+    expect(messages.filter(row => row.role === 'assistant')).toHaveLength(1);
+  }, 20000);
+
+  it('专属表情卡等到同轮私聊的最后一段落库才签收', async () => {
+    const { deliverStickerPack, prepareStickerDelivery, stageStickerDelivery } = await import('./desktopPet/stickerDelivery');
+    const { stickerCard } = await import('./desktopPet/stickerCard');
+    const charId = 'char-instant-gift', uuid = 'uuid-gift';
+    const owner = { id: charId, name: '即时角色' };
+    await DB.saveCharacter(owner as any);
+    const blob = new Blob([Uint8Array.from(Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAFElEQVR4nGM8kRfFgA0wYRUdtBIAPOUBoN377ToAAAAASUVORK5CYII=', 'base64'))], { type: 'image/png' });
+    await deliverStickerPack(owner, [{ pose: 'reaction-heart', label: '画爱心', blob }], { project: new Blob(['{}']), sully: false });
+    const { packIds } = (await prepareStickerDelivery(charId))!;
+    setInstantChatPending(charId, uuid);
+    await stageStickerDelivery(charId, packIds, uuid);
+    const card = async () => stickerCard((await DB.getMessagesByCharId(charId, true))[0])!;
+    const receive = async (index: number) => {
+      await ActiveMsgStore.saveInboxMessage({
+        messageId: 'msg-instant-gift-' + index, charId, charName: owner.name, body: index === 1 ? '好可爱' : '我收下了',
+        messageType: 'instant', taskUuid: uuid, receivedAt: Date.now(), sentAt: Date.now(),
+        metadata: { charId, messageIndex: index, totalMessages: 2 },
+      } as any);
+      await flushInboxToChat('SW通知');
+    };
+    await receive(1);
+    expect((await card()).received).toBe(false);
+    await receive(2);
+    expect((await card()).received).toBe(true);
+    expect((await DB.getEmojis()).filter(e => e.categoryId === 'chibi_stickers_' + charId)).toHaveLength(1);
+  }, 20000);
+
   it('欠着的那一轮回复到了 → 待收记录销账（灯灭）', async () => {
     const charId = 'char-instant-clear';
     await DB.saveCharacter({ id: charId, name: '即时角色' } as any);
@@ -2001,6 +2233,69 @@ describe('即时对话的待收记录（走真库）', () => {
     expect(cancel).toHaveBeenCalledWith('uuid-outbox');
   }, 20000);
 
+  // ─── 末段落库后的补扫：缺段或说不准就拉，各段齐了按一分钟节流拉，都排在销账之后 ───
+  const landSegment = async (charId: string, uuid: string, metadata: Record<string, unknown>, id = metadata.messageIndex) => {
+    await ActiveMsgStore.saveInboxMessage({
+      messageId: `msg-${uuid}-${id}`, charId, charName: '即时角色', body: `第 ${id} 段`,
+      messageType: 'instant', taskUuid: uuid, receivedAt: Date.now(), sentAt: Date.now(),
+      metadata: { charId, sessionId: `sess-${uuid}`, ...metadata },
+    } as any);
+    await flushInboxToChat('SW通知');
+  };
+  const settleSweeps = () => new Promise((resolve) => setTimeout(resolve, 50));
+
+  it('各段都已落库 → 销账之后拉，一分钟内只拉一趟，顺手捞回别的角色丢了推送的消息', async () => {
+    await ActiveMsgStore.saveGlobalConfig({ workerUrl: 'https://amsg.example.workers.dev', enabled: true } as any);
+    resetOutboxCatchUpThrottleForTesting();
+    const order: string[] = [];
+    vi.mocked(ActiveMsgClient.ackOutboxMessages).mockImplementation(async () => { order.push('ack'); });
+    vi.mocked(ActiveMsgClient.listOutboxEntries).mockImplementation(async () => { order.push('ledger'); return []; });
+    const charId = 'char-instant-sweep-complete';
+    await DB.saveCharacter({ id: charId, name: '即时角色' } as any);
+    setInstantChatPending(charId, 'uuid-sweep-two');
+    await landSegment(charId, 'uuid-sweep-two', { messageIndex: 1, totalMessages: 2 });
+    await landSegment(charId, 'uuid-sweep-two', { messageIndex: 2, totalMessages: 2 });
+    await vi.waitFor(() => expect(order).toEqual(['ack', 'ack', 'ledger']));
+    setInstantChatPending(charId, 'uuid-sweep-one');
+    await landSegment(charId, 'uuid-sweep-one', { messageIndex: 1, totalMessages: 1 });
+    await settleSweeps();
+
+    expect(listInstantChatPendings()).toHaveLength(0);
+    expect(order, '一分钟内的下一轮不再拉').toEqual(['ack', 'ack', 'ledger', 'ack']);
+  }, 20000);
+
+  it('缺了中段 → 销账完成之后才补扫', async () => {
+    const charId = 'char-instant-sweep-missing';
+    await DB.saveCharacter({ id: charId, name: '即时角色' } as any);
+    const uuid = 'uuid-sweep-missing';
+    setInstantChatPending(charId, uuid);
+    await landSegment(charId, uuid, { messageIndex: 1, totalMessages: 3 });
+    let acked!: () => void;
+    vi.mocked(ActiveMsgClient.ackOutboxMessages).mockImplementation(() => new Promise<void>((resolve) => { acked = resolve; }));
+    // 第 2 段一直没来。第 3 段不带 sessionId，等齐守卫不扣它，省得等满扣留次数。
+    await landSegment(charId, uuid, { messageIndex: 3, totalMessages: 3, sessionId: undefined });
+    await settleSweeps();
+    expect(getInstantChatPending(charId)).toBeNull();
+    expect(ActiveMsgClient.listOutboxEntries, '账还没销完就拉，会把刚落库的几段再下载一遍').not.toHaveBeenCalled();
+    acked();
+    await vi.waitFor(() => expect(ActiveMsgClient.listOutboxEntries).toHaveBeenCalledTimes(1));
+  }, 20000);
+
+  it('说不准时照旧补扫：老 Worker 不报段数；齐的是上一轮的段号；销账失败', async () => {
+    const charId = 'char-instant-sweep-unsure';
+    await DB.saveCharacter({ id: charId, name: '即时角色' } as any);
+    setInstantChatPending(charId, 'uuid-unsure-a');
+    await landSegment(charId, 'uuid-unsure-a', {}, 'x');
+    await vi.waitFor(() => expect(ActiveMsgClient.listOutboxEntries).toHaveBeenCalledTimes(1));
+
+    // 上一轮有第 1 段；这一轮只到了第 2 段，不能拿上一轮的来凑。
+    await landSegment(charId, 'uuid-unsure-old', { messageIndex: 1, totalMessages: 2 });
+    setInstantChatPending(charId, 'uuid-unsure-b');
+    vi.mocked(ActiveMsgClient.ackOutboxMessages).mockRejectedValue(new Error('网络断了'));
+    await landSegment(charId, 'uuid-unsure-b', { messageIndex: 2, totalMessages: 2, sessionId: undefined });
+    await vi.waitFor(() => expect(ActiveMsgClient.listOutboxEntries).toHaveBeenCalledTimes(2));
+  }, 20000);
+
   it('云端仍是 pending → 不销账、不落失败说明、不取消任务（等多久都不是判据）', async () => {
     const charId = 'char-instant-still-running';
     await DB.saveCharacter({ id: charId, name: '即时角色' } as any);
@@ -2085,7 +2380,7 @@ describe('即时对话的待收记录（走真库）', () => {
     expect((globalThis as any).window.umami.track).not.toHaveBeenCalled();
   }, 20000);
 
-  it('云端那行已经没了、outbox 里也没有 → 销账 + 说明「回复没能取回」', async () => {
+  it('云端那行已经没了、outbox 里也没有 → 销账 + 说明「无法取回回复」', async () => {
     const charId = 'char-instant-gone';
     await DB.saveCharacter({ id: charId, name: '即时角色' } as any);
     setInstantChatPending(charId, 'uuid-gone', Date.now());
@@ -2097,14 +2392,14 @@ describe('即时对话的待收记录（走真库）', () => {
     expect(getInstantChatPending(charId)).toBeNull();
     const systemMsgs = (await DB.getRecentMessagesByCharId(charId, 50)).filter((m) => m.role === 'system');
     expect(systemMsgs).toHaveLength(1);
-    expect(systemMsgs[0].content).toContain('回复没能取回');
+    expect(systemMsgs[0].content).toContain('无法取回回复');
   }, 20000);
 
   // gone 不都是「发成功后行被删」：模型空输出 / 纯拒答被 worker 判 skip-push 时，一次性
   // 行同样被上游当成功消费删掉，worker 在那一刻写过 chat_fail。gone 分支不读它的话，
   // 给用户的解释是「云端已处理但回复没能取回」——把「没生成出来」说成了「取不回」，
   // 用户以为是投递故障白重发，其实该知道的是模型这轮没说话。
-  it('行没了 + outbox 为空 + chat_fail 说是 skip → 照实说「模型这轮没有生成内容」', async () => {
+  it('行没了 + outbox 为空 + chat_fail 说是 skip → 照实说「模型本轮未生成内容」', async () => {
     const charId = 'char-instant-skip';
     await DB.saveCharacter({ id: charId, name: '即时角色' } as any);
     setInstantChatPending(charId, 'uuid-skip', Date.now());
@@ -2120,8 +2415,8 @@ describe('即时对话的待收记录（走真库）', () => {
     expect(getInstantChatPending(charId)).toBeNull();
     const systemMsgs = (await DB.getRecentMessagesByCharId(charId, 50)).filter((m) => m.role === 'system');
     expect(systemMsgs).toHaveLength(1);
-    expect(systemMsgs[0].content).toContain('模型这轮没有生成内容');
-    expect(systemMsgs[0].content, '不许把「没生成」说成「取不回」').not.toContain('回复没能取回');
+    expect(systemMsgs[0].content).toContain('模型本轮未生成内容');
+    expect(systemMsgs[0].content, '不许把「没生成」说成「取不回」').not.toContain('无法取回回复');
   }, 20000);
 
   // 「不按时长宣判」只对云端还答得上话的等待成立。worker 被删（未知路由回 HTML 页）、
@@ -2155,10 +2450,10 @@ describe('即时对话的待收记录（走真库）', () => {
     expect(cancel, '判死这一轮就得把远端那行也了结掉').toHaveBeenCalledWith('uuid-unreachable');
     const systemMsgs = (await DB.getRecentMessagesByCharId(charId, 50)).filter((m) => m.role === 'system');
     expect(systemMsgs).toHaveLength(1);
-    expect(systemMsgs[0].content).toContain('联系不上云端 worker');
+    expect(systemMsgs[0].content).toContain('无法连接云端 Worker');
     expect(systemMsgs[0].content, '要给用户指条能走的路').toContain('重新连接并验证');
     // 取消成功 = 那行真没了，不用再吓唬用户「回复可能还会来」
-    expect(systemMsgs[0].content).not.toContain('稍后可能还会送到');
+    expect(systemMsgs[0].content).not.toContain('稍后仍可能送达');
   }, 20000);
 
   // 会走到失联判定的典型场景（worker 被删、共享密钥被换），取消同样打不通。要求取消
@@ -2183,8 +2478,8 @@ describe('即时对话的待收记录（走真库）', () => {
     expect(getInstantChatPending(charId), '取消不掉也不能永远等下去').toBeNull();
     const systemMsgs = (await DB.getRecentMessagesByCharId(charId, 50)).filter((m) => m.role === 'system');
     expect(systemMsgs).toHaveLength(1);
-    expect(systemMsgs[0].content).toContain('联系不上云端 worker');
-    expect(systemMsgs[0].content, '取消没落地就得如实说').toContain('稍后可能还会送到');
+    expect(systemMsgs[0].content).toContain('无法连接云端 Worker');
+    expect(systemMsgs[0].content, '取消没落地就得如实说').toContain('稍后仍可能送达');
   }, 20000);
 
   // 断网的失败是这台设备的问题，攒不出「worker 失联」的结论——恢复网络后从头计。
@@ -2569,10 +2864,25 @@ describe('error push 到页面 → 当场收尾（handleInstantErrorPushMessage�
 
     expect(getInstantChatPending(charId)).toBeNull();
     const msgs = await DB.getRecentMessagesByCharId(charId, 10);
-    const note = msgs.find((m: any) => m.role === 'system' && String(m.content).includes('即时对话没能完成'));
+    const note = msgs.find((m: any) => m.role === 'system' && String(m.content).includes('即时对话未完成'));
     expect(note, '要落一条失败说明').toBeTruthy();
     // 与 60s 点名路径同一份翻译（describeInstantChatFailure），两条路对用户说同样的话
-    expect(String(note!.content)).toContain('模型这轮没有生成内容');
+    expect(String(note!.content)).toContain('模型本轮未生成内容');
+  }, 20000);
+
+  it('带 outputLimit → 说明是输出上限太小（新 worker 才带）', async () => {
+    const charId = 'char-errpush-limit';
+    await DB.saveCharacter({ id: charId, name: '上限角色' } as any);
+    setInstantChatPending(charId, 'uuid-errpush-limit');
+
+    await handleInstantErrorPushMessage({
+      metadata: { charId, taskUuid: 'uuid-errpush-limit', reason: 'empty-generation', outputLimit: true },
+    });
+
+    const msgs = await DB.getRecentMessagesByCharId(charId, 10);
+    const note = msgs.find((m: any) => m.role === 'system' && String(m.content).includes('即时对话未完成'));
+    expect(String(note!.content)).toContain('输出上限（max_tokens）太小');
+    expect(String(note!.content)).not.toContain('。。');
   }, 20000);
 
   it('uuid 对不上（用户已经重发了新一轮）→ 不动账', async () => {
@@ -2586,7 +2896,7 @@ describe('error push 到页面 → 当场收尾（handleInstantErrorPushMessage�
 
     expect(getInstantChatPending(charId)?.uuid).toBe('uuid-new-round');
     const msgs = await DB.getRecentMessagesByCharId(charId, 10);
-    expect(msgs.some((m: any) => String(m.content ?? '').includes('即时对话没能完成'))).toBe(false);
+    expect(msgs.some((m: any) => String(m.content ?? '').includes('即时对话未完成'))).toBe(false);
   }, 20000);
 
   it('metadata 缺 taskUuid（不是即时对话的失败告知）→ 静默略过', async () => {
@@ -2617,8 +2927,8 @@ describe('error push 到页面 → 当场收尾（handleInstantErrorPushMessage�
     });
 
     const msgs = await DB.getRecentMessagesByCharId(charId, 10);
-    const note = msgs.find((m: any) => m.role === 'system' && String(m.content).includes('即时对话没能完成'));
-    expect(String(note!.content)).toContain('模型接口拒了这次请求');
+    const note = msgs.find((m: any) => m.role === 'system' && String(m.content).includes('即时对话未完成'));
+    expect(String(note!.content)).toContain('模型接口拒绝了本次请求');
     expect(String(note!.content)).toContain('invalid_api_key');
   }, 20000);
 });
@@ -2629,8 +2939,8 @@ describe('error push 到页面 → 当场收尾（handleInstantErrorPushMessage�
 describe('分片拼不起来时说的那句话（describeMultipartFailure）', () => {
   it('等超时 → 说没等齐，建议重开', () => {
     const text = describeMultipartFailure(MULTIPART_FAILURE_REASON.TTL_EXPIRED);
-    expect(text).toContain('没在时限内到齐');
-    expect(text).toContain('重开');
+    expect(text).toContain('未在时限内到齐');
+    expect(text).toContain('重新打开');
   });
 
   it('本机存储写不进去 → 指向存储空间，不叫人重开', () => {
@@ -2647,15 +2957,15 @@ describe('分片拼不起来时说的那句话（describeMultipartFailure）', (
       MULTIPART_FAILURE_REASON.DISABLED,
     ]) {
       const text = describeMultipartFailure(reason);
-      expect(text, reason).toContain('分片数据有问题');
-      expect(text, reason).not.toContain('重开');
+      expect(text, reason).toContain('分片数据异常');
+      expect(text, reason).not.toContain('重新打开');
     }
   });
 
   // 老 SW 不带 reason（字段是 2.4.0-next.4 加的），照样得给一句完整的话。
   it('没有 reason → 走通用文案，不出现 undefined', () => {
     const text = describeMultipartFailure(undefined);
-    expect(text).toContain('没接收完整');
+    expect(text).toContain('未接收完整');
     expect(text).not.toContain('undefined');
   });
 });
@@ -2687,7 +2997,7 @@ describe('上线补收不看有没有在等回复（走真库）', () => {
 
   afterEach(async () => {
     vi.restoreAllMocks();
-    await ActiveMsgStore.saveGlobalConfig({ workerUrl: '' });
+    await ActiveMsgStore.saveGlobalConfig({ workerUrl: '', pushMode: 'web-push' });
   });
 
   /** 账本上的一条定时主动消息（`push` 就是推送信封本身，跟 SW 收到的那份逐字一致）。 */
@@ -2732,6 +3042,27 @@ describe('上线补收不看有没有在等回复（走真库）', () => {
     expect(list).toHaveBeenCalledTimes(1);
   }, 20000);
 
+  it('only focus/resume arrives: recovers the cloud reply without remounting and never inserts it twice', async () => {
+    const previousWindow = globalThis.window, previousDocument = globalThis.document;
+    Object.assign(globalThis, { window: new EventTarget(), document: Object.assign(new EventTarget(), { visibilityState: 'visible' }) });
+    const release = subscribePageForeground(handlePageBecameVisible);
+    const charId = 'char-resume-cloud', messageId = 'resume-cloud-reply';
+    try {
+      await DB.saveCharacter({ id: charId, name: '恢复测试' } as any);
+      await ActiveMsgStore.saveGlobalConfig({ workerUrl: WORKER_URL, pushMode: 'third-party' });
+      const entry = scheduledEntry(charId, messageId);
+      entry.push.messageType = 'instant';
+      vi.spyOn(ActiveMsgClient, 'listOutboxEntries').mockResolvedValue([entry] as any);
+      window.dispatchEvent(new Event('focus')); document.dispatchEvent(new Event('resume'));
+      await vi.waitFor(async () => expect((await DB.getRecentMessagesByCharId(charId, 10)).filter(m => String(m.content).includes('到点啦'))).toHaveLength(1), { timeout: 8000 });
+      window.dispatchEvent(new Event('pageshow'));
+      await new Promise(resolve => setTimeout(resolve, 100));
+      expect((await DB.getRecentMessagesByCharId(charId, 10)).filter(m => String(m.content).includes('到点啦'))).toHaveLength(1);
+    } finally {
+      release(); Object.assign(globalThis, { window: previousWindow, document: previousDocument });
+    }
+  }, 20000);
+
   it('推送丢掉的那条定时主动消息，从账本补回聊天流', async () => {
     const charId = 'char-catchup-scheduled';
     const messageId = 'msg_task_67@1786434120000_hook_0';
@@ -2752,6 +3083,48 @@ describe('上线补收不看有没有在等回复（走真库）', () => {
     await expect(catchUpMissedPushes('startup')).resolves.toBe('drained');
     await expect(catchUpMissedPushes('foreground')).resolves.toBe('throttled');
     expect(list).toHaveBeenCalledTimes(1);
+  }, 20000);
+
+  // 欠着即时回复时回到前台，上线补收和点名同时出发，第一趟账本合用一次请求。
+  it('回到前台且欠着回复 → 账本只拉一次，补收落库后点名不再问状态', async () => {
+    const charId = 'char-foreground-shared', uuid = 'uuid-foreground-shared';
+    await DB.saveCharacter({ id: charId, name: '即时角色' } as any);
+    setInstantChatPending(charId, uuid, Date.now());
+    const entry = scheduledEntry(charId, 'msg-foreground-shared');
+    Object.assign(entry.push, { messageType: 'instant', taskUuid: uuid });
+    const list = vi.spyOn(ActiveMsgClient, 'listOutboxEntries').mockResolvedValue([entry] as any);
+    const status = vi.spyOn(ActiveMsgClient, 'getRemoteTaskStatus').mockResolvedValue({ state: 'gone' });
+    vi.spyOn(ActiveMsgClient, 'cancelTask').mockResolvedValue({ uuid, alreadyGone: true });
+
+    handlePageBecameVisible();
+    await vi.waitFor(() => expect(getInstantChatPending(charId)).toBeNull(), { timeout: 8000 });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    expect(list).toHaveBeenCalledTimes(1);
+    expect(status).not.toHaveBeenCalled();
+    expect((await DB.getRecentMessagesByCharId(charId, 10)).some((m) => m.role === 'system')).toBe(false);
+  }, 20000);
+
+  it('点名开始之前就在路上的那一趟不合用；查到「行没了」之后另发一趟再下结论', async () => {
+    const charId = 'char-drain-order', uuid = 'uuid-drain-order';
+    await DB.saveCharacter({ id: charId, name: '即时角色' } as any);
+    const order: string[] = [];
+    let releaseOld!: () => void;
+    const list = vi.spyOn(ActiveMsgClient, 'listOutboxEntries')
+      .mockImplementationOnce(() => new Promise((resolve) => { releaseOld = () => resolve([]); }))
+      .mockImplementation(async () => { order.push('ledger'); return []; });
+    vi.spyOn(ActiveMsgClient, 'getRemoteTaskStatus').mockImplementation(async () => { order.push('status'); return { state: 'gone' }; });
+    vi.spyOn(ActiveMsgClient, 'readClientStateValue').mockResolvedValue(null);
+
+    const old = catchUpMissedPushes('startup');
+    await vi.waitFor(() => expect(list).toHaveBeenCalledTimes(1));
+    setInstantChatPending(charId, uuid, Date.now());
+    await runInstantChatStatusCheck();
+
+    expect(order).toEqual(['ledger', 'status', 'ledger']);
+    expect(getInstantChatPending(charId)).toBeNull();
+    releaseOld();
+    await old;
   }, 20000);
 
   it('手动补收不受节流管（用户自己知道丢了才点）', async () => {
@@ -2775,6 +3148,224 @@ describe('上线补收不看有没有在等回复（走真库）', () => {
 
     await expect(catchUpMissedPushes('startup')).resolves.toBe('failed');
   }, 20000);
+
+  // 第三方推送叫不醒页面：通知弹了，页面只能自己去账本拉。下面几条钉住「拉得够勤」，
+  // 也钉住网页推送模式不跟着多打请求。
+  it('网页推送模式下前台巡查不去拉账本', async () => {
+    const list = vi.spyOn(ActiveMsgClient, 'listOutboxEntries').mockResolvedValue([]);
+
+    await expect(sweepThirdPartyOutbox()).resolves.toBe(false);
+    expect(list).not.toHaveBeenCalled();
+  }, 20000);
+
+  /** 一条本机定时任务记录，`due` 是它的下次发送时刻。 */
+  const localTask = (due: number, extra: Partial<ActiveMsg2TaskRecord> = {}): ActiveMsg2TaskRecord => ({
+    taskUuid: 'uuid-local-task',
+    clientTaskId: 'client-local-task',
+    mode: 'auto',
+    firstSendTime: new Date(due).toISOString(),
+    nextSendAt: new Date(due).toISOString(),
+    recurrenceType: 'none',
+    expirePolicy: 'force',
+    source: 'user',
+    status: 'scheduled',
+    createdAt: due - 60_000,
+    ...extra,
+  } as ActiveMsg2TaskRecord);
+  const withTasks = (tasks: ActiveMsg2TaskRecord[]) =>
+    vi.spyOn(DB, 'getAllCharacters').mockResolvedValue([{ id: 'char-local-task', activeMsg2Config: { enabled: true, tasks } }] as any);
+
+  it('第三方推送模式：欠着即时回复时 3 秒一拉', async () => {
+    await ActiveMsgStore.saveGlobalConfig({ workerUrl: WORKER_URL, pushMode: 'third-party' });
+    const list = vi.spyOn(ActiveMsgClient, 'listOutboxEntries').mockResolvedValue([]);
+    withTasks([]);
+    const t0 = Date.now();
+
+    await expect(sweepThirdPartyOutbox(t0)).resolves.toBe(true);
+    setInstantChatPending('char-third-party-poll', 'uuid-third-party-poll', Date.now());
+    await expect(sweepThirdPartyOutbox(t0 + THIRD_PARTY_PENDING_DRAIN_INTERVAL_MS + 100)).resolves.toBe(true);
+    expect(list).toHaveBeenCalledTimes(2);
+  }, 20000);
+
+  it('第三方推送模式：没有快到点的任务时 60 秒一拉，不是一直 6 秒', async () => {
+    await ActiveMsgStore.saveGlobalConfig({ workerUrl: WORKER_URL, pushMode: 'third-party' });
+    const list = vi.spyOn(ActiveMsgClient, 'listOutboxEntries').mockResolvedValue([]);
+    const t0 = Date.now();
+    // 一天后才发的那条不该让今天一直勤拉。
+    withTasks([localTask(t0 + 24 * 60 * 60_000)]);
+
+    await expect(sweepThirdPartyOutbox(t0)).resolves.toBe(true);
+    await expect(sweepThirdPartyOutbox(t0 + THIRD_PARTY_DUE_DRAIN_INTERVAL_MS + 100)).resolves.toBe(false);
+    await expect(sweepThirdPartyOutbox(t0 + THIRD_PARTY_SLOW_DRAIN_INTERVAL_MS + 100)).resolves.toBe(true);
+    expect(list).toHaveBeenCalledTimes(2);
+  }, 20000);
+
+  it('第三方推送模式：定时任务快到点时 6 秒一拉', async () => {
+    await ActiveMsgStore.saveGlobalConfig({ workerUrl: WORKER_URL, pushMode: 'third-party' });
+    const list = vi.spyOn(ActiveMsgClient, 'listOutboxEntries').mockResolvedValue([]);
+    const t0 = Date.now();
+    withTasks([localTask(t0 + 30_000)]);
+
+    await expect(sweepThirdPartyOutbox(t0)).resolves.toBe(true);
+    await expect(sweepThirdPartyOutbox(t0 + THIRD_PARTY_DUE_DRAIN_INTERVAL_MS + 100)).resolves.toBe(true);
+    expect(list).toHaveBeenCalledTimes(2);
+  }, 20000);
+
+  it('快档窗口：到点前 1 分钟起、到点后 5 分钟止，重复任务按周期推到最近一次', () => {
+    const now = Date.parse('2026-11-09T12:00:00Z');
+    const minute = 60_000;
+    const day = 24 * 60 * minute;
+
+    expect(isNearScheduledSend([localTask(now + THIRD_PARTY_DUE_LEAD_MS - 1000)], now)).toBe(true);
+    expect(isNearScheduledSend([localTask(now + 2 * minute)], now)).toBe(false);
+    expect(isNearScheduledSend([localTask(now - THIRD_PARTY_DUE_TAIL_MS + 1000)], now)).toBe(true);
+    expect(isNearScheduledSend([localTask(now - THIRD_PARTY_DUE_TAIL_MS - 1000)], now)).toBe(false);
+    expect(isNearScheduledSend([localTask(now + 30_000, { status: 'cancelled' })], now)).toBe(false);
+    // 本机记录还停在三天前：每天一次的按周期推到今天这一次。
+    expect(isNearScheduledSend([localTask(now - 3 * day + 30_000, { recurrenceType: 'daily' })], now)).toBe(true);
+    expect(isNearScheduledSend([localTask(now - 3 * day + 2 * 60 * minute, { recurrenceType: 'daily' })], now)).toBe(false);
+    expect(isNearScheduledSend([localTask(now - 14 * day + 30_000, { recurrenceType: 'weekly' })], now)).toBe(true);
+    expect(isNearScheduledSend([localTask(now - 3 * day + 30_000, { recurrenceType: 'weekly' })], now)).toBe(false);
+    // 不重复的任务过了点就是过了，不往后推。
+    expect(isNearScheduledSend([localTask(now - day + 30_000)], now)).toBe(false);
+  });
+
+  it('第三方推送模式：回到前台只防抖，不套 60 秒节流', async () => {
+    await ActiveMsgStore.saveGlobalConfig({ workerUrl: WORKER_URL, pushMode: 'third-party' });
+    const list = vi.spyOn(ActiveMsgClient, 'listOutboxEntries').mockResolvedValue([]);
+    const realNow = Date.now.bind(Date);
+
+    await expect(catchUpMissedPushes('startup')).resolves.toBe('drained');
+    // 几十毫秒内连跳的可见性事件合成一次。
+    await expect(catchUpMissedPushes('foreground')).resolves.toBe('throttled');
+    vi.spyOn(Date, 'now').mockImplementation(() => realNow() + THIRD_PARTY_FOREGROUND_DEBOUNCE_MS + 100);
+    await expect(catchUpMissedPushes('foreground')).resolves.toBe('drained');
+    expect(list).toHaveBeenCalledTimes(2);
+  }, 20000);
+
+  it('iOS 系统推送：和第三方推送一样只防抖不套 60 秒节流，前台巡查也去拉账本', async () => {
+    iosNative.on = true;
+    try {
+      const list = vi.spyOn(ActiveMsgClient, 'listOutboxEntries').mockResolvedValue([]);
+      const realNow = Date.now.bind(Date);
+      await expect(catchUpMissedPushes('startup')).resolves.toBe('drained');
+      vi.spyOn(Date, 'now').mockImplementation(() => realNow() + THIRD_PARTY_FOREGROUND_DEBOUNCE_MS + 100);
+      await expect(catchUpMissedPushes('foreground')).resolves.toBe('drained');
+      await expect(sweepThirdPartyOutbox(Date.now() + THIRD_PARTY_SLOW_DRAIN_INTERVAL_MS + 100)).resolves.toBe(true);
+      expect(list).toHaveBeenCalledTimes(3);
+    } finally {
+      iosNative.on = false;
+    }
+  }, 20000);
+
+  // 云端生成的结果靠推送回来；推送丢了、页面又一直开着时，只能靠这一跳自己去账本拉。
+  describe('云端生成在等结果时的前台补收', () => {
+    const cloudGenJob = (submittedAt: number, purpose: CloudGenJobRecord['purpose'] = 'dream'): CloudGenJobRecord => ({
+      jobId: `job-${submittedAt}`,
+      purpose,
+      charId: 'char-cloud-gen-poll',
+      charName: '小明',
+      uuid: `uuid-${submittedAt}`,
+      submittedAt,
+      snapshotAt: submittedAt,
+      status: 'running',
+      notify: true,
+      context: null,
+    });
+
+    afterEach(() => { localStorage.removeItem(CLOUD_GEN_JOBS_KEY); });
+
+    it('网页推送模式下也拉，60 秒拉一次', async () => {
+      const list = vi.spyOn(ActiveMsgClient, 'listOutboxEntries').mockResolvedValue([]);
+      const t0 = Date.now();
+      putCloudGenJob(cloudGenJob(t0 - CLOUD_GEN_FOREGROUND_DRAIN_INTERVAL_MS - 1000));
+
+      await expect(sweepCloudGenOutbox(t0)).resolves.toBe(true);
+      await expect(sweepCloudGenOutbox(t0 + 3_000)).resolves.toBe(false);
+      await expect(sweepCloudGenOutbox(t0 + CLOUD_GEN_FOREGROUND_DRAIN_INTERVAL_MS + 100)).resolves.toBe(true);
+      expect(list).toHaveBeenCalledTimes(2);
+    }, 20000);
+
+    it('用户在原处等的（见面）：交出 5 秒后每 3 秒拉一次；超过 20 分钟退回每 60 秒', async () => {
+      const list = vi.spyOn(ActiveMsgClient, 'listOutboxEntries').mockResolvedValue([]);
+      vi.spyOn(ActiveMsgClient, 'getRemoteTaskStatus').mockResolvedValue({ state: 'pending' } as any);
+      const t0 = Date.now();
+      putCloudGenJob(cloudGenJob(t0 - 4_000, 'date'));
+      await expect(sweepCloudGenOutbox(t0)).resolves.toBe(false);
+      await expect(sweepCloudGenOutbox(t0 + 1_100)).resolves.toBe(true);
+      await expect(sweepCloudGenOutbox(t0 + 2_000)).resolves.toBe(false);
+      await expect(sweepCloudGenOutbox(t0 + 6_000)).resolves.toBe(true);
+      expect(list).toHaveBeenCalledTimes(2);
+
+      putCloudGenJob(cloudGenJob(t0 - CLOUD_GEN_STALE_MS, 'date'));
+      await expect(sweepCloudGenOutbox(t0 + 12_000)).resolves.toBe(false);
+      await expect(sweepCloudGenOutbox(t0 + CLOUD_GEN_FOREGROUND_DRAIN_INTERVAL_MS + 10_000)).resolves.toBe(true);
+    }, 20000);
+
+    it('没有在等的、刚交出不到一分钟的、已经落地的，都不拉', async () => {
+      const list = vi.spyOn(ActiveMsgClient, 'listOutboxEntries').mockResolvedValue([]);
+      const t0 = Date.now();
+
+      await expect(sweepCloudGenOutbox(t0)).resolves.toBe(false);
+      putCloudGenJob(cloudGenJob(t0 - 10_000));
+      await expect(sweepCloudGenOutbox(t0)).resolves.toBe(false);
+      putCloudGenJob({ ...cloudGenJob(t0 - 5 * 60_000), status: 'landed', settledAt: t0 });
+      await expect(sweepCloudGenOutbox(t0)).resolves.toBe(false);
+      expect(list).not.toHaveBeenCalled();
+    }, 20000);
+
+    it('没配 Worker 不拉', async () => {
+      await ActiveMsgStore.saveGlobalConfig({ workerUrl: '' });
+      const list = vi.spyOn(ActiveMsgClient, 'listOutboxEntries').mockResolvedValue([]);
+      putCloudGenJob(cloudGenJob(Date.now() - 5 * 60_000));
+
+      await expect(sweepCloudGenOutbox()).resolves.toBe(false);
+      expect(list).not.toHaveBeenCalled();
+    }, 20000);
+
+    it.each(['check-phone', 'memory-plate'] as const)('等待期间关了总开关（%s）：不拉账本，在飞的当场收成失败、撤掉云端那份，界面不会一直转', async (purpose) => {
+      await ActiveMsgStore.saveGlobalConfig({ enabled: false });
+      try {
+        const list = vi.spyOn(ActiveMsgClient, 'listOutboxEntries').mockResolvedValue([]);
+        const cancel = vi.spyOn(ActiveMsgClient, 'cancelTask').mockResolvedValue({ uuid: 'x', alreadyGone: false });
+        vi.spyOn(ActiveMsgClient, 'clearClientStateValue').mockResolvedValue(undefined);
+        const job = cloudGenJob(Date.now(), purpose); // 刚交出去的也算，不等下一次拉账本的时间
+        putCloudGenJob(job);
+        await expect(sweepCloudGenOutbox()).resolves.toBe(false);
+        expect(getCloudGenJobById(job.jobId)).toMatchObject({ status: 'failed', error: { code: 'amsg2-off' } });
+        await vi.waitFor(() => expect(cancel).toHaveBeenCalledWith(job.uuid, expect.objectContaining({ allowWhenDisabled: true })));
+        expect(list).not.toHaveBeenCalled();
+      } finally {
+        await ActiveMsgStore.saveGlobalConfig({ enabled: true });
+      }
+    }, 20000);
+
+    it('第三方推送每分钟都在前一步拉过账本：照样每分钟去问一次任务状态', async () => {
+      await ActiveMsgStore.saveGlobalConfig({ workerUrl: WORKER_URL, pushMode: 'third-party' });
+      vi.spyOn(ActiveMsgClient, 'listOutboxEntries').mockResolvedValue([]);
+      const status = vi.spyOn(ActiveMsgClient, 'getRemoteTaskStatus').mockResolvedValue({ state: 'pending' } as any);
+      const t0 = Date.now();
+      putCloudGenJob(cloudGenJob(t0 - CLOUD_GEN_STALE_MS - 60_000, 'memory-extract'));
+      await expect(sweepThirdPartyOutbox(t0)).resolves.toBe(true);
+      await expect(sweepCloudGenOutbox(t0)).resolves.toBe(false);
+      await expect(sweepCloudGenOutbox(t0 + 3_000)).resolves.toBe(false);
+      expect(status).toHaveBeenCalledTimes(1);
+      await expect(sweepThirdPartyOutbox(t0 + CLOUD_GEN_FOREGROUND_DRAIN_INTERVAL_MS + 100)).resolves.toBe(true);
+      await sweepCloudGenOutbox(t0 + CLOUD_GEN_FOREGROUND_DRAIN_INTERVAL_MS + 100);
+      expect(status).toHaveBeenCalledTimes(2);
+    }, 20000);
+
+    it('超过 20 分钟的，拉完账本再点名', async () => {
+      const calls: string[] = [];
+      vi.spyOn(ActiveMsgClient, 'listOutboxEntries').mockImplementation(async () => { calls.push('outbox'); return []; });
+      vi.spyOn(ActiveMsgClient, 'getRemoteTaskStatus').mockImplementation(async () => { calls.push('status'); return { state: 'pending' } as any; });
+      const t0 = Date.now();
+      putCloudGenJob(cloudGenJob(t0 - CLOUD_GEN_STALE_MS - 60_000));
+
+      await expect(sweepCloudGenOutbox(t0)).resolves.toBe(true);
+      expect(calls).toEqual(['outbox', 'status']);
+    }, 20000);
+  });
 });
 
 // 手动补收那个按钮报的「补回 N 条消息，去聊天里看看」必须是真话。
@@ -3106,5 +3697,27 @@ describe('停止的instant回程', () => {
     await flushInboxToChat('轮询补收');
     expect(await DB.getRecentMessagesByCharId(charId, 20)).toEqual([]);
     expect((await ActiveMsgStore.consumeInboxMessages()).filter(m => m.taskUuid === 'stopped-inbox-task')).toEqual([]);
+  });
+});
+
+describe('诊断消息隔离（真收件箱）', () => {
+  it('补收带来的诊断消息不写聊天、不触发角色事件，成功保存后可销账', async () => {
+    const { saveDiagnosticRun, listDiagnosticRuns } = await import('./amsgReproductionStore');
+    const runId = '44444444-4444-4444-8444-444444444444';
+    await saveDiagnosticRun({ runId, createdAt: Date.now(), dueAt: Date.now(), api: { host: 'test', model: 'cheap' }, status: 'scheduled' });
+    const save = vi.spyOn(DB, 'saveMessage');
+    const events: Event[] = [];
+    const oldWindow = globalThis.window;
+    (globalThis as any).window = { dispatchEvent: (event: Event) => { events.push(event); return true; } };
+    const ack = vi.spyOn(ActiveMsgClient, 'ackOutboxMessages').mockResolvedValue(undefined as any);
+    try {
+      await ActiveMsgStore.consumeInboxMessages();
+      await ActiveMsgStore.saveInboxMessage({ messageId: 'diagnostic-m1', charId: 'amsg-diagnostic', charName: '复现', body: '测试消息 [[ACTION:POKE]]', receivedAt: Date.now(), metadata: { amsgDiagnosticRunId: runId, amsgOutboxBackfill: true, amsgEmotionUpdate: '不应执行' } });
+      expect(await flushInboxToChat('上线补收')).toEqual([]);
+      expect(save).not.toHaveBeenCalled();
+      expect(events.some(e => e.type === 'active-msg-received')).toBe(false);
+      expect((await listDiagnosticRuns()).find(r => r.runId === runId)?.messages?.[0].text).toContain('测试消息');
+      expect(ack).toHaveBeenCalledWith(['diagnostic-m1']);
+    } finally { (globalThis as any).window = oldWindow; save.mockRestore(); ack.mockRestore(); }
   });
 });

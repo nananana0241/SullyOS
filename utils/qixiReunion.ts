@@ -2,6 +2,7 @@ import { APIConfig, CharacterProfile, UserProfile } from '../types';
 import { ContextBuilder } from './context';
 import { QixiMemoryBundle, QixiSceneId } from './qixiMemoryBundle';
 import { safeFetchJson } from './safeApi';
+import { logShownInPlace, readFailureAdvice } from './requestFailure';
 import { parseQixiJsonObject } from './qixiJson';
 
 export const QIXI_PART3_TIMEOUT_MS = 600_000;
@@ -603,7 +604,7 @@ export async function prepareQixiReunion(
 ): Promise<QixiReunionBundle> {
 
     const fallback = createQixiReunionFallback(char, user, portraitPlan);
-    if (!apiConfig.baseUrl || !apiConfig.apiKey || !apiConfig.model) throw new Error('Part 3 无法生成：请先配置可用的模型 API。');
+    if (!apiConfig.baseUrl || !apiConfig.apiKey || !apiConfig.model) throw new Error('尚未配置 API。请在「设置」中填写后重试。');
     const memoryChar = { ...char, memoryPalaceInjection: '', roomPlatesInjection: '' };
     const characterContextInput = { char: memoryChar, user, includeDetailedMemories: true };
 
@@ -617,7 +618,7 @@ export async function prepareQixiReunion(
                 headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiConfig.apiKey}` },
                 body: JSON.stringify({
                     model: apiConfig.model,
-                    messages: (await ContextBuilder.buildCharacterRequest(characterContextInput, [
+                    messages: (await ContextBuilder.buildCharacterRequest({ ...characterContextInput, scene: 'apps.qixi' }, [
                         { role: 'user', content: buildQixiFinalePrompt(char, user, memoryBundle, journey, portraitPlan) },
                     ])),
                     temperature: 0.72,
@@ -625,10 +626,18 @@ export async function prepareQixiReunion(
                     // 最终见面与约定一次生成，必须尽早收到流式数据以绕开代理 524 超时。
                     stream: true,
                 }),
+                __sullyFixedOutputLimit: true,
+                __sullyShownInPlace: true,
             },
             0,
             QIXI_PART3_TIMEOUT_MS,
-            { appId: 'special-moments', charId: char.id, purpose: 'qixi-reunion-and-promise-v5' },
+            {
+                appId: 'special-moments',
+                appName: '七夕特别时刻',
+                charId: char.id,
+                charName: char.name,
+                purpose: '七夕重逢立约',
+            },
             {}, // Do not wait for a Claude proxy to close the socket after [DONE].
         );
         const content = data?.choices?.[0]?.message?.content;
@@ -638,10 +647,11 @@ export async function prepareQixiReunion(
         const parsed = parsedReunion && typeof content === 'string'
             ? parseQixiPromise(content, parsedReunion, portraitPlan, knowsTechnicalIdentity)
             : null;
-        if (!parsed) throw new Error('最终见面与约定内容格式无效。');
+        if (!parsed) throw new Error('最终见面与约定的内容格式有误。请重新生成此部分。', { cause: `finish_reason=${data?.choices?.[0]?.finish_reason || 'unknown'}, output_chars=${typeof content === 'string' ? content.length : 0}` });
         return parsed;
     } catch (error: any) {
-        console.warn('[Qixi] finale generation failed:', error?.message || error);
-        throw new Error(error?.message || 'Part 3 最终见面与约定生成失败，请手动重新生成。');
+        // 带归因的请求错误拦截器已经记过；这里补记格式错误等，线索在 cause 里
+        if (!readFailureAdvice(error)) logShownInPlace('[七夕] 最终见面生成失败', error);
+        throw error;
     }
 }

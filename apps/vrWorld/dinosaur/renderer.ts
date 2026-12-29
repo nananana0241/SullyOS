@@ -1,3 +1,5 @@
+import { dressHalloweenDinosaur } from './halloweenDinosaur';
+import { dressChristmasDinosaur } from './christmasDinosaur';
 import * as T from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
@@ -48,7 +50,18 @@ export function createGardenRenderer(host:HTMLElement,hooks:Hooks) {
   const paint=(model:Model,toy:DinoToy,p:DinoPaint)=>{const key=JSON.stringify(p);if(model.paintKey===key)return;model.paintKey=key;const defaults=defaultDinoPaint(toy.speciesId),db=new T.Color(defaults.body),da=new T.Color(defaults.accent),b=new T.Color(p.body),a=new T.Color(p.accent);
     for(const {mesh,base} of model.meshes){const c=mesh.geometry.getAttribute('color'),uv=mesh.geometry.getAttribute('uv');for(let i=0;i<c.count;i++){const u=uv?.getX(i)||0,v=uv?.getY(i)||0;c.setXYZ(i,T.MathUtils.clamp(base[i*3]+(b.r-db.r)*u+(a.r-da.r)*v,0,1),T.MathUtils.clamp(base[i*3+1]+(b.g-db.g)*u+(a.g-da.g)*v,0,1),T.MathUtils.clamp(base[i*3+2]+(b.b-db.b)*u+(a.b-da.b)*v,0,1));}c.needsUpdate=true;}
   };
-  const getTemplate=(species:string)=>{if(!templates.has(species))templates.set(species,loader.loadAsync(`${import.meta.env.BASE_URL}dino-models/${species}.glb`).then(g=>{g.scene.traverse(o=>{if(o instanceof T.Mesh){prepareToyMotion(o,species);morphBuilds++;}});return g.scene;}));return templates.get(species)!;};
+  const getTemplate=(species:string)=>{
+    if(!templates.has(species)){
+      const dress=species==='christmas-dinosaur'?dressChristmasDinosaur:species==='halloween-dinosaur'?dressHalloweenDinosaur:null;
+      const asset=dress?'tyrannosaurus':species;
+      templates.set(species,loader.loadAsync(`${import.meta.env.BASE_URL}dino-models/${asset}.glb`).then(g=>{
+        dress?.(g.scene);
+        g.scene.traverse(o=>{if(o instanceof T.Mesh){prepareToyMotion(o,species);morphBuilds++;}});
+        return g.scene;
+      }));
+    }
+    return templates.get(species)!;
+  };
   async function sync(next:FishingMarketState,id:string,nextView:GardenView,paintPreview?:DinoPaint,placement?:GardenPlacement,invalidDraft=false,savedState?:FishingMarketState){
     if(disposed)return;loading=true;data=next;draft=placement;placing=!!draft;invalid=invalidDraft;saved=savedState;selected=id;preview=paintPreview;const changed=view!==nextView;view=nextView;if(changed){reset();ghost.visible=false;}const gen=++loadGeneration,g=next.dinosaurGarden!;
     DINO_GRID.forEach((c,i)=>{let free=true;try{if(draft&&saved){if(placementError(saved,{...draft,pose:{...c,slotId:c.id,rotation:draft.pose.rotation}}))throw new Error('occupied');}else assertGardenPose(next,{...c,slotId:c.id,rotation:0},id);}catch{free=false;}const matrix=new T.Matrix4().compose(new T.Vector3(c.x,surfaceHeight(c.x,c.z)+.06,c.z),new T.Quaternion().setFromEuler(new T.Euler(-Math.PI/2,0,0)),new T.Vector3(1,1,1));hints.setMatrixAt(i,matrix);hints.setColorAt(i,new T.Color(free?'#eaffc3':'#ba8f85'));});hints.instanceMatrix.needsUpdate=true;if(hints.instanceColor)hints.instanceColor.needsUpdate=true;
@@ -90,7 +103,7 @@ export function createGardenRenderer(host:HTMLElement,hooks:Hooks) {
       const particles=new T.InstancedMesh(new T.SphereGeometry(.035,6,4),new T.MeshBasicMaterial({color:'#addcda'}),6);particles.instanceMatrix.setUsage(T.DynamicDrawUsage);particles.frustumCulled=false;fx.add(particles);scene.add(fx);
       const height=new T.Box3().setFromObject(root).max.y*.49;
       models.set(toy.catchId,{root,meshes,species:toy.speciesId,paintKey:'',effect,ripple,fx,cookie,particles,nose:toyNose(toy.speciesId),particleKind:'',height});scene.add(root,effect,ripple);
-    }));if(disposed||gen!==loadGeneration)return;loading=false;renderer.shadowMap.needsUpdate=true;invalidate();hooks.ready();}catch{if(gen===loadGeneration){loading=false;invalidate();}if(!disposed)hooks.error('有一只模型没能加载，请重新打开箱庭。');}
+    }));if(disposed||gen!==loadGeneration)return;loading=false;renderer.shadowMap.needsUpdate=true;invalidate();hooks.ready();}catch{if(gen===loadGeneration){loading=false;invalidate();}if(!disposed)hooks.error('有恐龙模型加载失败，请重新打开箱庭。');}
   }
   function draw(dt:number){elapsed+=dt;if(!data)return;const g=data.dinosaurGarden!;
     hints.visible=placing&&view==='garden';

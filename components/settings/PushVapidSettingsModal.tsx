@@ -1,25 +1,35 @@
+import { ApiInput, ApiTextarea } from './ApiInput';
+import { ArrowsClockwise } from '@phosphor-icons/react';
+import { CARD_CLASS, FIELD_CLASS, FIELD_HELP_CLASS, FIELD_LABEL_CLASS } from '../os/fieldStyles';
+import { MODAL_DANGER_SOFT_BUTTON_CLASS, MODAL_PRIMARY_BUTTON_CLASS, MODAL_SECONDARY_BUTTON_CLASS } from '../os/Modal';
 import React, { useEffect, useState } from 'react';
-import Modal from '../os/Modal';
-import { useOS } from '../../context/OSContext';
+import SettingsDetailPage from './SettingsDetailPage';
+import { useConfirmDialog } from '../../hooks/useConfirmDialog';
 import { generateVapidKeyPair } from '../../utils/vapidGen';
 import { loadPushVapid, savePushVapid, clearPushVapid } from '../../utils/pushVapid';
 import { trackEvent } from '../../utils/analytics';
+import { IS_PACKAGED_APP } from '../../utils/iosPackage';
+import { DEVICE } from '../../utils/platformWording';
+
+// 标签行右侧的「复制 / 显示」文字按钮；和标签对齐，所以抵掉标签的下边距。
+const KEY_ACTION_CLASS = 'relative before:absolute before:-inset-x-1.5 before:-top-3.5 before:-bottom-1.5 mb-1.5 text-xs font-semibold hover:opacity-80';
 
 interface PushVapidSettingsModalProps {
   open: boolean;
   onClose: () => void;
+  addToast: (message: string, type?: 'success' | 'error' | 'info') => void;
 }
 
 /**
  * 推送凭据 (VAPID) 配置面板.
  *
  * 这对密钥是主动消息 2.0 Worker 签推送用的: 一键部署时自动沿用, 手动部署时照着填进
- * Worker env. 整个站点只有一个 pushManager 订阅, 所以它放在设置顶层当全局推送凭据管.
+ * Worker env. 入口归于主动消息 2.0 的高级配置，不用本机副本判断原生通知状态.
  *
  * 私钥也存 localStorage 方便复制到 CF Worker env, 这里不当成一次性密钥处理.
  */
-export const PushVapidSettingsModal: React.FC<PushVapidSettingsModalProps> = ({ open, onClose }) => {
-  const { addToast } = useOS();
+export const PushVapidSettingsModal: React.FC<PushVapidSettingsModalProps> = ({ open, onClose, addToast }) => {
+  const { requestConfirm, confirmDialog } = useConfirmDialog({ portal: true });
 
   const [publicKey, setPublicKey] = useState('');
   const [privateKey, setPrivateKey] = useState('');
@@ -39,6 +49,19 @@ export const PushVapidSettingsModal: React.FC<PushVapidSettingsModalProps> = ({ 
   };
 
   const handleGenerate = async () => {
+    const saved = loadPushVapid();
+    const hasExisting = Boolean(
+      publicKey.trim() || privateKey.trim() || saved.vapidPublicKey.trim() || saved.vapidPrivateKey.trim(),
+    );
+    if (hasExisting) {
+      const ok = await requestConfirm({
+        title: '重新生成 VAPID 密钥对？',
+        message: '新密钥对会覆盖现有密钥并立即保存。重新部署 Worker 后，旧设备的推送订阅都会失效，需要重新开启推送。',
+        confirmText: '确认重新生成',
+        variant: 'warning',
+      });
+      if (!ok) return;
+    }
     setGenerating(true);
     try {
       const kp = await generateVapidKeyPair();
@@ -59,8 +82,14 @@ export const PushVapidSettingsModal: React.FC<PushVapidSettingsModalProps> = ({ 
     }
   };
 
-  const handleClear = () => {
-    if (!confirm('确定清空 VAPID 密钥对？之后重新部署的 Worker 会换成新的一对，推送订阅需要重建。')) {
+  const handleClear = async () => {
+    const ok = await requestConfirm({
+      title: '清空 VAPID 密钥对？',
+      message: '重新部署后的 Worker 将使用新的密钥对，旧设备的推送订阅需要重建。',
+      confirmText: '确认清空',
+      variant: 'danger',
+    });
+    if (!ok) {
       trackEvent('清空 VAPID 密钥对', { confirmed: false });
       return;
     }
@@ -120,141 +149,104 @@ export const PushVapidSettingsModal: React.FC<PushVapidSettingsModalProps> = ({ 
     : '';
 
   return (
-    <Modal
+    <>
+    <SettingsDetailPage
       isOpen={open}
       title="推送凭据 (VAPID)"
       onClose={onClose}
+      /* 左上返回就是「不保存离开」，底部不再放「取消」，一个面板只留一个出口 */
       footer={
-        <div className="flex gap-2 w-full">
-          <button
-            type="button"
-            onClick={onClose}
-            className="flex-1 py-3 bg-slate-100 text-slate-600 font-bold rounded-2xl text-sm"
-          >
-            取消
-          </button>
-          <button
-            type="button"
-            onClick={handleSave}
-            className="flex-1 py-3 bg-indigo-500 text-white font-bold rounded-2xl shadow-lg shadow-indigo-200 text-sm"
-          >
-            保存
-          </button>
-        </div>
+        <button type="button" onClick={handleSave} className={MODAL_PRIMARY_BUTTON_CLASS}>
+          保存
+        </button>
       }
     >
-      <div className="space-y-5 text-sm">
+      <div className="space-y-4">
 
-        <div className="bg-amber-50 border border-amber-200 rounded-2xl p-3 text-[11px] text-amber-800 leading-relaxed">
-          <p className="font-bold mb-1">⚠ 一份 VAPID, 两个用法</p>
+        {/* 说明放在白色卡片里：浅灰提示块在页面灰底上几乎看不出边界 */}
+        <div className={`${CARD_CLASS} py-4 text-[13px] leading-5 text-slate-600`}>
+          <p className="mb-2 font-semibold text-slate-700">部署与维护后端时使用</p>
+          <p className="mb-2">一键部署会自动准备这对密钥。此处没有本机副本，不代表 App 的通知通道不可用。</p>
           <p>
-            浏览器订阅 push 用<b>公钥</b>; Worker 签名 push 用<b>私钥</b>.
-            主动消息 2.0 部署 Worker 时<b>用的就是这一对</b> ——
-            Worker 上的公钥和浏览器订阅绑的不一致时, 推送会被 403 拒掉.
+            {IS_PACKAGED_APP ? '' : '浏览器'}订阅 push 用<b>公钥</b>; Worker 签名 push 用<b>私钥</b>.
+            主动消息 2.0 部署 Worker 时<b>使用此密钥对</b> ——
+            Worker 上的公钥与{IS_PACKAGED_APP ? '' : '浏览器'}订阅绑定的公钥不一致时, 推送会被拒绝 (403).
           </p>
           <p className="mt-1">
-            生成 / 改了之后, 你的 CF Worker env (<code>VAPID_PUBLIC_KEY</code> + <code>VAPID_PRIVATE_KEY</code>) 也要同步更新, 否则签名校验会失败.
+            生成或更改后, 你的 Cloudflare Worker 环境变量 (<code>VAPID_PUBLIC_KEY</code> + <code>VAPID_PRIVATE_KEY</code>) 也需同步更新, 否则签名校验会失败.
           </p>
         </div>
 
-        {/* 公钥 */}
-        <div className="bg-slate-50 rounded-2xl p-4 space-y-2">
-          <div className="flex items-center justify-between">
-            <label className="text-[11px] text-slate-500 font-medium">VAPID 公钥</label>
-            {publicKey && (
-              <button
-                type="button"
-                onClick={() => void handleCopyPublicKey()}
-                className="text-[11px] text-slate-500 hover:text-slate-700 font-medium"
-              >
-                复制
-              </button>
-            )}
-          </div>
-          <input
-            type="text"
-            value={publicKey}
-            onChange={(e) => setPublicKey(e.target.value)}
-            placeholder="BA…（点下方「生成新密钥对」自动生成）"
-            className="w-full text-[11px] font-mono bg-white border border-slate-200 rounded-xl px-3 py-2 focus:outline-none focus:border-indigo-400"
-          />
-        </div>
-
-        {/* 私钥 */}
-        <div className="bg-slate-50 rounded-2xl p-4 space-y-2">
-          <div className="flex items-center justify-between">
-            <label className="text-[11px] text-slate-500 font-medium">VAPID 私钥</label>
-            <div className="flex items-center gap-3">
-              {privateKey && (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => setShowPrivateKey((s) => !s)}
-                    className="text-[11px] text-slate-500 hover:text-slate-700 font-medium"
-                  >
-                    {showPrivateKey ? '隐藏' : '显示'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleCopyPrivateKey()}
-                    className="text-[11px] text-indigo-500 hover:text-indigo-600 font-medium"
-                  >
-                    复制
-                  </button>
-                </>
+        {/* 公钥、私钥同在一张卡片里，输入框外不再套框 */}
+        <div className={`${CARD_CLASS} space-y-4 py-5`}>
+          <div>
+            <div className="flex items-center justify-between">
+              <label className={FIELD_LABEL_CLASS}>VAPID 公钥</label>
+              {publicKey && (
+                <button type="button" onClick={() => void handleCopyPublicKey()} className={`${KEY_ACTION_CLASS} text-primary-text`}>
+                  复制
+                </button>
               )}
             </div>
-          </div>
-          {showPrivateKey ? (
-            <textarea
-              value={privateKey}
-              onChange={(e) => setPrivateKey(e.target.value)}
-              rows={3}
-              placeholder="点下方「生成新密钥对」自动生成"
-              className="w-full font-mono text-[11px] bg-white border border-slate-200 rounded-xl p-2 resize-none leading-relaxed focus:outline-none focus:border-indigo-400"
+            <ApiInput
+              type="text"
+              value={publicKey}
+              onChange={(e) => setPublicKey(e.target.value)}
+              placeholder="BA…（点击下方「生成新密钥对」自动生成）"
+              className={`${FIELD_CLASS} font-mono`}
             />
-          ) : (
-            <div className="w-full text-[11px] font-mono bg-white border border-slate-200 rounded-xl px-3 py-2 text-slate-500 select-none break-all">
-              {maskedPrivateKey || '尚未生成'}
-            </div>
-          )}
-          <p className="text-[10px] text-slate-400 leading-relaxed">
-            私钥常驻 localStorage 方便复制到 Worker env. 本机数据已经够多 secret, 多这一个不改变威胁模型.
-          </p>
-        </div>
+          </div>
 
-        {/* 操作 */}
-        <div className="grid grid-cols-2 gap-2">
-          <button
-            type="button"
-            onClick={() => void handleGenerate()}
-            disabled={generating}
-            className={`py-2.5 rounded-xl text-[11px] font-bold ${generating ? 'bg-slate-200 text-slate-400' : 'bg-indigo-500 text-white hover:bg-indigo-600'}`}
-          >
-            {generating ? '生成中…' : (publicKey ? '🔄 重新生成密钥对' : '生成新密钥对')}
-          </button>
-          <button
-            type="button"
-            onClick={() => void handleCopyEnv()}
-            disabled={generating}
-            className={`py-2.5 rounded-xl text-[11px] font-bold border border-slate-200 ${generating ? 'bg-slate-100 text-slate-400' : 'bg-white text-slate-600 hover:bg-slate-50'}`}
-          >
-            复制 env 清单
-          </button>
+          <div>
+            <div className="flex items-center justify-between">
+              <label className={FIELD_LABEL_CLASS}>VAPID 私钥</label>
+              {privateKey && (
+                <div className="flex items-center gap-3">
+                  <button type="button" onClick={() => setShowPrivateKey((s) => !s)} className={`${KEY_ACTION_CLASS} text-slate-500`}>
+                    {showPrivateKey ? '隐藏' : '显示'}
+                  </button>
+                  <button type="button" onClick={() => void handleCopyPrivateKey()} className={`${KEY_ACTION_CLASS} text-primary-text`}>
+                    复制
+                  </button>
+                </div>
+              )}
+            </div>
+            {showPrivateKey ? (
+              <ApiTextarea
+                value={privateKey}
+                onChange={(e) => setPrivateKey(e.target.value)}
+                rows={3}
+                placeholder="点击下方「生成新密钥对」自动生成"
+                className={`${FIELD_CLASS} font-mono resize-none leading-relaxed`}
+              />
+            ) : (
+              <div className="w-full min-h-[44px] rounded-2xl bg-white px-4 py-2.5 text-sm font-mono text-slate-500 shadow-sm ring-1 ring-slate-200 select-none break-all">
+                {maskedPrivateKey || '尚未生成'}
+              </div>
+            )}
+            <p className={FIELD_HELP_CLASS}>
+              私钥保存在当前{DEVICE}{IS_PACKAGED_APP ? '上' : '中'}，方便部署或更新 Worker 时随时复制。
+            </p>
+          </div>
+          {/* 次要按钮的 slate-100 底和页面底色几乎一样，放在卡片白底上才看得出是按钮 */}
+          <div className="grid grid-cols-2 gap-2">
+            <button type="button" onClick={() => void handleGenerate()} disabled={generating} className={MODAL_PRIMARY_BUTTON_CLASS}>
+              {generating ? '生成中…' : publicKey ? <><ArrowsClockwise size={16} weight="bold" />重新生成密钥对</> : '生成新密钥对'}
+            </button>
+            <button type="button" onClick={() => void handleCopyEnv()} disabled={generating} className={MODAL_SECONDARY_BUTTON_CLASS}>
+              复制 env 清单
+            </button>
+          </div>
         </div>
 
         {(publicKey || privateKey) && (
-          <div className="text-center">
-            <button
-              type="button"
-              onClick={handleClear}
-              className="text-[11px] text-rose-500 hover:text-rose-600 font-medium underline-offset-2 hover:underline"
-            >
-              清空 VAPID（重新部署后推送订阅要重建）
-            </button>
-          </div>
+          <button type="button" onClick={() => void handleClear()} className={MODAL_DANGER_SOFT_BUTTON_CLASS}>
+            清空 VAPID（重新部署后需重建推送订阅）
+          </button>
         )}
       </div>
-    </Modal>
+    </SettingsDetailPage>
+    {confirmDialog}
+    </>
   );
 };

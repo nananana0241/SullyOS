@@ -1,4 +1,6 @@
 import React from 'react';
+import BibiIcon from './BibiIcon';
+import SpaceManagerIcon from './SpaceManagerIcon';
 import { AppID } from '../../types';
 
 // 动森(NookPhone)风格 App 图标 —— 填充式多色 SVG：奶油底 + 暖棕圆头描边 + 单个强调色。
@@ -57,6 +59,7 @@ const paletteGlyph = <>
 </>;
 
 const ACNH_ICON_MAP: Partial<Record<AppID, React.ReactNode>> = {
+  [AppID.FriendFeed]: <BibiIcon variant="island" className="w-full h-full"/>,
   [AppID.Chat]: draw([9, 24, 91, 72], <>
     <path d="M24 24 H76 a15 15 0 0 1 15 15 v13 a15 15 0 0 1 -15 15 H56 l-6 10 -6 -10 H24 a15 15 0 0 1 -15 -15 v-13 a15 15 0 0 1 15 -15Z" fill={CREAM} />
     <circle cx="32" cy="45.5" r="6" fill={BROWN} /><circle cx="50" cy="45.5" r="6" fill={BROWN} /><circle cx="68" cy="45.5" r="6" fill={BROWN} />
@@ -113,6 +116,7 @@ const ACNH_ICON_MAP: Partial<Record<AppID, React.ReactNode>> = {
     <rect x="22" y="67" width="56" height="6" rx="3" fill={CREAM} /><circle cx="66" cy="70" r="8" fill={CREAM} stroke={BROWN} strokeWidth="3.5" />
   </>),
   [AppID.Gallery]: draw([17, 25, 83, 79], camGlyph('#82D5BB')),
+  [AppID.SpaceManager]: <SpaceManagerIcon island className="h-full w-full" />,
   [AppID.XhsStock]: draw([17, 25, 83, 79], camGlyph('#FC736D')),
   [AppID.Music]: draw([35, 22, 80, 76], musicGlyph),
   [AppID.Songwriting]: draw([35, 22, 80, 76], musicGlyph),
@@ -126,6 +130,12 @@ const ACNH_ICON_MAP: Partial<Record<AppID, React.ReactNode>> = {
   [AppID.Study]: draw([21, 24, 79, 77], bookGlyph),
   [AppID.Worldbook]: draw([21, 24, 79, 77], bookGlyph),
   [AppID.Guidebook]: draw([21, 24, 79, 77], bookGlyph),
+  [AppID.LifeRecord]: draw([21, 22, 79, 79], <>
+    <rect x="23" y="24" width="54" height="54" rx="10" fill={CREAM} />
+    <path d="M56 36 C65 36 68 46 60 55 C53 62 43 60 40 54 C42 44 48 36 56 36Z" fill="#82D5BB" />
+    <path d="M40 58 Q49 50 58 41" stroke={BROWN} strokeWidth="3.2" fill="none" strokeLinecap="round" />
+    <rect x="33" y="66" width="34" height="4.5" rx="2.2" fill="#B7A98C" />
+  </>),
   [AppID.Schedule]: draw([22, 20, 78, 80], <>
     <rect x="22" y="26" width="56" height="54" rx="8" fill={CREAM} />
     <rect x="22" y="26" width="56" height="16" rx="8" fill="#FC736D" />
@@ -142,6 +152,11 @@ const ACNH_ICON_MAP: Partial<Record<AppID, React.ReactNode>> = {
     <rect x="27" y="34" width="22" height="16" rx="3" fill="#B7A98C" />
     <rect x="54" y="34" width="20" height="4" rx="2" fill={BROWN} /><rect x="54" y="43" width="20" height="4" rx="2" fill={BROWN} />
     <rect x="27" y="56" width="46" height="4" rx="2" fill={BROWN} /><rect x="27" y="64" width="36" height="4" rx="2" fill="#B7A98C" />
+  </>),
+  [AppID.AppMarket]: draw([18, 22, 82, 80], <>
+    <rect x="24" y="40" width="52" height="40" rx="5" fill={CREAM} />
+    <path d="M24 22 H76 L82 42 a8 8 0 0 1 -16 0 a8 8 0 0 1 -16 0 a8 8 0 0 1 -16 0 a8 8 0 0 1 -16 0Z" fill="#889DF0" />
+    <rect x="31" y="57" width="16" height="23" rx="3" fill={BROWN} /><rect x="54" y="57" width="15" height="12" rx="3" fill="#B7A98C" />
   </>),
 };
 
@@ -217,7 +232,7 @@ export const AcnhActionTile: React.FC<{ kind: string }> = ({ kind }) => {
   const a = ACTION_TILES[kind];
   if (!a) return null;
   return (
-    <div className="w-14 h-14 flex items-center justify-center overflow-hidden" style={{ background: a.color, borderRadius: '30%' }}>
+    <div className="sully-chat-action-icon w-14 h-14 flex items-center justify-center overflow-hidden" style={{ background: a.color, borderRadius: '30%' }}>
       <div className="w-[66%] h-[66%]">{draw(a.bbox, a.glyph)}</div>
     </div>
   );

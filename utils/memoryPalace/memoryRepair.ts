@@ -10,7 +10,7 @@ import type {
     RemoteVectorConfig,
 } from './types';
 import { updateStoredMemoryNode } from './vectorStore';
-import { formatMemoryDateWithDistance } from './memoryDate';
+import { formatMemoryDateWithDistance, formatMemoryNodeDate } from './memoryDate';
 
 export type RepairNodeKind = 'summary' | 'live' | 'archived' | 'standalone';
 
@@ -84,12 +84,12 @@ function searchableMemoryText(node: MemoryNode): string {
 /**
  * 用户主动修补时的本地模糊搜索。
  * 支持多关键词、不完整连续片段和有序缺字匹配；不调用向量或模型 API。
+ * 返回全部匹配，显示几条由界面决定，总数才报得准。
  */
 export function filterEditableMemoryNodes(
     nodes: MemoryNode[],
     query: string,
     recalledIds: Iterable<string> = [],
-    limit: number = 30,
 ): RepairNode[] {
     const terms = query
         .normalize('NFKC')
@@ -122,7 +122,6 @@ export function filterEditableMemoryNodes(
             || b.node.importance - a.node.importance
             || b.node.createdAt - a.node.createdAt
         )
-        .slice(0, limit)
         .map(({ node }) => ({
             node,
             kind: repairNodeKind(node),
@@ -134,10 +133,9 @@ export async function searchEditableMemories(
     charId: string,
     query: string,
     recalledIds: Iterable<string> = [],
-    limit: number = 30,
 ): Promise<RepairNode[]> {
     const nodes = await MemoryNodeDB.getByCharId(charId);
-    return filterEditableMemoryNodes(nodes, query, recalledIds, limit);
+    return filterEditableMemoryNodes(nodes, query, recalledIds);
 }
 
 /** MemoryNode 当前只可靠保存到“日”；12:00 常是日期占位，不能伪装成精确时分。 */
@@ -241,7 +239,7 @@ export async function buildMemoryRepairCoreContext(char: CharacterProfile,
         buffInjection: undefined,
         activeBuffs: [],
     };
-    return (await ContextBuilder.buildCoreContext(memoryIsolatedChar, user, false));
+    return (await ContextBuilder.buildCoreContext(memoryIsolatedChar, user, false, undefined, undefined, { worldbookScene: 'memory.palace' }));
 }
 
 function snapshotCandidates(snapshot: RecallRepairSnapshot): Array<{
@@ -250,13 +248,15 @@ function snapshotCandidates(snapshot: RecallRepairSnapshot): Array<{
     date: string;
     content: string;
 }> {
+    const now = Date.now();
     const candidates = snapshot.standalone.map(item => ({
         id: item.node.id,
         scope: '独立记忆（本轮召回）',
-        date: formatRepairMemoryDate(item.node.createdAt),
+        date: formatMemoryNodeDate(item.node, now) || '日期不详',
         content: item.node.content,
     }));
     snapshot.boxes.forEach(group => {
+        const nodeMap = new Map(group.nodes.map(entry => [entry.node.id, entry.node]));
         group.nodes.forEach(item => {
             const stateLabel = item.kind === 'archived'
                 ? '（已归档，本轮未注入，仅供核对）'
@@ -264,7 +264,7 @@ function snapshotCandidates(snapshot: RecallRepairSnapshot): Array<{
             candidates.push({
                 id: item.node.id,
                 scope: `事件盒「${group.box.name}」/${item.kind === 'summary' ? '盒摘要' : item.kind === 'archived' ? '归档子节点' : '活跃子节点'}${stateLabel}`,
-                date: formatRepairMemoryDate(item.node.createdAt),
+                date: formatMemoryNodeDate(item.node, now, group.box, id => nodeMap.get(id)) || '日期不详',
                 content: item.node.content,
             });
         });
@@ -296,9 +296,10 @@ export async function diagnoseRecallIssue(params: {
     userConcern: string;
     userMessage?: string;
     assistantReply?: string;
+    signal?: AbortSignal;
 }): Promise<MemoryRepairDiagnosis> {
     const { apiConfig, snapshot } = params;
-    if (!apiConfig.baseUrl || !apiConfig.apiKey || !apiConfig.model) {
+    if (!apiConfig.baseUrl?.trim() || !apiConfig.model?.trim()) {
         throw new Error('请先配置可用的主 API');
     }
     const candidates = snapshotCandidates(snapshot);
@@ -352,9 +353,10 @@ ${candidateText}`;
         `${apiConfig.baseUrl.replace(/\/+$/, '')}/chat/completions`,
         {
             method: 'POST',
+            signal: params.signal,
             headers: {
                 'Content-Type': 'application/json',
-                Authorization: `Bearer ${apiConfig.apiKey}`,
+                Authorization: `Bearer ${apiConfig.apiKey || 'sk-none'}`,
             },
             body: JSON.stringify({
                 model: apiConfig.model,
@@ -368,7 +370,7 @@ ${candidateText}`;
         },
         1,
         90_000,
-        { appId: 'chat', charId: params.char.id, purpose: 'memory-repair-diagnosis' },
+        { appId: 'memorypalace', appName: '记忆宫殿', ...(params.char.id ? { charId: params.char.id } : {}), ...(params.char.name ? { charName: params.char.name } : {}), purpose: '记忆召回诊断' },
     );
     const raw = extractContent(data);
     const parsed = extractJson(raw);
@@ -439,7 +441,7 @@ const GUIDE_COPY: Record<NonNullable<CharacterProfile['personalityStyle']>, Memo
     ],
     analytical: [
         { greeting: '你来啦，{user}。本轮召回现场已经封存，我们逐条核对。', trail: '以下是刚才实际经过的记忆，以及命中事件盒的完整结构。', empty: '核对完成：本轮没有记忆注入记录。' },
-        { greeting: '正好，{user}。刚才的回复和召回记录都还在可比对范围内。', trail: '召回痕迹正在展开，请从事实、对象和时间三个方向检查。', empty: '没有召回项。刚才的问题不应归因于向量记忆。' },
+        { greeting: '正好，{user}。刚才的回复和召回记录都还在可比对范围内。', trail: '召回痕迹正在展开，请从事实、对象和时间三个方向检查。', empty: '没有召回项。刚才的问题应该不在记忆宫殿里。' },
     ],
 };
 

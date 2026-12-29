@@ -17,6 +17,11 @@
  * 吞掉，绝不影响主请求链路。
  */
 
+import { getCharNameById } from './charNameRegistry';
+import { sanitizeUrlForLog } from './networkRequestSource';
+import { isEmptyCompletionAtOutputLimit, isTruncatedCompletionAtOutputLimit } from './outputLimit';
+import { readAssistantMessage } from './assistantThinking';
+
 /** 调用方可补充的语义信息（哪个 App / 角色 / 用途）。能填多少填多少。 */
 export interface ApiCallMeta {
     /** AppID 字符串，如 'chat' / 'lifesim'，可空 */
@@ -29,22 +34,39 @@ export interface ApiCallMeta {
     charName?: string;
     /** 具体用途，如 '聊天回复' / '情绪评估' / '记忆提取'，可空 */
     purpose?: string;
+    /**
+     * 这次调用是哪个自定义 App 的哪个写入入口连带引出来的（docs/custom-apps.md「写入记录与撤销」），比如角色接 App 发的哔哔动态。
+     * 只是多标一行，appId / appName / purpose 照旧写实际发请求的 App。名字来自第三方包，只当文字显示。
+     */
+    initiatedBy?: { appName: string; purposeLabel: string };
 }
 
 /**
  * 这一次请求是谁发出去的。
  *
  * 不填 = 浏览器自己直连模型（绝大多数记录，不占存储）。带值的这几种都是主动消息 2.0
- * 交给云端跑的：本地只把活儿交上去，真正那条 `/chat/completions` 由用户自己的
- * Cloudflare Worker 在云端发出。
+ * 交给云端跑的：本地只把活儿交上去（或由云端定时触发），真正那条 `/chat/completions`
+ * 由用户自己的 Cloudflare Worker 在云端发出。
  *   - `cloud-instant-chat`：即时对话（用户此刻正等着的那一轮）
- *   - `cloud-plate-consolidate`：门牌整理（记忆宫殿的后台活儿，用的是副 API）
+ *   - `cloud-emotion-eval`：云端并发情绪评估（随即时对话在 Worker 内并行发给副 API）
+ *   - `cloud-proactive`：云端定时触发的主动消息 / 离开后消息 / 见面离开提醒（含模型判定不发的轮次）
+ *   - `cloud-diagnostic`：主动消息 2.0 面板的云端诊断复现测试
+ *   - `cloud-generation`：云端生成（本机拼好请求、Worker 代跑），日程 / 人格模拟 / 梦境 / 见面 / 记忆提取 / 事件压缩 / 认知消化 / 门牌整理 / 哔哔 / 查手机
  */
-export type ApiCallRoute = 'cloud-instant-chat' | 'cloud-plate-consolidate';
+export type ApiCallRoute =
+    | 'cloud-instant-chat'
+    | 'cloud-emotion-eval'
+    | 'cloud-proactive'
+    | 'cloud-diagnostic'
+    | 'cloud-generation';
 
 /** 落库的一条记录。 */
 export interface ApiCallLogEntry extends ApiCallMeta {
     id: string;
+    /** 即时对话内的实际模型请求序号（从 1 开始），与任务整体成败分开。 */
+    cloudCallIndex?: number;
+    /** 旧 Worker 的整轮合计无法恢复为逐次记录。 */
+    cloudUsageAggregated?: boolean;
     /** 调用发起（实际是响应回来）时间戳 ms */
     timestamp: number;
     /** 见 ApiCallRoute。空 = 浏览器直连。 */
@@ -61,11 +83,8 @@ export interface ApiCallLogEntry extends ApiCallMeta {
      */
     superseded?: boolean;
     /**
-     * Token 数只覆盖这一轮里的**最后一次**模型调用，不是全部。
-     *
-     * 云端带工具时一轮对话会连着调好几次模型（查完东西再接着说），而回传的用量只有
-     * 最后那次——不标出来的话，用户拿这个数去对供应商账单会一直对不上，还以为是被
-     * 多扣了。只在确实跑过工具时才置位。
+     * 已知用量不完整：某次供应商未返回 usage，或旧 Worker 只回传了末次请求。
+     * 新版即时对话逐次记账，每条只代表对应请求；没有 usage 时保持未知，不估算。
      */
     tokensPartial?: boolean;
     /** 命中的预设名；匹配不到时回退成 baseUrl 的 host */
@@ -81,10 +100,16 @@ export interface ApiCallLogEntry extends ApiCallMeta {
     backendModel?: string;
     /** HTTP 状态码（成功 / 失败均记，失败时可能是最后一次的状态） */
     status?: number;
-    /** 请求是否成功拿到 JSON */
+    /** 请求是否成功拿到 JSON；达到输出上限、没写出正文的也算失败（见 outputLimit） */
     ok: boolean;
+    /** HTTP 200，但模型达到输出上限（max_tokens）、没有写出正文。界面上单独写一行原因。 */
+    outputLimit?: boolean;
+    /** 有正文，但话说到一半就达到输出上限（max_tokens）被截断。仍算成功，界面上单独写一行，方便反馈时对得上。 */
+    outputTruncated?: boolean;
     /** 输入 token（prompt_tokens），来自响应 usage，拿不到则空 */
     promptTokens?: number;
+    cacheReadTokens?: number;
+    cacheWriteTokens?: number;
     /** 输出 token（completion_tokens） */
     completionTokens?: number;
     /** 总 token（total_tokens） */
@@ -175,6 +200,36 @@ const PRESETS_STORAGE_KEY = 'os_api_presets';
  */
 let ambientMeta: ApiCallMeta = {};
 
+const FALLBACK_APP_LABELS: Record<string, string> = {
+    chat: '消息',
+    groupchat: '群聊',
+    character: '神经链接',
+    settings: '设置',
+    date: '见面',
+    call: '电话',
+    checkphone: '查手机',
+    bank: '银行',
+    browser: '浏览器',
+    gallery: '相册',
+    game: '跑团桌游',
+    guidebook: '攻略本',
+    journal: '交换日记',
+    study: '自习室',
+    songwriting: '写歌',
+    schedule: '日程表',
+    room: '2D小屋',
+    room3d: '3D家园',
+    social: 'Spark',
+    lifesim: '都市人生',
+    vrworld: '彼方',
+    worldhome: '家园',
+    memorypalace: '记忆宫殿',
+    collaboration: '协同工作',
+    dreamtheater: '潜意识剧场',
+    personasim: '人格模拟',
+    'special-moments': '特别时刻',
+};
+
 export function setApiCallAmbientContext(meta: ApiCallMeta): void {
     ambientMeta = meta || {};
 }
@@ -188,13 +243,29 @@ function hasMeta(meta?: ApiCallMeta): boolean {
     return !!meta && Object.values(meta).some((v) => v != null && v !== '');
 }
 
+/**
+ * 归一化调用元数据：
+ * - 显式传入任意字段时绝不混入前台 `ambientMeta`（防止后台任务串标到当前焦点角色）；
+ * - 若显式传了 `appId` 或 `charId` 但未填显示名，自动从内置映射与 `charNameRegistry` 补齐。
+ */
+export function resolveApiCallMeta(input?: ApiCallMeta): ApiCallMeta {
+    const base = hasMeta(input) ? { ...input! } : { ...ambientMeta };
+    if (!base.appName && base.appId) {
+        base.appName = FALLBACK_APP_LABELS[base.appId];
+    }
+    if (!base.charName && base.charId) {
+        base.charName = getCharNameById(base.charId) || undefined;
+    }
+    return base;
+}
+
 function stripTrailingSlash(s: string): string {
     return s.replace(/\/+$/, '');
 }
 
-/** 把 `https://host/v1/chat/completions` 还原成 `https://host/v1`（预设里存的 baseUrl 形态）。 */
+/** 把 `https://host/v1/chat/completions` 还原成 `https://host/v1`（预设里存的 baseUrl 形态），并抹掉凭据参数。 */
 function deriveBaseUrl(url: string): string {
-    return stripTrailingSlash(url.replace(/\/chat\/completions\/?$/i, ''));
+    return stripTrailingSlash(sanitizeUrlForLog(url).replace(/\/chat\/completions\/?(?=[?#]|$)/i, ''));
 }
 
 function hostOf(url: string): string {
@@ -278,21 +349,22 @@ function extractModel(body: unknown): string {
  * 预设结构见 types.ts ApiPreset：{ id, name, config: { baseUrl, apiKey, model } }。
  * 匹配不到（比如用的是没存成预设的临时配置）就回退成 host。
  */
-function resolvePresetName(baseUrl: string, model: string): string {
+export function resolvePresetName(baseUrl: string, model: string, apiKey?: string): string {
     try {
         if (typeof localStorage === 'undefined') return hostOf(baseUrl);
         const raw = localStorage.getItem(PRESETS_STORAGE_KEY);
         if (!raw) return hostOf(baseUrl);
-        const presets = JSON.parse(raw);
-        if (!Array.isArray(presets)) return hostOf(baseUrl);
-        const normBase = stripTrailingSlash(baseUrl);
+        const saved = JSON.parse(raw);
+        if (!Array.isArray(saved)) return hostOf(baseUrl);
+        const presets = apiKey === undefined ? saved : saved.filter(p => p?.config?.apiKey === apiKey);
+        const normBase = stripTrailingSlash(sanitizeUrlForLog(baseUrl));
         // 优先 baseUrl + model 都对上；退而求其次只对 baseUrl
         const exact = presets.find((p: any) =>
-            stripTrailingSlash(p?.config?.baseUrl || '') === normBase &&
+            stripTrailingSlash(sanitizeUrlForLog(p?.config?.baseUrl || '')) === normBase &&
             (p?.config?.model || '') === model);
         if (exact?.name) return exact.name;
         const byBase = presets.find((p: any) =>
-            stripTrailingSlash(p?.config?.baseUrl || '') === normBase);
+            stripTrailingSlash(sanitizeUrlForLog(p?.config?.baseUrl || '')) === normBase);
         if (byBase?.name) return byBase.name;
         return hostOf(baseUrl);
     } catch {
@@ -305,7 +377,7 @@ function resolvePresetName(baseUrl: string, model: string): string {
  * 在 safeFetchJson 里对 `/chat/completions` 的成功与失败都会调用。
  */
 /** 从 OpenAI 兼容响应里抠 usage（各家代理大多遵循这个字段）。 */
-export function extractApiTokenUsage(response: unknown): { prompt?: number; completion?: number; total?: number } {
+export function extractApiTokenUsage(response: unknown): { prompt?: number; completion?: number; total?: number; cached?: number; cacheWrite?: number } {
     const root = response as any;
     const usage = root?.usage || root?.usage_metadata || root?.usageMetadata;
     if (!usage || typeof usage !== 'object') return {};
@@ -314,6 +386,8 @@ export function extractApiTokenUsage(response: unknown): { prompt?: number; comp
         prompt: num(usage.prompt_tokens ?? usage.input_tokens ?? usage.promptTokenCount),
         completion: num(usage.completion_tokens ?? usage.output_tokens ?? usage.candidatesTokenCount),
         total: num(usage.total_tokens ?? usage.totalTokenCount),
+        ...(num(usage.cache_read_input_tokens ?? usage.prompt_tokens_details?.cached_tokens) !== undefined ? {cached:num(usage.cache_read_input_tokens ?? usage.prompt_tokens_details?.cached_tokens)} : {}),
+        ...(num(usage.cache_creation_input_tokens) !== undefined ? {cacheWrite:num(usage.cache_creation_input_tokens)} : {}),
     };
 }
 
@@ -323,9 +397,13 @@ export function extractApiTokenUsage(response: unknown): { prompt?: number; comp
  * 拦截器 clone 出的流式响应 JSON.parse 必然失败，之前流式调用在记录里
  * 既没有 token 数也没有后端身份——这里补上。
  */
-export function scanSseForLog(text: string): { model?: string; usage?: unknown } {
+export function scanSseForLog(text: string): { model?: string; usage?: unknown; outputLimit?: boolean; outputTruncated?: boolean } {
     let model: string | undefined;
     let usage: unknown;
+    // 顺手拼出正文 / 工具调用 / 结束原因，只为认出「达到输出上限」（没有正文 / 回复被截断）
+    let content = '';
+    let hasToolCalls = false;
+    let finishReason: string | undefined;
     for (const line of text.split(/\r?\n/)) {
         if (!line.startsWith('data:')) continue;
         const payload = line.slice(5).trim();
@@ -334,8 +412,19 @@ export function scanSseForLog(text: string): { model?: string; usage?: unknown }
         try { chunk = JSON.parse(payload); } catch { continue; }
         if (!model && typeof chunk?.model === 'string' && chunk.model) model = chunk.model;
         if (chunk?.usage && typeof chunk.usage === 'object') usage = chunk.usage;
+        const choice = chunk?.choices?.[0];
+        const delta = choice?.delta ?? choice?.message;
+        if (delta) content += readAssistantMessage(delta).content;
+        if (Array.isArray(delta?.tool_calls) && delta.tool_calls.length) hasToolCalls = true;
+        finishReason = choice?.finish_reason || choice?.native_finish_reason || finishReason;
     }
-    return { model, usage };
+    const assembled = { choices: [{
+        finish_reason: finishReason,
+        message: { content, ...(hasToolCalls ? { tool_calls: [{}] } : {}) },
+    }] };
+    const outputLimit = isEmptyCompletionAtOutputLimit(assembled);
+    const outputTruncated = isTruncatedCompletionAtOutputLimit(assembled);
+    return { model, usage, ...(outputLimit ? { outputLimit } : {}), ...(outputTruncated ? { outputTruncated } : {}) };
 }
 
 // ── 输入构成统计（promptBreakdown） ──────────────────────────────────────
@@ -765,7 +854,7 @@ export function buildApiRequestCapture(input: {
 
     const baseUrl = deriveBaseUrl(input.url);
     const model = extractModel(body);
-    const meta = hasMeta(input.meta) ? { ...input.meta } : { ...ambientMeta };
+    const meta = resolveApiCallMeta(input.meta);
     const capturedAt = input.capturedAt ?? Date.now();
     return {
         version: 1,
@@ -912,7 +1001,7 @@ export function formatApiRequestCaptureTxt(capture: ApiRequestCapture): string {
         duplicateSummary.groups === 0
             ? '未发现完全相同的长文本被客户端重复发送。'
             : `发现 ${duplicateSummary.groups} 组完全相同的长文本；重复部分额外 ${fmt(duplicateSummary.extraChars)} 字符。`,
-        '说明：这里只能证明客户端实际发出了什么，无法检查中转站收到请求后的二次拼接。',
+        '说明：此处仅能证明客户端实际发出的内容，无法检查中转站收到请求后的二次拼接。',
         '',
         '===== 来源体积排行（按正文字符统计，不是 Token） =====',
         ...sourceRows,
@@ -965,6 +1054,8 @@ export function updateApiRequestCaptureUsage(input: {
             promptTokens: usage.prompt,
             completionTokens: usage.completion,
             totalTokens: usage.total,
+            ...(usage.cached !== undefined ? {cacheReadTokens:usage.cached} : {}),
+            ...(usage.cacheWrite !== undefined ? {cacheWriteTokens:usage.cacheWrite} : {}),
             usageStatus: !input.ok ? 'failed' : usage.prompt != null ? 'reported' : 'not-reported',
         };
         const pending = captureSaveInFlight?.id === input.captureId
@@ -996,17 +1087,22 @@ export function recordApiCall(input: {
     try {
         const baseUrl = deriveBaseUrl(input.url);
         const model = extractModel(input.body);
-        // 显式 meta 优先（safeFetchJson 各调用点传的精确信息）；没有就用环境兜底（裸 fetch）。
-        const meta = hasMeta(input.meta) ? input.meta! : ambientMeta;
+        // 显式 meta 优先（各调用点传的精确信息，缺显示名时按 ID 自动补齐）；没有就用环境兜底。
+        const meta = resolveApiCallMeta(input.meta);
         // 整包 JSON 直接读；流式响应（response 为空但有原始文本）走 SSE 兜底扫描
         let responseForExtract: unknown = input.response;
         let backendModel: string | undefined =
             typeof (input.response as any)?.model === 'string' && (input.response as any).model
                 ? (input.response as any).model : undefined;
+        // 两个记账入口（safeFetchJson 与全局 fetch 拦截器）各自从响应里认，结论一致，按 id 合并时不会互相改写成功。
+        let outputLimit = isEmptyCompletionAtOutputLimit(input.response);
+        let outputTruncated = isTruncatedCompletionAtOutputLimit(input.response);
         if (input.response === undefined && typeof input.responseText === 'string' && input.responseText.trimStart().startsWith('data:')) {
             const scanned = scanSseForLog(input.responseText);
             backendModel = scanned.model;
             if (scanned.usage) responseForExtract = { usage: scanned.usage };
+            outputLimit = scanned.outputLimit === true;
+            outputTruncated = scanned.outputTruncated === true;
         }
         const usage = extractApiTokenUsage(responseForExtract);
         const entry: ApiCallLogEntry = {
@@ -1017,10 +1113,14 @@ export function recordApiCall(input: {
             model,
             backendModel,
             status: input.status,
-            ok: input.ok,
+            ok: input.ok && !outputLimit,
+            ...(outputLimit ? { outputLimit: true } : {}),
+            ...(outputTruncated ? { outputTruncated: true } : {}),
             promptTokens: usage.prompt,
             completionTokens: usage.completion,
             totalTokens: usage.total,
+            ...(usage.cached !== undefined ? {cacheReadTokens:usage.cached} : {}),
+            ...(usage.cacheWrite !== undefined ? {cacheWriteTokens:usage.cacheWrite} : {}),
             durationMs: input.durationMs,
             promptBreakdown: buildPromptBreakdown(input.body),
             appId: meta.appId,
@@ -1028,6 +1128,7 @@ export function recordApiCall(input: {
             charId: meta.charId,
             charName: meta.charName,
             purpose: meta.purpose,
+            ...(meta.initiatedBy ? { initiatedBy: meta.initiatedBy } : {}),
         };
         // 动态 import 避开 safeApi ↔ db 的潜在加载顺序问题；写库失败静默吞掉。
         import('./db')
@@ -1052,6 +1153,9 @@ export function recordApiCall(input: {
 /** 云端那一轮在本地日志里的记录 id。两笔写入靠它对上号，所以两边都从 uuid 现算。 */
 export const cloudApiCallLogId = (uuid: string): string => `cloud-${uuid}`;
 
+/** 云端即时对话附带的并发情绪评估在本地日志里的记录 id。 */
+export const cloudEmotionApiCallLogId = (uuid: string): string => `cloud-emotion-${uuid}`;
+
 /** 第一笔：云端收下了这一轮。 */
 export function recordCloudApiCall(input: {
     id: string;
@@ -1071,8 +1175,8 @@ export function recordCloudApiCall(input: {
     sendFailed?: boolean;
 }): void {
     try {
-        const baseUrl = stripTrailingSlash(input.baseUrl || '');
-        const meta = hasMeta(input.meta) ? input.meta! : ambientMeta;
+        const baseUrl = stripTrailingSlash(sanitizeUrlForLog(input.baseUrl || ''));
+        const meta = resolveApiCallMeta(input.meta);
         const entry: ApiCallLogEntry = {
             id: input.id,
             timestamp: input.timestamp ?? Date.now(),
@@ -1110,10 +1214,14 @@ export function settleCloudApiCall(input: {
     ok: boolean;
     promptTokens?: number;
     completionTokens?: number;
+    cacheReadTokens?: number;
+    cacheWriteTokens?: number;
+    backendModel?: string;
     /** 见 ApiCallLogEntry.tokensPartial。 */
     tokensPartial?: boolean;
     /** 见 ApiCallLogEntry.superseded。 */
     superseded?: boolean;
+    cloudUsageAggregated?: boolean;
 }): void {
     try {
         const { promptTokens, completionTokens } = input;
@@ -1122,16 +1230,78 @@ export function settleCloudApiCall(input: {
             pending: false,
             ok: input.ok,
             superseded: input.superseded || undefined,
+            ...(input.backendModel ? { backendModel: input.backendModel } : {}),
             promptTokens,
             completionTokens,
+            ...(input.cacheReadTokens !== undefined ? { cacheReadTokens: input.cacheReadTokens } : {}),
+            ...(input.cacheWriteTokens !== undefined ? { cacheWriteTokens: input.cacheWriteTokens } : {}),
             // 云端只报入和出两个数，总数这边自己加——列表顶上的合计读的是这个字段。
             totalTokens: promptTokens != null && completionTokens != null
                 ? promptTokens + completionTokens
                 : undefined,
             tokensPartial: input.tokensPartial || undefined,
+            ...(input.cloudUsageAggregated ? { cloudUsageAggregated: true } : {}),
         };
         import('./db')
             .then(({ DB }) => DB.appendApiCallLog(patch))
+            .catch(() => {});
+    } catch {
+        // 同上
+    }
+}
+
+/**
+ * 一次性写完的云端记录：用于云端定时触发的主动消息、模型判定不发的跳过轮次、云端诊断复现等。
+ *
+ * 这类请求在云端发起时页面可能根本没开，本地不存在预先落下的 pending 第一笔；
+ * 等推送或上线补收到达客户端时，直接按确定性 `id` 落一条终态记录（推送与补收双通道到达时按 `id` 幂等合并）。
+ */
+export function recordCompletedCloudApiCall(input: {
+    id: string;
+    route: ApiCallRoute;
+    baseUrl?: string;
+    model?: string;
+    backendModel?: string;
+    ok: boolean;
+    timestamp?: number;
+    promptTokens?: number;
+    completionTokens?: number;
+    cacheReadTokens?: number;
+    cacheWriteTokens?: number;
+    tokensPartial?: boolean;
+    meta?: ApiCallMeta;
+}): void {
+    try {
+        const baseUrl = stripTrailingSlash(sanitizeUrlForLog(input.baseUrl || ''));
+        const model = input.model || '';
+        const meta = resolveApiCallMeta(input.meta);
+        const { promptTokens, completionTokens } = input;
+        const entry: ApiCallLogEntry = {
+            id: input.id,
+            timestamp: input.timestamp ?? Date.now(),
+            route: input.route,
+            pending: false,
+            presetName: baseUrl ? resolvePresetName(baseUrl, model) : '☁️ 云端凭据',
+            baseUrl,
+            model: model || '—',
+            ...(input.backendModel ? { backendModel: input.backendModel } : {}),
+            ok: input.ok,
+            promptTokens,
+            completionTokens,
+            totalTokens: promptTokens != null && completionTokens != null
+                ? promptTokens + completionTokens
+                : undefined,
+            ...(input.cacheReadTokens !== undefined ? { cacheReadTokens: input.cacheReadTokens } : {}),
+            ...(input.cacheWriteTokens !== undefined ? { cacheWriteTokens: input.cacheWriteTokens } : {}),
+            ...(input.tokensPartial ? { tokensPartial: true } : {}),
+            appId: meta.appId,
+            appName: meta.appName,
+            charId: meta.charId,
+            charName: meta.charName,
+            purpose: meta.purpose,
+        };
+        import('./db')
+            .then(({ DB }) => DB.appendApiCallLog(entry))
             .catch(() => {});
     } catch {
         // 同上

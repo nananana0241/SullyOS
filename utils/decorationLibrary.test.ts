@@ -29,6 +29,13 @@ it('refuses overwriting imported originals, leaving the collection intact',async
  await expect(saveLibraryDecoration({...preset,name:'新版'},{kind:'self'},key)).rejects.toThrow('仅自制');
  expect(JSON.parse(assets.get(DECORATION_STORE)!)[0].name).toBe('测试');
 });
+it('allows updating legacy local presets in place without creating duplicates',async()=>{
+ const key=await saveLibraryDecoration(preset,{kind:'legacy'});
+ await saveLibraryDecoration({...preset,name:'补丁版白框'},{kind:'legacy'},key);
+ const list=await readLibraryDecorations();
+ expect(list).toHaveLength(1);
+ expect(list[0]).toMatchObject({_libraryId:key,name:'补丁版白框'});
+});
 it('preserves attribution and restrictions on a permitted remix',async()=>{
  const origin={kind:'imported' as const,allowRemix:true,allowRedistribute:false,credit:'作者'};
  const key=await saveLibraryDecoration(preset,origin);
@@ -87,4 +94,10 @@ it('imports a batch atomically and preserves each original attribution',async()=
  const items=[{preset,origin:{kind:'self' as const}},{preset:{...preset,name:'外部'},origin:{kind:'imported' as const,allowRemix:false,credit:'作者'}}];
  vi.mocked(DB.saveAssetBatch).mockRejectedValueOnce(Error('full'));await expect(saveLibraryDecorationBatch(items)).rejects.toThrow('full');expect(await readLibraryDecorations()).toEqual([]);
  const saved=await saveLibraryDecorationBatch(items);expect(saved).toHaveLength(2);expect(await readDecorationOrigin(saved[1]._libraryId)).toMatchObject({credit:'作者',allowRemix:false});
+});
+
+it('still rejects invalid resource protocols instead of treating them as absent backup media', async () => {
+ const {validateDecoration}=await import('./chatDecoration');
+ expect(()=>validateDecoration({...preset,parts:{background:{image:'javascript:alert(1)',style:'plain'}}})).toThrow('资源不是');
+ expect(()=>validateDecoration({...preset,parts:{sound:{src:'blobref:missing'}}})).toThrow('资源不是');
 });

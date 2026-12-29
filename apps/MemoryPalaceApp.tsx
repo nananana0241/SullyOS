@@ -1,23 +1,39 @@
+import { ApiInput, ApiSecretInput } from '../components/settings/ApiInput';
+import { INIT_SQL, getVectorSyncProgress, subscribeVectorSync, syncLocalToRemote, testConnection } from '../utils/memoryPalace/supabaseVector';
 import { ContextBuilder } from '../utils/context';
+import { formatUnknownError } from '../utils/errorSelfCheck';
 
 import MemoryMaintenancePanel from '../components/chat/MemoryMaintenancePanel';
+import MemoryTidyPausedNotice from '../components/MemoryTidyPausedNotice';
 import ChatHistoryCleanupModal from '../components/chat/ChatHistoryCleanupModal';
 import { MemoryTimeText } from '../components/MemoryTimeText';
 import { relativeTimeEdit } from '../utils/memoryPalace/relativeTime';
 import { MemoryContentEditor } from '../components/MemoryContentEditor';
 import { DB } from '../utils/db';
-import { askLinkedArchiveDeletion, deleteNodeAndLinkedArchive } from '../utils/memoryPalace/linkedArchiveDeletion';
+import { askLinkedArchiveDeletion } from '../utils/memoryPalace/linkedArchiveDeletion';
+import { deleteMemoryNode } from '../utils/memoryPalace/deleteMemoryNode';
 import { markAmsgStateDirty } from '../utils/amsgStateSync';
 import { loadRangeMessagePage, formatRangeTimestamp } from '../utils/memoryPalace/rangeMessagePage';
 import { MainApiMemoryChoice, SkipVectorMemoryChoice } from '../components/MemoryGuideActions';
+import ApiSlotEditor from '../components/settings/ApiSlotEditor';
+import { normalizeApiBaseUrl, normalizeApiCredential, normalizeApiModel } from '../utils/apiConfigNormalize';
+import { isBlankApiSlot } from '../utils/apiSlots';
+import { hasRunnableMemoryPalaceLlm, resolveMemoryPalaceLlm } from '../utils/memoryPalace/pipeline';
+import { CLOUD_WAIT_LABEL } from '../utils/memoryPalace/cloudWork';
 import { useFirstUseGuideStep, GUIDE_SULLY_ID } from '../utils/firstUseGuide';
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo } from 'react';
 import { useOS } from '../context/OSContext';
+import BackButton from '../components/os/BackButton';
+import SearchField from '../components/os/SearchField';
+import { memorySearchSummary, useMemorySearch } from '../hooks/useMemorySearch';
+import Switch from '../components/os/Switch';
 import {
-    MemoryRoom, MemoryNode, ROOM_CONFIGS, ROOM_LABELS, getRoomLabel,
+    MemoryRoom, MemoryNode, ROOM_CONFIGS, ROOM_LABELS, ROOM_COLORS, ROOM_TEXT_COLORS, getRoomLabel,
     MemoryNodeDB, AnticipationDB, MemoryLinkDB, EventBoxDB,
-    migrateOldMemories, runCognitiveDigestion, getAvailableMonths, getAvailableChunks,
+    migrateOldMemories, runCognitiveDigestion, AUTO_DIGEST_ROUNDS, getDigestRoundCount,
+    getAvailableMonths, getAvailableChunks,
     detectPersonalityStyle,
+    savePersonalityMemory,
     manuallyBindMemories, removeMemoryFromBox, unbindAllLiveMemories,
     reviveArchivedMemory,
     wipeAllMemoryPalace,
@@ -28,12 +44,20 @@ import {
     updateStoredMemoryNode,
     regenerateEventBoxSummary,
     DEFAULT_CHARACTER_ACCOMMODATION,
+    EMPTY_PARTIAL_DATE_DRAFT,
+    parsePartialDateDraft,
+    applyPartialDatePatchToNode,
+    getSharedDatePlaceholders,
+    syncLinkedArchiveFragmentDates,
+    batchUpdateMemoryDates,
 } from '../utils/memoryPalace';
-import type { Anticipation, MigrationProgress, DigestResult, MemoryLink, EventBox, DigestReport } from '../utils/memoryPalace';
+import type { RangeProcessResult } from '../utils/memoryPalace/pipeline';
+import type { Anticipation, MigrationProgress, DigestResult, MemoryLink, EventBox, DigestReport, PartialDateDraft, PersonalityStyle } from '../utils/memoryPalace';
 import { confirmExportSafety } from '../utils/exportGuard';
 import type { CharacterAccommodationPolicy, CharacterProfile, MemoryPalaceWaterlinePreset, Message } from '../types';
 import { CharacterGroupFilterBar, filterCharactersByGroup, GROUP_FILTER_ALL } from '../components/character/CharacterGroupFilter';
 import TokenImg from '../components/os/TokenImg';
+import { useConfirmDialog } from '../hooks/useConfirmDialog';
 import {
     CONTEXT_RANGE_POLICY_VERSION,
     DEFAULT_MANUAL_CONTEXT_LIMIT,
@@ -43,6 +67,12 @@ import {
     getRangeSelectionHint,
 } from '../utils/memoryPalace/rangeSelection';
 import { trackEvent } from '../utils/analytics';
+import { writeBackToCharacter } from '../utils/characterWriteBack';
+import { runGeneration, type GenerationOutcome } from '../utils/generationRuns';
+import { failureText, memoryRunKey, partialFailure, recallRunInput, rememberRunInput } from '../utils/memoryRuns';
+import { useGeneration, type Generation } from '../hooks/useGeneration';
+import { useRunInputs } from '../hooks/useRunInputs';
+import GenerationStatus from '../components/os/GenerationStatus';
 import { saveMemoryPalaceExport } from '../utils/memoryPalace/saveExport';
 import {
     EXTERNAL_MEMORY_MAX_CHARS,
@@ -61,11 +91,78 @@ import {
 
 const PixelHomeView = React.lazy(() => import('./pixelHome/PixelHomeView'));
 
+// 两个页签共用同一套浅色样式，pixel 只决定哪一页是选中态（像素家园的顶栏也跟着用浅色）
 function CharacterHomePages({pixel=false,onChange}:{pixel?:boolean;onChange:(page:'palace'|'pixelHome')=>void}) {
-    return <nav aria-label="角色房间页面" style={{display:'flex',gap:4,padding:4,margin:'12px 0',borderRadius:14,background:pixel?'#1e293b':'#f3f0fa'}}>
-        {([{id:'palace',label:'记忆房间'},{id:'pixelHome',label:'像素家园'}] as const).map(page=><button key={page.id} type="button" aria-pressed={(page.id==='pixelHome')===pixel} onClick={()=>onChange(page.id)} style={{flex:1,padding:'10px 8px',border:0,borderRadius:10,fontSize:12,fontWeight:600,cursor:'pointer',background:(page.id==='pixelHome')===pixel?(pixel?'#475569':'#fff'):'transparent',color:pixel?'#e2e8f0':'#715588'}}>{page.label}</button>)}
+    return <nav aria-label="角色房间页面" style={{display:'flex',gap:4,padding:4,margin:'12px 0',borderRadius:14,background:'#f3f0fa'}}>
+        {([{id:'palace',label:'记忆房间'},{id:'pixelHome',label:'像素家园'}] as const).map(page=><button key={page.id} type="button" aria-pressed={(page.id==='pixelHome')===pixel} onClick={()=>onChange(page.id)} style={{flex:1,padding:'10px 8px',border:0,borderRadius:10,fontSize:12,fontWeight:600,cursor:'pointer',background:(page.id==='pixelHome')===pixel?'#fff':'transparent',color:'#715588'}}>{page.label}</button>)}
     </nav>;
 }
+
+/** 年 / 月 / 日三框局部编辑组件：留空的框保持每条记忆原本的对应字段不变 */
+const PartialDateFields: React.FC<{
+    value: PartialDateDraft;
+    onChange: (next: PartialDateDraft) => void;
+    placeholders: { year: string; month: string; day: string };
+    disabled?: boolean;
+    ariaPrefix?: string;
+}> = ({ value, onChange, placeholders, disabled, ariaPrefix = '记忆' }) => {
+    const boxStyle: React.CSSProperties = {
+        width: '100%', boxSizing: 'border-box', minWidth: 0,
+        padding: '6px 8px', borderRadius: 8,
+        border: '1px solid #d1d5db', background: 'white',
+        fontSize: 13, color: '#111827', outline: 'none',
+        textAlign: 'center', fontFamily: 'inherit',
+    };
+    const unitStyle: React.CSSProperties = {
+        fontSize: 12, color: '#6b7280', fontWeight: 600, flexShrink: 0,
+    };
+    return (
+        <div style={{ display: 'grid', gridTemplateColumns: '1.35fr 1fr 1fr', gap: 8, alignItems: 'center' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 4, minWidth: 0 }}>
+                <input
+                    type="text"
+                    inputMode="numeric"
+                    aria-label={`${ariaPrefix}年份`}
+                    placeholder={placeholders.year}
+                    value={value.year}
+                    disabled={disabled}
+                    maxLength={4}
+                    onChange={e => onChange({ ...value, year: e.target.value.replace(/\s+/g, '') })}
+                    style={boxStyle}
+                />
+                <span style={unitStyle}>年</span>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 4, minWidth: 0 }}>
+                <input
+                    type="text"
+                    inputMode="numeric"
+                    aria-label={`${ariaPrefix}月份`}
+                    placeholder={placeholders.month}
+                    value={value.month}
+                    disabled={disabled}
+                    maxLength={2}
+                    onChange={e => onChange({ ...value, month: e.target.value.replace(/\s+/g, '') })}
+                    style={boxStyle}
+                />
+                <span style={unitStyle}>月</span>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 4, minWidth: 0 }}>
+                <input
+                    type="text"
+                    inputMode="numeric"
+                    aria-label={`${ariaPrefix}日期`}
+                    placeholder={placeholders.day}
+                    value={value.day}
+                    disabled={disabled}
+                    maxLength={2}
+                    onChange={e => onChange({ ...value, day: e.target.value.replace(/\s+/g, '') })}
+                    style={boxStyle}
+                />
+                <span style={unitStyle}>日</span>
+            </div>
+        </div>
+    );
+};
 
 /** 手动总结面板：每页渲染多少条聊天记录（翻页，避免一次性塞几百条 DOM 卡顿） */
 const RANGE_PAGE_SIZE = 50;
@@ -87,11 +184,18 @@ type LinkedMemoryUI = {
 // ─── 房间图标映射 ─────────────────────────────────────
 
 /**
- * 顶部安全区 padding：用项目统一的 --safe-top（含刘海/灵动岛高度与 standalone PWA 回退），
+ * 顶部安全区 padding：用 --chrome-top（安全区 + SullyOS 状态栏，状态栏隐藏时自动收回成安全区），
  * 再加 16px 呼吸间距，并保证至少 40px，避免状态栏遮挡按钮。
  * 各视图的最外层滚动容器（自带背景）直接套这个 paddingTop，让背景顺着填到刘海下方。
  */
-const SAFE_PAD_TOP: React.CSSProperties['paddingTop'] = 'max(40px, calc(var(--safe-top) + 16px))';
+const SAFE_PAD_TOP: React.CSSProperties['paddingTop'] = 'max(40px, calc(var(--chrome-top) + 16px))';
+/** 各视图自己写了左右边距，会盖过外壳加的横屏避让，所以在这里一并让开左右刘海；多留的 8px 是返回键往外凸的量。 */
+const safeSidePad = (px: number): React.CSSProperties => ({
+    paddingLeft: `max(${px}px, calc(var(--safe-left, 0px) + 8px))`,
+    paddingRight: `max(${px}px, calc(var(--safe-right, 0px) + 8px))`,
+});
+// 宫殿各层（含像素家园顶栏）的返回键统一用全站 BackButton，颜色沿用原来的灰色文字返回
+const MP_BACK_CLS = 'text-slate-500';
 
 /** 房间图标：用纯线条 SVG 代替 emoji，用 currentColor 跟随房间主题色 */
 const RoomIcon: React.FC<{ room: MemoryRoom; size?: number; style?: React.CSSProperties }> = ({ room, size = 20, style }) => {
@@ -407,6 +511,13 @@ const Icon: React.FC<{ name: string; size?: number; style?: React.CSSProperties 
                     <rect x="3" y="3" width="18" height="18" rx="3" />
                 </svg>
             );
+        case 'calendar':
+            return (
+                <svg {...p}>
+                    <rect x="3" y="4" width="18" height="18" rx="2" />
+                    <path d="M16 2v4M8 2v4M3 10h18" />
+                </svg>
+            );
         case 'celebrate':
             return (
                 <svg {...p}>
@@ -449,41 +560,53 @@ const StatusMessage: React.FC<{ msg: string | null | undefined; style?: React.CS
     );
 };
 
-const ROOM_COLORS: Record<MemoryRoom, string> = {
-    living_room: '#22c55e',
-    bedroom: '#ec4899',
-    study: '#3b82f6',
-    user_room: '#f59e0b',
-    self_room: '#8b5cf6',
-    attic: '#6b7280',
-    windowsill: '#f97316',
-};
+const migrationLabel = ({ phase, current, total, currentMonth }: MigrationProgress): string => ({
+    grouping: '正在按月分组',
+    extracting: `正在提取 ${currentMonth ?? ''}，第 ${current} / ${total} 个时段`,
+    vectorizing: `正在向量化 ${currentMonth ?? ''}，第 ${current} / ${total} 个时段`,
+    linking: '正在建立记忆关联',
+    done: '正在收尾',
+})[phase];
+
+/** 列表里每一项各有自己的生成状态，hook 不能写在循环里，用它包一层 */
+const RunState: React.FC<{
+    runKey: string;
+    onSettled?: (outcome: GenerationOutcome) => void;
+    children: (run: Generation) => React.ReactNode;
+}> = ({ runKey, onSettled, children }) => <>{children(useGeneration(runKey, { onSettled }))}</>;
+
+/** 历史同步停在半路的记号：角色卡片据此给出「继续」 */
+const historySyncPendingKey = (charId: string) => `${memoryRunKey.historySync(charId)}:pending`;
 
 // ─── 通用样式 ─────────────────────────────────────────
 
-const inputClass = "w-full bg-white/50 border border-slate-200/60 rounded-xl px-4 py-2.5 text-sm font-mono focus:bg-white focus:outline-none focus:ring-1 focus:ring-violet-300 transition-all";
-const labelClass = "text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-1.5 block pl-1";
+/** 搜索结果最多显示的条数；总数另外写明。 */
+const GLOBAL_SEARCH_LIMIT = 20;
+const LINK_SEARCH_LIMIT = 8;
+
+const inputClass = "w-full bg-white/50 border border-slate-200/60 rounded-xl px-4 py-2.5 text-sm font-mono text-slate-800 placeholder:text-slate-400 focus:bg-white focus:outline-none focus:ring-1 focus:ring-violet-300 transition-all";
+const labelClass = "text-[11px] font-bold text-slate-500 uppercase tracking-widest mb-1.5 block pl-1";
 
 const WATERLINE_PRESET_COPY: Record<MemoryPalaceWaterlinePreset, { label: string; short: string; description: string }> = {
     online: {
         label: '线上为主',
         short: '默认',
-        description: '主要在私聊里慢慢聊，保留更长的连续原文，整理节奏更从容。',
+        description: '适合以私聊为主的使用方式，保留更长的连续原文，整理频率较低。',
     },
     balanced: {
         label: '综合',
         short: '均衡',
-        description: '私聊、见面和剧情都会用，在上下文长度与沉淀速度之间取平衡。',
+        description: '适合同时使用私聊、见面和剧情，在上下文长度与整理速度之间取得平衡。',
     },
     offline: {
         label: '见面/剧情为主',
         short: '更快',
-        description: '经常使用见面或剧情陪伴，更快沉淀；副 API 会更频繁地被调用。',
+        description: '适合经常使用见面或剧情，整理更快；副 API 的调用也更频繁。',
     },
     custom: {
         label: '自定义',
         short: '微调',
-        description: '自己决定保留多少条原文、积累多少条后开始整理。',
+        description: '自行设定保留的原文条数与开始整理的条数。',
     },
 };
 
@@ -536,17 +659,17 @@ const MemoryWaterlineEditor: React.FC<{
                     }}
                 >
                     <span style={{ minWidth: 0 }}>
-                        <span style={{ display: 'block', fontSize: 11, fontWeight: 800, color: '#9d174d' }}>聊天记忆整理节奏</span>
-                        <span style={{ display: 'block', marginTop: 2, fontSize: 10, color: '#9ca3af' }}>
-                            {WATERLINE_PRESET_COPY[resolved.preset].label} · AI 直接读最近 {resolved.hotZoneSize} 条 · 每攒 {resolved.bufferThreshold} 条整理
+                        <span style={{ display: 'block', fontSize: 12, fontWeight: 800, color: '#9d174d' }}>聊天记忆整理节奏</span>
+                        <span style={{ display: 'block', marginTop: 2, fontSize: 12, color: '#6b7280' }}>
+                            {WATERLINE_PRESET_COPY[resolved.preset].label} · AI 直接读取最近 {resolved.hotZoneSize} 条 · 每满 {resolved.bufferThreshold} 条整理
                         </span>
                     </span>
                     <span style={{ color: '#be185d', fontSize: 14, transform: expanded ? 'rotate(180deg)' : 'none', transition: 'transform 0.2s' }}>⌄</span>
                 </button>
-                <button
+                <button className="relative before:absolute before:-inset-y-[9px] before:-left-1.5 before:-right-2.5 before:content-['']"
                     type="button"
-                    aria-label="水位线是什么"
-                    title="水位线是什么"
+                    aria-label="水位线说明"
+                    title="水位线说明"
                     onClick={e => { e.stopPropagation(); setShowHelp(open => !open); }}
                     style={{
                         width: 22, height: 22, flexShrink: 0, borderRadius: '50%',
@@ -564,23 +687,23 @@ const MemoryWaterlineEditor: React.FC<{
                     style={{
                         margin: '0 10px 10px', padding: '11px 12px', borderRadius: 12,
                         background: '#fff', border: '1px solid #f1d5e4', color: '#6b4b64',
-                        fontSize: 10, lineHeight: 1.65, boxShadow: '0 5px 14px rgba(88,28,135,0.08)',
+                        fontSize: 12, lineHeight: 1.65, boxShadow: '0 5px 14px rgba(88,28,135,0.08)',
                     }}
                     onClick={e => e.stopPropagation()}
                 >
-                    <div style={{ fontSize: 11, fontWeight: 900, color: '#9d174d', marginBottom: 6 }}>聊天会按时间排在同一条线上</div>
+                    <div style={{ fontSize: 12, fontWeight: 900, color: '#9d174d', marginBottom: 6 }}>聊天按时间顺序排列在同一条时间线上</div>
                     <div style={{ padding: '7px 8px', borderRadius: 9, background: '#faf5ff', color: '#6d28d9', fontWeight: 800, textAlign: 'center' }}>
                         较旧　已向量化整理　｜水位线｜　等待整理　·　最近原文　较新
                     </div>
-                    <div style={{ marginTop: 7 }}><b style={{ color: '#7c3aed' }}>水位线前（较旧的一侧）</b>：聊天已经经过向量化，被整理进记忆宫殿。原记录仍在数据库里，没有删除；AI 平时不再整段重读，需要时会从记忆宫殿召回。</div>
+                    <div style={{ marginTop: 7 }}><b style={{ color: '#7c3aed' }}>水位线前（较旧的一侧）</b>：聊天已经经过向量化，被整理进记忆宫殿。原记录仍保存在数据库中，不会删除；AI 平时不再重读整段内容，需要时从记忆宫殿召回。</div>
                     <div style={{ marginTop: 4 }}><b style={{ color: '#7c3aed' }}>水位线后（较新的一侧）</b>：聊天暂时保留为原文，包括正在等待整理的内容，以及 AI 每次直接读取的最近原文。</div>
-                    <div style={{ marginTop: 4 }}>等待区攒够设定条数后，较早的约 85% 会被向量化并移到水位线前，留下约 15% 衔接下一次整理。</div>
+                    <div style={{ marginTop: 4 }}>等待区达到设定条数后，整批消息都会用于提取记忆。保存成功后，从该批末尾的下一条继续整理。</div>
                     <div style={{ marginTop: 6, padding: '7px 8px', borderRadius: 9, background: '#faf5ff', color: '#6d28d9' }}>
-                        例如 50 / 20：AI 每次直接读最近 50 条；在这 50 条之外又攒够 20 条等待内容时，约 17 条会被向量化、进入水位线前，约 3 条留下衔接。一问一答通常约 2 条消息。
+                        例如 50 / 20：AI 每次直接读取最近 50 条；在这 50 条之外积累满 20 条等待内容时，约 17 条会被向量化并进入水位线前，约 3 条保留用于衔接。一问一答通常约 2 条消息。
                     </div>
                     <div style={{ marginTop: 7, padding: '7px 8px', borderRadius: 9, background: '#fff1f7', color: '#9d174d' }}>
-                        <b>见面、剧情里的内容也会被整理吗？会。</b><br />
-                        私聊、见面、通话、剧情、主动消息、小屋、彼方，只要其中有可读内容并进入这个角色的上下文时间线，就都会排进这里，之后跨过同一条水位线进入记忆宫殿。不是只有私聊会整理，也不是每个入口各算一条线。
+                        <b>见面、剧情中的内容同样会被整理。</b><br />
+                        私聊、见面、通话、剧情、主动消息、小屋、彼方中，凡有可读内容并进入该角色上下文时间线的，都会排入此处，之后跨过同一条水位线进入记忆宫殿。所有入口共用一条水位线。
                     </div>
                 </div>
             )}
@@ -609,10 +732,10 @@ const MemoryWaterlineEditor: React.FC<{
                                         boxShadow: active ? '0 2px 8px rgba(219,39,119,0.1)' : 'none',
                                     }}
                                 >
-                                    <span style={{ display: 'block', fontSize: 10, fontWeight: 800 }}>{WATERLINE_PRESET_COPY[preset].label}</span>
-                                    <span style={{ display: 'block', marginTop: 2, fontSize: 9, opacity: 0.72 }}>
+                                    <span style={{ display: 'block', fontSize: 12, fontWeight: 800 }}>{WATERLINE_PRESET_COPY[preset].label}</span>
+                                    <span style={{ display: 'block', marginTop: 2, fontSize: 11 }}>
                                         {presetNumbers
-                                            ? `最近 ${presetNumbers.hotZoneSize} · 攒 ${presetNumbers.bufferThreshold}`
+                                            ? `最近 ${presetNumbers.hotZoneSize} · 每满 ${presetNumbers.bufferThreshold}`
                                             : WATERLINE_PRESET_COPY[preset].short}
                                     </span>
                                 </button>
@@ -620,14 +743,14 @@ const MemoryWaterlineEditor: React.FC<{
                         })}
                     </div>
 
-                    <div style={{ marginTop: 8, padding: '8px 9px', borderRadius: 10, background: 'rgba(255,255,255,0.68)', fontSize: 9.5, lineHeight: 1.5, color: '#7c3aed' }}>
+                    <div style={{ marginTop: 8, padding: '8px 9px', borderRadius: 10, background: 'rgba(255,255,255,0.68)', fontSize: 12, lineHeight: 1.5, color: '#7c3aed' }}>
                         {WATERLINE_PRESET_COPY[resolved.preset].description}
                     </div>
 
                     {resolved.preset === 'custom' && (
                         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr auto', gap: 6, alignItems: 'end', marginTop: 8 }}>
                             <label style={{ minWidth: 0 }}>
-                                <span style={{ display: 'block', fontSize: 9, color: '#9ca3af', marginBottom: 3 }}>AI 直接读最近原文（20–500）</span>
+                                <span style={{ display: 'block', fontSize: 11, color: '#6b7280', marginBottom: 3 }}>AI 直接读取的原文条数<span style={{ whiteSpace: 'nowrap' }}>（20–500）</span></span>
                                 <input
                                     type="number"
                                     min={MIN_MEMORY_HOT_ZONE_SIZE}
@@ -635,11 +758,11 @@ const MemoryWaterlineEditor: React.FC<{
                                     step={10}
                                     value={hotDraft}
                                     onChange={e => setHotDraft(e.target.value)}
-                                    style={{ width: '100%', minWidth: 0, border: '1px solid #e9d5ff', borderRadius: 9, padding: '7px 6px', fontSize: 11, color: '#581c87', background: '#fff' }}
+                                    style={{ width: '100%', minWidth: 0, border: '1px solid #e9d5ff', borderRadius: 9, padding: '7px 6px', fontSize: 12, color: '#581c87', background: '#fff' }}
                                 />
                             </label>
                             <label style={{ minWidth: 0 }}>
-                                <span style={{ display: 'block', fontSize: 9, color: '#9ca3af', marginBottom: 3 }}>攒够多少条开始整理（10–200）</span>
+                                <span style={{ display: 'block', fontSize: 11, color: '#6b7280', marginBottom: 3 }}>开始整理的条数<span style={{ whiteSpace: 'nowrap' }}>（10–200）</span></span>
                                 <input
                                     type="number"
                                     min={MIN_MEMORY_BUFFER_THRESHOLD}
@@ -647,21 +770,21 @@ const MemoryWaterlineEditor: React.FC<{
                                     step={10}
                                     value={bufferDraft}
                                     onChange={e => setBufferDraft(e.target.value)}
-                                    style={{ width: '100%', minWidth: 0, border: '1px solid #e9d5ff', borderRadius: 9, padding: '7px 6px', fontSize: 11, color: '#581c87', background: '#fff' }}
+                                    style={{ width: '100%', minWidth: 0, border: '1px solid #e9d5ff', borderRadius: 9, padding: '7px 6px', fontSize: 12, color: '#581c87', background: '#fff' }}
                                 />
                             </label>
                             <button
                                 type="button"
                                 disabled={disabled}
                                 onClick={saveCustom}
-                                style={{ border: 0, borderRadius: 9, padding: '8px 9px', background: '#7c3aed', color: '#fff', fontSize: 10, fontWeight: 800, cursor: disabled ? 'wait' : 'pointer' }}
+                                style={{ border: 0, borderRadius: 9, padding: '8px 9px', background: '#7c3aed', color: '#fff', fontSize: 12, fontWeight: 800, cursor: disabled ? 'wait' : 'pointer' }}
                             >
                                 保存
                             </button>
                         </div>
                     )}
 
-                    <div style={{ marginTop: 8, fontSize: 9, lineHeight: 1.45, color: '#9ca3af' }}>
+                    <div style={{ marginTop: 8, fontSize: 12, lineHeight: 1.45, color: '#6b7280' }}>
                         调快后会在下一次达到阈值时整理，成功前不会隐藏原文；调慢不会倒退水位或重复记忆，原文窗口会随新对话逐渐变长。
                     </div>
                 </div>
@@ -675,10 +798,54 @@ const MemoryWaterlineEditor: React.FC<{
 export default function MemoryPalaceApp() {
     const guideStep = useFirstUseGuideStep();
     const { activeCharacterId, characters, updateCharacter, setActiveCharacterId, closeApp, apiPresets, userProfile, memoryPalaceConfig, updateMemoryPalaceConfig, remoteVectorConfig, updateRemoteVectorConfig, addToast, apiConfig, characterGroups, groups, realtimeConfig } = useOS();
+    const { requestConfirm, confirmDialog } = useConfirmDialog({ portal: true });
     const char = characters.find(c => c.id === activeCharacterId);
     const [selectGroupId, setSelectGroupId] = useState(GROUP_FILTER_ALL); // 选角色页的分组筛选
 
     const [view, setView] = useState<'picker' | 'palace' | 'pixelHome' | 'room' | 'memory' | 'settings' | 'globalSettings' | 'all' | 'boxes'>(() => guideStep === 1 ? 'globalSettings' : 'picker');
+
+    // ─── 生成状态：按角色记在模块里，离开页面再回来仍可见、可停 ───
+    useRunInputs();
+    const refreshStats = () => { void loadStats(); };
+    const digestRun = useGeneration(memoryRunKey.digest(char?.id || ''), {
+        onSettled: () => {
+            refreshStats();
+            // 消化日志面板开着的话，刷新出刚落的这条报告
+            if (char && digestReports !== null) {
+                void DigestReportDB.getByCharId(char.id).then(setDigestReports, error => console.warn('[记忆宫殿] 消化日志刷新失败', error));
+            }
+        },
+    });
+    const platesRun = useGeneration(memoryRunKey.plates(char?.id || ''));
+    const migrateRun = useGeneration(memoryRunKey.migrate(char?.id || ''), { onSettled: refreshStats });
+    const rangeRun = useGeneration(memoryRunKey.chatRange(char?.id || ''), { onSettled: refreshStats });
+    const externalRun = useGeneration(memoryRunKey.externalImport(char?.id || ''), {
+        onSettled: refreshStats,
+    });
+    // 没导入成功的原文跟着角色留着，回来能直接重试；写入成功时这份会清掉，输入框跟着清空
+    // （入库后才点停止的也算写入成功，留着会被再导入一遍）
+    const pendingImport = recallRunInput<string>(memoryRunKey.externalImport(char?.id || ''));
+    const shownImport = useRef(pendingImport);
+    useEffect(() => {
+        const previous = shownImport.current;
+        shownImport.current = pendingImport;
+        if (pendingImport) setExternalMemoryText(pendingImport);
+        else if (previous) setExternalMemoryText(text => text.trim() === previous ? '' : text);
+    }, [char?.id, pendingImport]);
+    /** 成功结果和「请先配置」这类说明，同样按状态键留着，写在各自的按钮上方 */
+    const setNote = (key: string, text: string | null) => { rememberRunInput(`${key}:note`, text ?? undefined); };
+    const retryRange = () => void runRangeSummary(recallRunInput(memoryRunKey.chatRange(char?.id || '')));
+    // 停止后还要把已迁移的记忆建好关联才算收尾，这期间不能开新一轮，否则旧的会把过时的剩余批次写回来
+    const migrationWrapping = !migrateRun.running && !!recallRunInput(`${memoryRunKey.migrate(char?.id || '')}:active`);
+    const migrationRest = recallRunInput<string[]>(`${memoryRunKey.migrate(char?.id || '')}:rest`);
+    const renderRun = (run: Generation, key: string, onRetry: () => void, className = 'mb-2') => {
+        const text = recallRunInput<string>(`${key}:note`);
+        const tone = text?.startsWith('[ok]') ? '#16a34a' : text?.startsWith('[err]') ? '#dc2626' : text?.startsWith('[warn]') ? '#d97706' : '#6b7280';
+        return <>
+            {text && !run.running && <div className={className} style={{ fontSize: 12, color: tone }}><StatusMessage msg={text} /></div>}
+            <GenerationStatus layout="inline" className={className} generation={run} onRetry={onRetry} />
+        </>;
+    };
     useEffect(() => {
         const reveal = () => {
             if (guideStep === 1) setView('globalSettings');
@@ -716,12 +883,8 @@ export default function MemoryPalaceApp() {
     const [boxNameDraft, setBoxNameDraft] = useState('');
     const [boxTagsDraft, setBoxTagsDraft] = useState('');
     const [savingBox, setSavingBox] = useState(false);
-    const [regeneratingBoxId, setRegeneratingBoxId] = useState<string | null>(null);
 
     // 迁移状态
-    const [migrating, setMigrating] = useState(false);
-    const [migrationProgress, setMigrationProgress] = useState<MigrationProgress | null>(null);
-    const [migrationResult, setMigrationResult] = useState<string | null>(null);
 
     // 月份选择（导入旧记忆）
     const [availableMonths, setAvailableMonths] = useState<string[]>([]);
@@ -734,15 +897,13 @@ export default function MemoryPalaceApp() {
     const [rangeModalOpen, setRangeModalOpen] = useState(false);
     const [rangeMessages, setRangeMessages] = useState<Message[]>([]);
     const [rangeLoading, setRangeLoading] = useState(false);
+    const [rangeFailed, setRangeFailed] = useState(false);
     const [rangeQuery, setRangeQuery] = useState('');
     const [rangePage, setRangePage] = useState(0); // 当前页（0 起）
     const [rangeStartId, setRangeStartId] = useState<number | null>(null);
     const [rangeEndId, setRangeEndId] = useState<number | null>(null);
     // 点一条消息先进入"待确认"，弹出[设为起点/设为终点]，避免误触
     const [rangePendingId, setRangePendingId] = useState<number | null>(null);
-    const [rangeRunning, setRangeRunning] = useState(false);
-    const [rangeProgress, setRangeProgress] = useState('');
-    const [rangeResult, setRangeResult] = useState<string | null>(null);
     const [rangeCursor, setRangeCursor] = useState<{ beforeId?: number; afterId?: number }>({});
     const [rangeHasOlder, setRangeHasOlder] = useState(false);
     const [rangeHasNewer, setRangeHasNewer] = useState(false);
@@ -750,6 +911,7 @@ export default function MemoryPalaceApp() {
         if (!rangeModalOpen || !char) { setRangeMessages([]); return; }
         const controller = new AbortController();
         setRangeLoading(true);
+        setRangeFailed(false);
         setRangePendingId(null);
         const timer = setTimeout(() => {
             void loadRangeMessagePage(char.id, { ...rangeCursor, query: rangeQuery, limit: RANGE_PAGE_SIZE, signal: controller.signal })
@@ -760,7 +922,9 @@ export default function MemoryPalaceApp() {
                     setRangeHasNewer(rangeCursor.beforeId !== undefined || (rangeCursor.afterId !== undefined && result.hasMore));
                 }).catch(error => {
                     if (controller.signal.aborted) return;
+                    console.warn('[MemoryPalace] 手动总结选范围时读取聊天记录失败', error);
                     setRangeMessages([]);
+                    setRangeFailed(true);
                     setRangeHasOlder(false);
                     setRangeHasNewer(false);
                     addToast('加载聊天记录失败：' + (error?.message || error), 'error');
@@ -769,59 +933,78 @@ export default function MemoryPalaceApp() {
         return () => { clearTimeout(timer); controller.abort(); };
     }, [rangeModalOpen, char?.id, rangeCursor, rangeQuery]);
     // 完成后的结果弹窗（逐条列出新增记忆，和水位线总结一致）
-    const [rangeResultData, setRangeResultData] = useState<import('../utils/memoryPalace/pipeline').RangeProcessResult | null>(null);
+    const [rangeResultData, setRangeResultData] = useState<RangeProcessResult | null>(null);
 
-    // 全部记忆视图
+    // 全部记忆视图与列表滚动位置保持
     const [allNodes, setAllNodes] = useState<MemoryNode[]>([]);
     const [allSortBy, setAllSortBy] = useState<'time' | 'importance'>('time');
     const [allSortDir, setAllSortDir] = useState<'desc' | 'asc'>('desc');
-    const [prevView, setPrevView] = useState<'room' | 'all' | 'boxes'>('room');
+    type MemoryListOriginView = 'palace' | 'room' | 'all' | 'boxes';
+    const [prevView, setPrevView] = useState<MemoryListOriginView>('room');
+    const listScrollRef = useRef<HTMLDivElement | null>(null);
+    const scrollPositionsRef = useRef<Record<MemoryListOriginView, number>>({
+        palace: 0,
+        room: 0,
+        all: 0,
+        boxes: 0,
+    });
+    useEffect(() => {
+        scrollPositionsRef.current = { palace: 0, room: 0, all: 0, boxes: 0 };
+    }, [char?.id]);
+    // 列表与详情通过条件分支切换，进入详情会卸载列表 DOM；
+    // 在绘制前恢复来源列表的 scrollTop，返回时停在刚才查看的位置。
+    useLayoutEffect(() => {
+        if (view === 'palace' || view === 'room' || view === 'all' || view === 'boxes') {
+            const el = listScrollRef.current;
+            if (el) {
+                el.scrollTop = scrollPositionsRef.current[view] || 0;
+            }
+        }
+    }, [view, selectedRoom]);
 
-    // 认知消化状态
-    const [digesting, setDigesting] = useState(false);
-    const [digestResult, setDigestResult] = useState<string | null>(null);
     // 消化日志：null=未打开；[]=打开但没有记录
     const [digestReports, setDigestReports] = useState<DigestReport[] | null>(null);
     const [expandedReportId, setExpandedReportId] = useState<string | null>(null);
     useEffect(() => { setDigestReports(null); setExpandedReportId(null); }, [char?.id]);
     // 门牌历史回填（老用户把积压立牌）
-    const [bootstrapping, setBootstrapping] = useState(false);
-    const [bootstrapStatus, setBootstrapStatus] = useState<string | null>(null);
 
     const handleBootstrapPlates = async () => {
-        if (!char || bootstrapping) return;
-        const lightApi = memoryPalaceConfig.lightLLM;
-        if (!lightApi?.baseUrl) {
-            setBootstrapStatus('[err]请先在设置中配置副 API');
+        if (!char || platesRun.running) return;
+        const lightApi = resolveMemoryPalaceLlm(memoryPalaceConfig.lightLLM, apiConfig);
+        const key = memoryRunKey.plates(char.id);
+        if (!hasRunnableMemoryPalaceLlm(lightApi)) {
+            setNote(key, '[err]请先在设置中配置主 API 或在记忆宫殿设置中配置副 API');
             return;
         }
-        setBootstrapping(true);
-        setBootstrapStatus(null);
+        setNote(key, null);
         trackEvent('整理历史记忆到门牌');
-        try {
+        await platesRun.run('正在读取历史记忆', async gen => {
             // 每按一次只清一小段（断点续传）：上千条记忆的用户不会被一长串批次吓到，
             // 也随时可以停——进度存在本地，下次按继续
             const MANUAL_BATCHES_PER_PRESS = 5;
-            const result = await bootstrapPlatesFromHistory(char.id, char.name, userProfile?.name, lightApi, {
-                startBatch: getBootstrapResume(char.id),
+            const result = await bootstrapPlatesFromHistory(char.id, char.name, userProfile?.name, { ...lightApi, signal: gen.signal }, {
+                ...getBootstrapResume(char.id),
                 maxBatches: MANUAL_BATCHES_PER_PRESS,
-                onProgress: (done, total) => setBootstrapStatus(`正在整理第 ${done}/${total} 批历史记忆…（请留在本页）`),
+                onProgress: (batch, total) => gen.progress(`正在整理第 ${batch} 批历史记忆，共 ${total} 批`),
             });
-            if (result.totalLines === 0) {
-                setBootstrapStatus('记忆宫殿里还没有可立牌的历史');
-            } else if (result.complete) {
+            // 停在半路也要记进度，已整理的批次不再重来
+            if (result.complete) {
                 markPlateBootstrapDone(char.id);
                 clearBootstrapResume(char.id);
-                setBootstrapStatus(`[ok]历史全部整理完（共 ${result.neededBatches} 批），更新 ${result.updated.length} 块门牌——去神经链接「门牌」页看看`);
-            } else {
-                setBootstrapResume(char.id, result.nextBatch);
-                setBootstrapStatus(`[ok]本次整理了 ${result.batches} 批（总进度 ${result.nextBatch}/${result.neededBatches}），更新 ${result.updated.length} 块门牌。再按一次继续`);
+            } else if (result.totalLines > 0) {
+                setBootstrapResume(char.id, result.nextBatch, result.failedBatches);
             }
-        } catch (err: any) {
-            setBootstrapStatus(`[err]整理失败：${err?.message || err}（可再按一次重试，已整理的部分不会重复计入）`);
-        } finally {
-            setBootstrapping(false);
-        }
+            const progress = `总进度 ${result.nextBatch - result.failedBatches.length}/${result.neededBatches}`;
+            if (result.failures.length > 0) {
+                throw partialFailure({ done: result.batches, failed: result.failures.length, unit: '批', error: result.failures[0].cause });
+            }
+            if (gen.signal.aborted && result.batches === 0) return;
+            setNote(key, result.totalLines === 0
+                ? '记忆宫殿中暂无可整理到门牌的历史记忆'
+                : result.complete
+                    ? `[ok]历史记忆已全部整理（共 ${result.neededBatches} 批），更新 ${result.updated.length} 块门牌，可前往神经链接「门牌」页查看`
+                    : `[ok]本次整理了 ${result.batches} 批（${progress}），更新 ${result.updated.length} 块门牌。再次点击可继续`);
+        });
     };
 
 
@@ -841,9 +1024,6 @@ export default function MemoryPalaceApp() {
     const importInputRef = React.useRef<HTMLInputElement>(null);
     // 从其它应用搬来的原始文本：同一次清洗结果双写向量宫殿与神经链接角色档案。
     const [externalMemoryText, setExternalMemoryText] = useState('');
-    const [externalImporting, setExternalImporting] = useState(false);
-    const [externalImportProgress, setExternalImportProgress] = useState('');
-    const [externalImportResult, setExternalImportResult] = useState<string | null>(null);
     const externalLengthInfo = useMemo(
         () => getExternalMemoryLengthInfo(externalMemoryText),
         [externalMemoryText],
@@ -855,19 +1035,16 @@ export default function MemoryPalaceApp() {
     const [loadingLinks, setLoadingLinks] = useState(false);
     const [showLinkSearch, setShowLinkSearch] = useState(false);
     const [linkSearchQuery, setLinkSearchQuery] = useState('');
-    const [linkSearchResults, setLinkSearchResults] = useState<MemoryNode[]>([]);
+    const linkSearch = useMemorySearch(char?.id, linkSearchQuery);
 
     // 全局搜索状态
     const [globalSearchQuery, setGlobalSearchQuery] = useState('');
-    const [globalSearchResults, setGlobalSearchResults] = useState<MemoryNode[]>([]);
-    const globalSearchTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+    const { results: globalSearchResults, setResults: setGlobalSearchResults, status: globalSearchStatus } = useMemorySearch(char?.id, globalSearchQuery);
 
     // 全自动记忆（自动归档）catch-up 状态：按角色 id 分别记录
-    const [autoArchiveSyncingId, setAutoArchiveSyncingId] = useState<string | null>(null);
-    const [autoArchiveSyncProgress, setAutoArchiveSyncProgress] = useState('');
     const [waterlineEditorCharId, setWaterlineEditorCharId] = useState<string | null>(null);
 
-    // 全自动记忆追平确认弹窗（替代原生 confirm）
+    // 全自动记忆的历史消息同步确认弹窗（替代原生 confirm）
     const [autoArchiveConfirm, setAutoArchiveConfirm] = useState<{
         charId: string;
         charName: string;
@@ -884,24 +1061,33 @@ export default function MemoryPalaceApp() {
     const [editMood, setEditMood] = useState('');
     const [editRoom, setEditRoom] = useState<MemoryRoom>('living_room');
     const [editTags, setEditTags] = useState('');
+    const [editDateDraft, setEditDateDraft] = useState<PartialDateDraft>(EMPTY_PARTIAL_DATE_DRAFT);
     const [saving, setSaving] = useState(false);
 
-    // Embedding 配置本地状态（从全局配置初始化）
+    // 列表选择与批量改日期状态
+    const [batchDateOpen, setBatchDateOpen] = useState(false);
+    const [batchDateDraft, setBatchDateDraft] = useState<PartialDateDraft>(EMPTY_PARTIAL_DATE_DRAFT);
+    const [updatingDates, setUpdatingDates] = useState(false);
+    const resetSelectionState = useCallback((nextSelectMode = false) => {
+        setSelectMode(nextSelectMode);
+        setSelectedIds(new Set());
+        setBatchDateOpen(false);
+        setBatchDateDraft(EMPTY_PARTIAL_DATE_DRAFT);
+    }, []);
+    useEffect(() => {
+        resetSelectionState(false);
+    }, [char?.id, resetSelectionState]);
+
+    // Embedding 配置本地状态（从全局配置初始化，仅监听自身字段并在非编辑态同步）
     const [embUrl, setEmbUrl] = useState(memoryPalaceConfig.embedding.baseUrl || 'https://api.siliconflow.cn/v1');
     const [embKey, setEmbKey] = useState(memoryPalaceConfig.embedding.apiKey || '');
     const [embModel, setEmbModel] = useState(memoryPalaceConfig.embedding.model || 'BAAI/bge-m3');
     const [embDimensions, setEmbDimensions] = useState(memoryPalaceConfig.embedding.dimensions || 1024);
-    const [configSaved, setConfigSaved] = useState(false);
+    const [embAutoSaveHint, setEmbAutoSaveHint] = useState('');
     const [testingEmb, setTestingEmb] = useState(false);
     const [testResult, setTestResult] = useState<string | null>(null);
-
-    // 副 API 配置（全局配置）
-    const [lightUrl, setLightUrl] = useState(memoryPalaceConfig.lightLLM.baseUrl || '');
-    const [lightKey, setLightKey] = useState(memoryPalaceConfig.lightLLM.apiKey || '');
-    const [lightModel, setLightModel] = useState(memoryPalaceConfig.lightLLM.model || '');
-    const [lightSaved, setLightSaved] = useState(false);
-    const [testingLight, setTestingLight] = useState(false);
-    const [lightTestResult, setLightTestResult] = useState<string | null>(null);
+    const embDirtyRef = useRef(false);
+    const embSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
     // Rerank 配置（全局；cross-encoder 二次排序，独立于主召回的可选增强通道）
     const [rrEnabled, setRrEnabled] = useState(!!memoryPalaceConfig.rerank?.enabled);
@@ -909,56 +1095,98 @@ export default function MemoryPalaceApp() {
     const [rrKey, setRrKey] = useState(memoryPalaceConfig.rerank?.apiKey || '');
     const [rrModel, setRrModel] = useState(memoryPalaceConfig.rerank?.model || 'BAAI/bge-reranker-v2-m3');
     const [rrTopN, setRrTopN] = useState(memoryPalaceConfig.rerank?.topN || 5);
-    const [rrSaved, setRrSaved] = useState(false);
+    const [rrAutoSaveHint, setRrAutoSaveHint] = useState('');
     const [rrTesting, setRrTesting] = useState(false);
     const [rrTestResult, setRrTestResult] = useState<string | null>(null);
+    const rrDirtyRef = useRef(false);
+    const rrSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
     // 远程向量存储配置
     const [rvUrl, setRvUrl] = useState(remoteVectorConfig.supabaseUrl);
     const [rvKey, setRvKey] = useState(remoteVectorConfig.supabaseAnonKey);
+    const [rvAutoSaveHint, setRvAutoSaveHint] = useState('');
     const [rvTestResult, setRvTestResult] = useState('');
     const [rvTesting, setRvTesting] = useState(false);
-    const [rvSyncing, setRvSyncing] = useState(false);
+    const rvDirtyRef = useRef(false);
+    const rvSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const rvSync = React.useSyncExternalStore(subscribeVectorSync, () => getVectorSyncProgress(remoteVectorConfig));
+    const rvSyncing = !!rvSync?.running;
+    const rvTestAttempt = useRef(0);
+    const rvCredentialsSaved = normalizeApiBaseUrl(rvUrl) === normalizeApiBaseUrl(remoteVectorConfig.supabaseUrl)
+        && normalizeApiCredential(rvKey) === normalizeApiCredential(remoteVectorConfig.supabaseAnonKey);
     const [showInitSQL, setShowInitSQL] = useState(false);
 
-    // 全局配置变更时同步到本地状态
+    // 拆分跨卡片同步：各自只监听对应子字段，且处于编辑态时绝不覆盖正在输入的草稿
     useEffect(() => {
+        if (embDirtyRef.current) return;
         setEmbUrl(memoryPalaceConfig.embedding.baseUrl || 'https://api.siliconflow.cn/v1');
         setEmbKey(memoryPalaceConfig.embedding.apiKey || '');
         setEmbModel(memoryPalaceConfig.embedding.model || 'BAAI/bge-m3');
         setEmbDimensions(memoryPalaceConfig.embedding.dimensions || 1024);
-        setLightUrl(memoryPalaceConfig.lightLLM.baseUrl || '');
-        setLightKey(memoryPalaceConfig.lightLLM.apiKey || '');
-        setLightModel(memoryPalaceConfig.lightLLM.model || '');
+    }, [
+        memoryPalaceConfig.embedding.baseUrl,
+        memoryPalaceConfig.embedding.apiKey,
+        memoryPalaceConfig.embedding.model,
+        memoryPalaceConfig.embedding.dimensions,
+    ]);
+
+    useEffect(() => {
+        if (rrDirtyRef.current) return;
         setRrEnabled(!!memoryPalaceConfig.rerank?.enabled);
         setRrUrl(memoryPalaceConfig.rerank?.baseUrl || '');
         setRrKey(memoryPalaceConfig.rerank?.apiKey || '');
         setRrModel(memoryPalaceConfig.rerank?.model || 'BAAI/bge-reranker-v2-m3');
         setRrTopN(memoryPalaceConfig.rerank?.topN || 5);
-    }, [memoryPalaceConfig]);
+    }, [
+        memoryPalaceConfig.rerank?.enabled,
+        memoryPalaceConfig.rerank?.baseUrl,
+        memoryPalaceConfig.rerank?.apiKey,
+        memoryPalaceConfig.rerank?.model,
+        memoryPalaceConfig.rerank?.topN,
+    ]);
 
-    // 远程向量配置变更时同步到本地状态
     useEffect(() => {
+        if (rvDirtyRef.current) return;
         setRvUrl(remoteVectorConfig.supabaseUrl);
         setRvKey(remoteVectorConfig.supabaseAnonKey);
     }, [remoteVectorConfig.supabaseUrl, remoteVectorConfig.supabaseAnonKey]);
 
-    // 人格风格 + 反刍倾向 检测
-    const [detectingPersonality, setDetectingPersonality] = useState(false);
-    const [pendingPersonality, setPendingPersonality] = useState<{ style: string; ruminationTendency: number; reasoning: string } | null>(null);
-    // pendingPersonality 绑定到产生它的角色 id，防止切角色后把旧结果应用到新角色
-    const [pendingPersonalityCharId, setPendingPersonalityCharId] = useState<string | null>(null);
-    // 抽出原始字段作为 useEffect 依赖，避免 memoryPalaceConfig 对象新引用触发重跑
-    const lightLLMBaseUrl = memoryPalaceConfig.lightLLM?.baseUrl || '';
-    const lightLLMApiKey = memoryPalaceConfig.lightLLM?.apiKey || '';
+    useEffect(() => () => {
+        if (embSaveTimerRef.current) clearTimeout(embSaveTimerRef.current);
+        if (rrSaveTimerRef.current) clearTimeout(rrSaveTimerRef.current);
+        if (rvSaveTimerRef.current) clearTimeout(rvSaveTimerRef.current);
+    }, []);
 
-    // 切换角色时清掉上一个角色遗留的待确认结果
-    useEffect(() => {
-        if (pendingPersonalityCharId && pendingPersonalityCharId !== char?.id) {
-            setPendingPersonality(null);
-            setPendingPersonalityCharId(null);
-        }
-    }, [char?.id, pendingPersonalityCharId]);
+    // 人格风格 + 反刍倾向 检测
+    // 结果要等用户确认，跟状态键一起留在模块里：等待期间离开页面，回来仍能确认
+    const personalityKey = memoryRunKey.personality(char?.id || '');
+    const personalityRun = useGeneration(personalityKey);
+    const pendingPersonality = recallRunInput<{ style: PersonalityStyle; ruminationTendency: number; reasoning: string }>(personalityKey);
+    const clearPendingPersonality = () => { rememberRunInput(personalityKey, undefined); };
+    const detectPersonality = (target: CharacterProfile) => {
+        const key = memoryRunKey.personality(target.id);
+        const llm = resolveMemoryPalaceLlm(memoryPalaceConfig.lightLLM, apiConfig);
+        const persona = [target.systemPrompt || '', target.worldview || ''].filter(Boolean).join('\n');
+        return runGeneration(key, '正在分析性格特征', async gen => {
+            try {
+                const result = await detectPersonalityStyle(target.id, target.name, persona, { ...llm, signal: gen.signal });
+                gen.commit();
+                rememberRunInput(key, result);
+            } catch (error) {
+                // 失败或停止后不再自动检测，避免每次进来都调一次模型；设置里可手动评估
+                localStorage.setItem(`mp_personality_tried_${target.id}`, '1');
+                throw error;
+            }
+        });
+    };
+    // 统一解析宫殿副 API（留空时自动回退主 API，绑定预设时实时取最新快照）
+    const resolvedPalaceLlm = useMemo(
+        () => resolveMemoryPalaceLlm(memoryPalaceConfig?.lightLLM, apiConfig),
+        [memoryPalaceConfig?.lightLLM, apiConfig, apiPresets],
+    );
+    const resolvedPalaceLlmUrl = resolvedPalaceLlm.baseUrl?.trim() || '';
+    const resolvedPalaceLlmKey = resolvedPalaceLlm.apiKey || '';
+    const resolvedPalaceLlmModel = resolvedPalaceLlm.model?.trim() || '';
 
     useEffect(() => {
         if (!char || (char as any).personalityStyle) return;
@@ -968,67 +1196,27 @@ export default function MemoryPalaceApp() {
         // 已经尝试过或已确认过，不再重复检测（避免 LLM 偶发重置人格）
         const skipKey = `mp_personality_tried_${char.id}`;
         if (localStorage.getItem(skipKey)) return;
-        if (!lightLLMBaseUrl || !lightLLMApiKey) return;
+        if (!resolvedPalaceLlmUrl || !resolvedPalaceLlmModel) return;
 
-        // 切换角色时，丢弃旧角色尚未返回的检测结果，避免把 A 的人格应用到 B
-        let cancelled = false;
-        const detectingCharId = char.id;
+        if (pendingPersonality || personalityRun.failure) return;
+        void detectPersonality(char);
+        // 依赖用原始字符串字段，避免配置对象每次新引用都重跑
+    }, [char?.id, (char as any)?.personalityStyle, view, resolvedPalaceLlmUrl, resolvedPalaceLlmKey, resolvedPalaceLlmModel]);
 
-        setDetectingPersonality(true);
-        const persona = [char.systemPrompt || '', char.worldview || ''].filter(Boolean).join('\n');
-        detectPersonalityStyle(detectingCharId, char.name, persona, memoryPalaceConfig.lightLLM)
-            .then(result => {
-                if (cancelled) return;
-                setPendingPersonality(result);
-                setPendingPersonalityCharId(detectingCharId);
-            })
-            .catch(e => {
-                if (cancelled) return;
-                console.warn('🎭 性格检测失败:', e.message);
-                // 标记已尝试，避免重复弹窗；用户可在设置里手动调整
-                localStorage.setItem(skipKey, '1');
-            })
-            .finally(() => {
-                if (!cancelled) setDetectingPersonality(false);
-            });
-
-        return () => { cancelled = true; };
-        // 依赖用原始字符串字段，避免 memoryPalaceConfig 对象每次新引用都重跑
-    }, [char?.id, (char as any)?.personalityStyle, view, lightLLMBaseUrl, lightLLMApiKey]);
-
-    // 手动触发 AI 评估（认知参数设置区的按钮）。和自动检测共用 detecting/pending
-    // 两个状态，所以结果同样走"分析中 → 确认"两屏流程。副 API 没配时退回主
-    // apiConfig —— 跟 useChatAI 里 mpLLM 的 fallback 策略一致。
+    // 手动触发 AI 评估（认知参数设置区的按钮）。和自动检测共用一个状态键，
+    // 所以结果同样走"分析中 → 确认"两屏流程。副 API 没配时退回主 API。
     const manualDetectPersonality = () => {
-        if (!char || detectingPersonality) return;
-        const llm = (lightLLMBaseUrl && lightLLMApiKey)
-            ? memoryPalaceConfig.lightLLM
-            : (apiConfig?.baseUrl && apiConfig?.apiKey
-                ? { baseUrl: apiConfig.baseUrl, apiKey: apiConfig.apiKey, model: apiConfig.model }
-                : null);
-        if (!llm) {
-            addToast('请先配置副 API（记忆宫殿全局设置）或主 API', 'error');
+        if (!char || personalityRun.running) return;
+        if (!hasRunnableMemoryPalaceLlm(resolveMemoryPalaceLlm(memoryPalaceConfig.lightLLM, apiConfig))) {
+            addToast('请先在设置中配置主 API 或在记忆宫殿设置中配置副 API', 'error');
             return;
         }
-        const detectingCharId = char.id;
-        const persona = [char.systemPrompt || '', char.worldview || ''].filter(Boolean).join('\n');
-        setDetectingPersonality(true);
         trackEvent('评估角色认知参数');
-        detectPersonalityStyle(detectingCharId, char.name, persona, llm)
-            .then(result => {
-                setPendingPersonality(result);
-                setPendingPersonalityCharId(detectingCharId);
-            })
-            .catch(e => {
-                console.warn('🎭 手动性格评估失败:', e?.message || e);
-                addToast(`评估失败：${e?.message || e}`, 'error');
-            })
-            .finally(() => setDetectingPersonality(false));
+        void detectPersonality(char);
     };
 
     // 判断是否已配置（使用全局配置）
     const hasEmbeddingConfig = !!(memoryPalaceConfig.embedding.baseUrl && memoryPalaceConfig.embedding.apiKey);
-    const hasLightApi = !!(memoryPalaceConfig.lightLLM.baseUrl && memoryPalaceConfig.lightLLM.apiKey);
 
     // 加载数据
     const loadStats = useCallback(async () => {
@@ -1126,7 +1314,13 @@ export default function MemoryPalaceApp() {
 
     const handleDeleteAnticipation = async () => {
         if (!editingAnticipation) return;
-        if (!window.confirm('确定删除这条窗台期盼吗？删除后不会自动恢复。')) return;
+        const confirmed = await requestConfirm({
+            title: '删除窗台期盼？',
+            message: '确定删除此窗台期盼吗？删除后不会自动恢复。',
+            confirmText: '删除',
+            variant: 'danger',
+        });
+        if (!confirmed) return;
         setSavingAnticipation(true);
         try {
             await AnticipationDB.delete(editingAnticipation.id);
@@ -1155,6 +1349,8 @@ export default function MemoryPalaceApp() {
     const openAllMemories = async () => {
         if (!char) return;
         const nodes = await MemoryNodeDB.getByCharId(char.id);
+        scrollPositionsRef.current.all = 0;
+        resetSelectionState(false);
         setAllNodes(nodes);
         setView('all');
     };
@@ -1164,6 +1360,7 @@ export default function MemoryPalaceApp() {
         trackEvent('打开事件盒列表');
         const boxes = await EventBoxDB.getByCharId(char.id);
         boxes.sort((a, b) => b.updatedAt - a.updatedAt);
+        scrollPositionsRef.current.boxes = 0;
         setAllBoxes(boxes);
         setExpandedBoxId(null);
         setBoxMembers({});
@@ -1198,7 +1395,7 @@ export default function MemoryPalaceApp() {
             setAllBoxes(boxes);
             loadStats();
         } catch (e: any) {
-            alert(`复活失败：${e?.message || e}`);
+            addToast(`恢复失败：${e?.message || e}`, 'error');
         }
     };
 
@@ -1230,7 +1427,7 @@ export default function MemoryPalaceApp() {
             setAllBoxes(boxes);
             cancelEditBoxMeta();
         } catch (e: any) {
-            alert(`保存失败：${e?.message || e}`);
+            addToast(`保存失败：${e?.message || e}`, 'error');
         } finally {
             setSavingBox(false);
         }
@@ -1240,12 +1437,12 @@ export default function MemoryPalaceApp() {
      * 用盒内全部 archived + live 原始节点重新生成 summary。
      * 数据层保证 Embedding 成功后才覆盖旧正文；这里负责确认、忙碌态和刷新 UI。
      */
-    const handleRegenerateBoxSummary = async (box: EventBox) => {
-        if (!char || regeneratingBoxId) return;
-        const lightApi = memoryPalaceConfig.lightLLM;
+    const handleRegenerateBoxSummary = async (box: EventBox, confirmed = false) => {
+        if (!char) return;
+        const lightApi = resolveMemoryPalaceLlm(memoryPalaceConfig.lightLLM, apiConfig);
         const embedding = memoryPalaceConfig.embedding;
-        if (!lightApi?.baseUrl || !lightApi.apiKey || !lightApi.model) {
-            addToast('请先在记忆宫殿设置中完整配置副 API', 'error');
+        if (!hasRunnableMemoryPalaceLlm(lightApi)) {
+            addToast('请先在设置中配置主 API 或在记忆宫殿设置中配置副 API', 'error');
             return;
         }
         if (!embedding?.baseUrl || !embedding.apiKey || !embedding.model) {
@@ -1261,46 +1458,40 @@ export default function MemoryPalaceApp() {
             addToast('盒内没有可用于重新整合的原始记忆', 'error');
             return;
         }
-        if (!window.confirm(
-            `重新整合「${box.name || '未命名事件'}」？\n\n`
-            + `副 API 会重新读取盒内全部 ${sourceCount} 条原始记忆，不使用当前整合回忆；`
-            + `随后重新生成语义向量。成功后，本次参与整合的活节点会归档（保留原文），累计归档满 12 条会封盒；失败则保持原样。`,
-        )) return;
+        if (!confirmed && !await requestConfirm({
+            title: `重新整合「${box.name || '未命名事件'}」？`,
+            message: (
+                <span className="whitespace-pre-line">
+                    {`副 API 会重新读取盒内全部 ${sourceCount} 条原始记忆，不使用当前整合回忆；随后重新生成记忆索引。\n\n成功后，本次参与整合的近期片段会合入总结（保留原文），累计合入满 12 条会封盒；失败则保持原样。`}
+                </span>
+            ),
+            confirmText: '重新整合',
+            variant: 'warning',
+        })) return;
 
-        setRegeneratingBoxId(box.id);
-        try {
+        await runGeneration(memoryRunKey.eventBox(box.id), '正在重新整合回忆', async gen => {
             const result = await regenerateEventBoxSummary(
-                box.id,
-                lightApi,
-                embedding,
-                char.name,
-                userProfile?.name,
-                remoteVectorConfig,
-                );
-
-            const fresh = result.box;
-            const live = (await Promise.all(
-                fresh.liveMemoryIds.map(id => MemoryNodeDB.getById(id)),
-            )).filter((node): node is MemoryNode => Boolean(node));
-            const archived = (await Promise.all(
-                fresh.archivedMemoryIds.map(id => MemoryNodeDB.getById(id)),
-            )).filter((node): node is MemoryNode => Boolean(node));
-            setBoxMembers(prev => ({
-                ...prev,
-                [fresh.id]: { summary: result.summary, live, archived },
-            }));
-
-            const boxes = await EventBoxDB.getByCharId(char.id);
-            boxes.sort((a, b) => b.updatedAt - a.updatedAt);
-            setAllBoxes(boxes);
-            setSelectedNode(prev => prev?.id === result.summary.id ? result.summary : prev);
-            await loadStats();
+                box.id, { ...lightApi, signal: gen.signal }, embedding, char.name, userProfile?.name, remoteVectorConfig,
+                stage => gen.progress(stage),
+            );
             addToast(`已重新整合并归档 ${result.sourceCount} 条原始记忆，语义向量已更新`, 'success');
-        } catch (e: any) {
-            addToast(`重新整合失败：${e?.message || e}`, 'error');
-        } finally {
-            setRegeneratingBoxId(null);
-        }
+        });
+    };
+
+    /** 重新整合结束后按库里最新的刷新这个盒子；发起时的页面可能已经离开过 */
+    const refreshRegeneratedBox = async (boxId: string, charId: string) => {
+        const fresh = await EventBoxDB.getById(boxId);
+        if (!fresh) return;
+        const load = async (ids: string[]) => (await Promise.all(ids.map(id => MemoryNodeDB.getById(id))))
+            .filter((node): node is MemoryNode => Boolean(node));
+        const [[summary = null], live, archived] = await Promise.all([
+            load(fresh.summaryNodeId ? [fresh.summaryNodeId] : []), load(fresh.liveMemoryIds), load(fresh.archivedMemoryIds),
+        ]);
+        setBoxMembers(prev => ({ ...prev, [fresh.id]: { summary, live, archived } }));
+        const boxes = await EventBoxDB.getByCharId(charId);
+        setAllBoxes(boxes.sort((a, b) => b.updatedAt - a.updatedAt));
+        setSelectedNode(prev => summary && prev?.id === summary.id ? summary : prev);
+        await loadStats();
     };
 
     /** 一键移出某 box 的所有活节点（应急出口：压缩连续失败导致活池堆到几十条时用）。
@@ -1309,11 +1500,17 @@ export default function MemoryPalaceApp() {
         if (!char) return;
         const liveCount = box.liveMemoryIds.length;
         if (liveCount === 0) return;
-        if (!confirm(
-            `把「${box.name || '未命名'}」里的 ${liveCount} 条活节点全部移出？\n\n`
-            + `这些记忆不会被删除，只是脱离当前事件盒、回到"地上"作为独立记忆。\n`
-            + `整合回忆（summary）和已归档节点保持不动。`
-        )) return;
+        const confirmed = await requestConfirm({
+            title: '一键移出近期片段？',
+            message: (
+                <span className="whitespace-pre-line">
+                    {`将「${box.name || '未命名'}」中的 ${liveCount} 条近期片段全部移出？\n\n这些记忆不会被删除，仅脱离当前事件盒，恢复为普通独立记忆。整合回忆和已合入总结的旧片段保持不变。`}
+                </span>
+            ),
+            confirmText: '全部移出',
+            variant: 'warning',
+        });
+        if (!confirmed) return;
         try {
             await unbindAllLiveMemories(box.id);
             // 刷新 allBoxes + 展开态（盒可能已被整个删掉）
@@ -1336,7 +1533,7 @@ export default function MemoryPalaceApp() {
             }
             loadStats();
         } catch (e: any) {
-            alert(`移出失败：${e?.message || e}`);
+            addToast(`移出失败：${e?.message || e}`, 'error');
         }
     };
 
@@ -1367,6 +1564,8 @@ export default function MemoryPalaceApp() {
         trackEvent('打开记忆宫殿房间', { room });
         const nodes = await MemoryNodeDB.getByRoom(char.id, room);
         nodes.sort((a: MemoryNode, b: MemoryNode) => b.createdAt - a.createdAt);
+        scrollPositionsRef.current.room = 0;
+        resetSelectionState(false);
         setRoomNodes(nodes);
         setSelectedRoom(room);
         setView('room');
@@ -1430,7 +1629,59 @@ export default function MemoryPalaceApp() {
         }
     };
 
-    const openMemory = (node: MemoryNode, from?: 'room' | 'all' | 'boxes') => {
+    /** 将更新后的节点同步到当前已加载的各列表状态，返回上一视图时直接展示最新数据。 */
+    const syncUpdatedNodesInLists = useCallback((updatedNodes: MemoryNode[]) => {
+        if (updatedNodes.length === 0) return;
+        const updatedMap = new Map(updatedNodes.map(n => [n.id, n]));
+        setSelectedNode(prev => (prev && updatedMap.has(prev.id) ? updatedMap.get(prev.id)! : prev));
+        setAllNodes(prev => prev.length > 0 ? prev.map(n => updatedMap.get(n.id) || n) : prev);
+        setPinnedNodes(prev => {
+            if (prev.length === 0) return prev;
+            const now = Date.now();
+            return prev
+                .map(n => updatedMap.get(n.id) || n)
+                .filter(n => n.pinnedUntil && n.pinnedUntil > now && !n.archived);
+        });
+        setGlobalSearchResults(prev => prev.length > 0 ? prev.map(n => updatedMap.get(n.id) || n) : prev);
+        setRoomNodes(prev => {
+            if (!selectedRoom || prev.length === 0) return prev;
+            return prev
+                .map(n => updatedMap.get(n.id) || n)
+                .filter(n => n.room === selectedRoom)
+                .sort((a, b) => b.createdAt - a.createdAt);
+        });
+        setBoxMembers(prev => {
+            let changed = false;
+            const next: typeof prev = {};
+            for (const [boxId, group] of Object.entries(prev)) {
+                const summary = group.summary && updatedMap.has(group.summary.id)
+                    ? (changed = true, updatedMap.get(group.summary.id)!)
+                    : group.summary;
+                const live = group.live.map(n => {
+                    const u = updatedMap.get(n.id);
+                    if (u) { changed = true; return u; }
+                    return n;
+                });
+                const archived = group.archived.map(n => {
+                    const u = updatedMap.get(n.id);
+                    if (u) { changed = true; return u; }
+                    return n;
+                });
+                next[boxId] = { summary, live, archived };
+            }
+            return changed ? next : prev;
+        });
+    }, [selectedRoom]);
+
+    const openMemory = (node: MemoryNode, from?: MemoryListOriginView) => {
+        if (view === 'palace' || view === 'room' || view === 'all' || view === 'boxes') {
+            if (listScrollRef.current) {
+                scrollPositionsRef.current[view] = listScrollRef.current.scrollTop;
+            }
+            setPrevView(from || view);
+        } else if (from) {
+            setPrevView(from);
+        }
         setSelectedNode(node);
         setEditing(false);
         setEditContent(node.content);
@@ -1438,9 +1689,9 @@ export default function MemoryPalaceApp() {
         setEditMood(node.mood);
         setEditRoom(node.room);
         setEditTags(node.tags.join(', '));
+        setEditDateDraft(EMPTY_PARTIAL_DATE_DRAFT);
         setLinkedMemories([]);
         setCurrentBox(null);
-        setPrevView(from || 'room');
         setView('memory');
         loadLinkedMemories(node.id);
     };
@@ -1450,6 +1701,8 @@ export default function MemoryPalaceApp() {
         const annotate = memoryPalaceConfig.relativeTimeAnnotations === true && !selectedNode.archived && !selectedNode.isBoxSummary;
         setSaving(true);
         try {
+            const datePatch = parsePartialDateDraft(editDateDraft);
+            const dateAdjusted = applyPartialDatePatchToNode(selectedNode, datePatch);
             const result = await updateStoredMemoryNode(
                 selectedNode.id,
                 {
@@ -1459,18 +1712,24 @@ export default function MemoryPalaceApp() {
                 mood: editMood.trim(),
                 room: editRoom,
                 tags: editTags.split(/[,，]/).map(t => t.trim()).filter(Boolean),
+                createdAt: dateAdjusted.createdAt,
+                lastAccessedAt: dateAdjusted.lastAccessedAt,
                 },
                 memoryPalaceConfig.embedding,
                 remoteVectorConfig,
             );
             const updated = result.node;
-            setSelectedNode(updated);
+            syncUpdatedNodesInLists([updated]);
+            updateCharacter(char.id, latest => {
+                const memories = syncLinkedArchiveFragmentDates(latest.memories, [updated]);
+                return memories ? { memories } : {};
+            });
+            setEditDateDraft(EMPTY_PARTIAL_DATE_DRAFT);
             setEditing(false);
             addToast(
                 result.reembedded ? '记忆已保存，语义向量已同步更新' : '记忆设置已保存',
                 'success',
             );
-            // 如果房间变了，刷新房间列表
             if (selectedRoom) {
                 const nodes = await MemoryNodeDB.getByRoom(char.id, selectedRoom);
                 nodes.sort((a: MemoryNode, b: MemoryNode) => b.createdAt - a.createdAt);
@@ -1484,42 +1743,122 @@ export default function MemoryPalaceApp() {
         }
     };
 
-    const handleSaveEmbeddingConfig = () => {
-        updateMemoryPalaceConfig({
-            embedding: {
-                baseUrl: embUrl.trim(),
-                apiKey: embKey.trim(),
-                model: embModel.trim() || 'BAAI/bge-m3',
-                dimensions: embDimensions || 1024,
-            },
-        });
-        // 同步到当前角色的 embeddingConfig（兼容已有的 injectMemoryPalace 调用）
-        if (char) {
-            updateCharacter(char.id, {
-                embeddingConfig: {
-                    baseUrl: embUrl.trim(),
-                    apiKey: embKey.trim(),
-                    model: embModel.trim() || 'BAAI/bge-m3',
-                    dimensions: embDimensions || 1024,
-                },
-            } as any);
+    const flushEmbeddingDraft = (draft: { url: string; key: string; model: string; dimensions: number }) => {
+        const baseUrl = normalizeApiBaseUrl(draft.url);
+        const apiKey = normalizeApiCredential(draft.key);
+        const model = normalizeApiModel(draft.model) || 'BAAI/bge-m3';
+        const dimensions = draft.dimensions || 1024;
+        if (!baseUrl) {
+            setEmbAutoSaveHint('请填写 BASE URL（填写后自动保存）');
+            return;
         }
-        setConfigSaved(true);
-        setTimeout(() => setConfigSaved(false), 2000);
+        if (!apiKey) {
+            setEmbAutoSaveHint('请填写 API KEY（填写后自动保存）');
+            return;
+        }
+        embDirtyRef.current = false;
+        const prev = memoryPalaceConfig.embedding;
+        if (
+            normalizeApiBaseUrl(prev.baseUrl) === baseUrl
+            && normalizeApiCredential(prev.apiKey) === apiKey
+            && (normalizeApiModel(prev.model) || 'BAAI/bge-m3') === model
+            && (prev.dimensions || 1024) === dimensions
+        ) {
+            setEmbAutoSaveHint('');
+            return;
+        }
+        // 只写全局 embedding 配置，停止往单个角色 char.embeddingConfig 双写
+        updateMemoryPalaceConfig({
+            embedding: { baseUrl, apiKey, model, dimensions },
+        });
+        setEmbAutoSaveHint('已自动保存');
     };
 
-    const handleSaveRerankConfig = () => {
-        updateMemoryPalaceConfig({
-            rerank: {
-                enabled: rrEnabled,
-                baseUrl: rrUrl.trim(),
-                apiKey: rrKey.trim(),
-                model: rrModel.trim() || 'BAAI/bge-reranker-v2-m3',
-                topN: Math.max(1, Math.min(20, rrTopN || 5)),
-            },
-        });
-        setRrSaved(true);
-        setTimeout(() => setRrSaved(false), 2000);
+    const scheduleEmbeddingSave = (
+        draft: { url: string; key: string; model: string; dimensions: number },
+        immediate = false,
+    ) => {
+        embDirtyRef.current = true;
+        if (embSaveTimerRef.current) {
+            clearTimeout(embSaveTimerRef.current);
+            embSaveTimerRef.current = null;
+        }
+        if (immediate) {
+            flushEmbeddingDraft(draft);
+            return;
+        }
+        embSaveTimerRef.current = setTimeout(() => {
+            embSaveTimerRef.current = null;
+            flushEmbeddingDraft(draft);
+        }, 600);
+    };
+
+    const flushRerankDraft = (
+        draft: { enabled: boolean; url: string; key: string; model: string; topN: number },
+        options: { allowIncompleteWhenToggle?: boolean } = {},
+    ) => {
+        const baseUrl = normalizeApiBaseUrl(draft.url);
+        const apiKey = normalizeApiCredential(draft.key);
+        const model = normalizeApiModel(draft.model) || 'BAAI/bge-reranker-v2-m3';
+        const topN = Math.max(1, Math.min(20, draft.topN || 5));
+        const prev = memoryPalaceConfig.rerank;
+
+        if ((!baseUrl || !apiKey) && !options.allowIncompleteWhenToggle && draft.enabled) {
+            setRrAutoSaveHint(!baseUrl ? '请填写 BASE URL（填写后自动保存）' : '请填写 API KEY（填写后自动保存）');
+            return;
+        }
+
+        const nextRerank = (baseUrl && apiKey) || (!baseUrl && !apiKey)
+            ? { enabled: draft.enabled, baseUrl, apiKey, model, topN }
+            : {
+                enabled: draft.enabled,
+                baseUrl: baseUrl || prev?.baseUrl || '',
+                apiKey: apiKey || prev?.apiKey || '',
+                model,
+                topN,
+            };
+
+        if ((baseUrl && apiKey) || (!baseUrl && !apiKey)) {
+            rrDirtyRef.current = false;
+        }
+
+        if (
+            Boolean(prev?.enabled) === nextRerank.enabled
+            && normalizeApiBaseUrl(prev?.baseUrl) === nextRerank.baseUrl
+            && normalizeApiCredential(prev?.apiKey) === nextRerank.apiKey
+            && (normalizeApiModel(prev?.model) || 'BAAI/bge-reranker-v2-m3') === nextRerank.model
+            && (prev?.topN || 5) === nextRerank.topN
+        ) {
+            if (baseUrl && apiKey) setRrAutoSaveHint('');
+            return;
+        }
+
+        updateMemoryPalaceConfig({ rerank: nextRerank });
+        setRrAutoSaveHint(
+            nextRerank.enabled && (!nextRerank.baseUrl || !nextRerank.apiKey)
+                ? '已开启开关，请继续填写地址与 API Key'
+                : '已自动保存',
+        );
+    };
+
+    const scheduleRerankSave = (
+        draft: { enabled: boolean; url: string; key: string; model: string; topN: number },
+        immediate = false,
+        allowIncompleteWhenToggle = false,
+    ) => {
+        rrDirtyRef.current = true;
+        if (rrSaveTimerRef.current) {
+            clearTimeout(rrSaveTimerRef.current);
+            rrSaveTimerRef.current = null;
+        }
+        if (immediate) {
+            flushRerankDraft(draft, { allowIncompleteWhenToggle });
+            return;
+        }
+        rrSaveTimerRef.current = setTimeout(() => {
+            rrSaveTimerRef.current = null;
+            flushRerankDraft(draft);
+        }, 600);
     };
 
     const updateAccommodation = (key: keyof CharacterAccommodationPolicy, value: number) => {
@@ -1533,18 +1872,6 @@ export default function MemoryPalaceApp() {
         });
     };
 
-    const handleSaveLightApi = () => {
-        const api = {
-            baseUrl: lightUrl.trim(),
-            apiKey: lightKey.trim(),
-            model: lightModel.trim(),
-        };
-        // 只写全局 lightLLM；与情绪 API（emotionConfig.api）完全独立，互不影响。
-        updateMemoryPalaceConfig({ lightLLM: api });
-        setLightSaved(true);
-        setTimeout(() => setLightSaved(false), 2000);
-    };
-
     const handleSwitchChar = (id: string) => {
         setActiveCharacterId(id);
         setShowCharPicker(false);
@@ -1554,11 +1881,19 @@ export default function MemoryPalaceApp() {
     };
     useAppShortcut(ShortcutAppID.MemoryPalace, (intent, isCurrent) => {
         setSelectedRoom(null); setSelectedNode(null); setShowCharPicker(false);
-        if (intent.entryId === 'globalSettings') { setView('globalSettings'); return; }
+        if (intent.entryId === 'globalSettings') {
+            setView('globalSettings');
+            if (intent.resourceId === 'remoteVector') requestAnimationFrame(() => {
+                const section = document.querySelector<HTMLDetailsElement>('[data-remote-vector-settings]');
+                if (section) { section.open = true; section.scrollIntoView({ block: 'start' }); }
+            });
+            return;
+        }
         const target = characters.find(c => c.id === intent.characterId);
         if (!target) { setView('picker'); return; }
         setActiveCharacterId(target.id);
         if (intent.entryId === 'all' || intent.entryId === 'boxes') {
+            scrollPositionsRef.current[intent.entryId] = 0;
             setAllNodes([]); setAllBoxes([]); setExpandedBoxId(null); setBoxMembers({});
             setView(intent.entryId);
             const load = async () => {
@@ -1590,30 +1925,35 @@ export default function MemoryPalaceApp() {
         }
     };
 
-    // 切换"全自动记忆"（原 autoArchive）开关：复用原 Character.tsx 中的追平逻辑
+    // 切换"全自动记忆"（原 autoArchive）开关：复用原 Character.tsx 中的历史消息同步逻辑
     const handleToggleAutoArchiveFromPicker = async (charId: string, on: boolean): Promise<void> => {
         trackEvent('开启全自动记忆', { enabled: on ? 'on' : 'off' });
         const target = characters.find(c => c.id === charId);
         if (!target) return;
 
         if (!on) {
+            rememberRunInput(historySyncPendingKey(charId), undefined);
             updateCharacter(charId, {
                 autoArchiveEnabled: false,
                 contextRangeMode: 'manual',
                 contextRangePolicyVersion: CONTEXT_RANGE_POLICY_VERSION,
             } as any);
-            addToast('已关闭全自动记忆（palace 向量化仍在正常运行）', 'info');
+            addToast('已关闭全自动记忆（记忆宫殿仍在正常运行）', 'info');
             return;
         }
 
         if (!(target as any).memoryPalaceEnabled) {
-            addToast('请先启用记忆宫殿再打开全自动记忆', 'error');
+            addToast('请先启用记忆宫殿，再开启全自动记忆', 'error');
             return;
         }
         const mpEmb = memoryPalaceConfig?.embedding;
-        const mpLLM = memoryPalaceConfig?.lightLLM;
-        if (!mpEmb?.baseUrl || !mpEmb?.apiKey || !mpLLM?.baseUrl || !mpLLM?.apiKey) {
-            addToast('请先在记忆宫殿设置中配置 Embedding + 副 API', 'error');
+        const mpLLM = resolveMemoryPalaceLlm(memoryPalaceConfig?.lightLLM, apiConfig);
+        if (!mpEmb?.baseUrl || !mpEmb?.apiKey) {
+            addToast('请先在记忆宫殿设置中配置 Embedding API', 'error');
+            return;
+        }
+        if (!hasRunnableMemoryPalaceLlm(mpLLM)) {
+            addToast('请先在设置中配置主 API 或在记忆宫殿设置中配置副 API', 'error');
             return;
         }
 
@@ -1625,9 +1965,9 @@ export default function MemoryPalaceApp() {
             contextUserStartMessageId: undefined,
         } as any);
 
-        // 统计未同步消息数并决定是否立即追平历史
+        // 统计未同步消息数并决定是否立即同步历史消息
         // 口径必须和 pipeline 的缓冲区定义一致：排除该角色档位指定的热区，
-        // 否则会把"永远不会被处理"的热区也算成未同步，欺骗用户去点立即追平。
+        // 否则会把"永远不会被处理"的热区也算成未同步，欺骗用户去点「立即同步历史消息」。
         const { getMemoryPalaceUnprocessedBufferCount } = await import('../utils/memoryPalace/pipeline');
         const unprocessedCount = await getMemoryPalaceUnprocessedBufferCount(charId);
 
@@ -1667,7 +2007,7 @@ export default function MemoryPalaceApp() {
         } else if (slower) {
             addToast('已调慢：旧水位不会倒退，原文窗口会随新对话逐渐变长', 'success');
         } else {
-            addToast('已保存这个角色的记忆处理节奏', 'success');
+            addToast('已保存该角色的记忆处理节奏', 'success');
         }
     };
 
@@ -1694,145 +2034,152 @@ export default function MemoryPalaceApp() {
         saveCharacterWaterline(target, makeCustomMemoryPalaceWaterline(hotZoneSize, bufferThreshold));
     };
 
-    // 全自动记忆：用户点「立即追平」后跑的循环逻辑
-    const runAutoArchiveCatchUp = async (params: {
-        charId: string;
-        charName: string;
-        unprocessedCount: number;
-        mpEmb: any;
-        mpLLM: any;
-    }) => {
-        const { charId, charName, unprocessedCount, mpEmb, mpLLM } = params;
-        const target = characters.find(c => c.id === charId);
-        if (!target) return;
-
-        const {
-            getMemoryPalaceHighWaterMark,
-            getMemoryPalaceUnprocessedBufferCount,
-            processNewMessages,
-            mergePalaceFragmentsIntoMemories,
-        } = await import('../utils/memoryPalace/pipeline');
-
-        setAutoArchiveSyncingId(charId);
-        setAutoArchiveSyncProgress(`准备中... (${unprocessedCount} 条)`);
-        try {
-            const MAX_ROUNDS = 50;
-            let accumulatedMemories = (target as any).memories ? [...(target as any).memories] : [];
-            let latestHideBefore = (target as any).hideBeforeMessageId;
-            let totalProcessed = 0;
-
-            for (let round = 1; round <= MAX_ROUNDS; round++) {
-                const curHwm = getMemoryPalaceHighWaterMark(charId);
-                // 用 pipeline 的真实缓冲区口径（排除该角色档位的热区），避免把热区
-                // 当未同步反复重试——下面的 force=true 调用其实也只会处理缓冲区，
-                // 用同一口径循环才能正确收敛。
-                const remaining = await getMemoryPalaceUnprocessedBufferCount(charId);
-                if (remaining < 10) break;
-                setAutoArchiveSyncProgress(`第 ${round} 轮：剩余 ${remaining} 条`);
-
-                // processNewMessages 忽略首个参数（内部直接从 DB 加载），传 [] 即可
-                const result = await processNewMessages([], charId, charName, mpEmb, mpLLM, userProfile.name, true);
-
-                // 软跳过：缓冲区没到阈值 / 热区还没被挤出 / 已有任务在跑 —— 不是 palace 失败
-                if (result?.skipReason) {
-                    if (result.skipReason !== 'lock') {
-                        addToast('当前聊天不足以触发总结，请保持这个状态聊天~', 'info');
-                    }
-                    break;
-                }
-
-                if (result?.autoArchive) {
-                    accumulatedMemories = mergePalaceFragmentsIntoMemories(accumulatedMemories, result.autoArchive.fragments);
-                    latestHideBefore = result.autoArchive.hideBeforeMessageId;
-                }
-
-                const newHwm = getMemoryPalaceHighWaterMark(charId);
-                if (newHwm <= curHwm) {
-                    addToast('追平中断：palace 处理失败，请检查副 API 配置', 'error');
-                    break;
-                }
-                totalProcessed += result?.processedMessages || 0;
-            }
-
-            updateCharacter(charId, { memories: accumulatedMemories, hideBeforeMessageId: latestHideBefore } as any);
-            addToast(`历史追平完成，处理了 ${totalProcessed} 条消息`, 'success');
-        } catch (e: any) {
-            addToast(`追平失败：${e?.message || '未知错误'}（开关保持开启，后续会按常规进度处理）`, 'error');
-        } finally {
-            setAutoArchiveSyncingId(null);
-            setAutoArchiveSyncProgress('');
-        }
+    // 全自动记忆：用户点「立即同步历史消息」后跑的循环逻辑
+    const syncHistory = (charId: string, charName: string) => {
+        const embedding = memoryPalaceConfig?.embedding;
+        const llm = resolveMemoryPalaceLlm(memoryPalaceConfig?.lightLLM, apiConfig);
+        const pendingKey = historySyncPendingKey(charId);
+        rememberRunInput(pendingKey, true);
+        return runGeneration(memoryRunKey.historySync(charId), '正在同步历史消息', async gen => {
+            const { syncHistoryToMemory } = await import('../utils/memoryPalace/historySync');
+            const { status, processed, cause } = await syncHistoryToMemory({
+                charId, charName, embedding, llm, userName: userProfile.name, signal: gen.signal,
+                onRound: (round, remaining, waiting) => gen.progress(waiting ? CLOUD_WAIT_LABEL : `正在同步第 ${round} 轮，剩余 ${remaining} 条`),
+            });
+            const kept = processed ? `已同步 ${processed} 条消息` : '';
+            if (status === 'done') addToast(`历史消息同步完成，处理了 ${processed} 条消息`, 'success');
+            else if (status === 'insufficient') addToast('当前聊天不足以触发总结，请继续聊天', 'info');
+            else if (status === 'stopped') addToast('角色已删除或全自动记忆已关闭，同步已停止', 'info');
+            else if (status === 'busy') throw new Error(`该角色有其他记忆任务正在运行。${kept ? `${kept}，` : ''}请稍后重试。`);
+            else if (status === 'failed') throw new Error(`历史消息同步中断。${kept ? `${kept}，其余未处理。` : ''}原因：${failureText(cause)}`);
+            if (status !== 'cancelled') rememberRunInput(pendingKey, undefined);
+        });
     };
 
-    // 远程向量：测试连接
+    const flushRemoteVectorDraft = (draft: { url: string; key: string }) => {
+        const cleanUrl = normalizeApiBaseUrl(draft.url);
+        const cleanKey = normalizeApiCredential(draft.key);
+        if (!cleanUrl && !cleanKey) {
+            rvDirtyRef.current = false;
+            if (remoteVectorConfig.enabled || remoteVectorConfig.supabaseUrl || remoteVectorConfig.supabaseAnonKey) {
+                updateRemoteVectorConfig({ enabled: false, supabaseUrl: '', supabaseAnonKey: '', initialized: false });
+                setRvAutoSaveHint('已清空并关闭远程存储');
+            } else {
+                setRvAutoSaveHint('');
+            }
+            return;
+        }
+        if (!cleanUrl) {
+            setRvAutoSaveHint('请填写 PROJECT URL（填写后自动保存）');
+            return;
+        }
+        if (!cleanKey) {
+            setRvAutoSaveHint('请填写 ANON / PUBLIC KEY（填写后自动保存）');
+            return;
+        }
+        rvDirtyRef.current = false;
+        const sameCreds =
+            cleanUrl === normalizeApiBaseUrl(remoteVectorConfig.supabaseUrl)
+            && cleanKey === normalizeApiCredential(remoteVectorConfig.supabaseAnonKey);
+        if (sameCreds && remoteVectorConfig.enabled) {
+            setRvAutoSaveHint('');
+            return;
+        }
+        const initialized = sameCreds ? remoteVectorConfig.initialized : false;
+        updateRemoteVectorConfig({
+            enabled: true,
+            supabaseUrl: cleanUrl,
+            supabaseAnonKey: cleanKey,
+            initialized,
+        });
+        setRvAutoSaveHint(initialized ? '已自动保存' : '已自动保存（点击下方测试连接，验证后生效）');
+    };
+
+    const scheduleRemoteVectorSave = (draft: { url: string; key: string }, immediate = false) => {
+        rvDirtyRef.current = true;
+        if (rvSaveTimerRef.current) {
+            clearTimeout(rvSaveTimerRef.current);
+            rvSaveTimerRef.current = null;
+        }
+        if (immediate) {
+            flushRemoteVectorDraft(draft);
+            return;
+        }
+        rvSaveTimerRef.current = setTimeout(() => {
+            rvSaveTimerRef.current = null;
+            flushRemoteVectorDraft(draft);
+        }, 600);
+    };
+
+    // 远程向量：测试连接（测试前剥离空白与零宽字符，验证通过后自动落盘启用）
     const handleTestRemoteVector = async () => {
+        const cleanUrl = normalizeApiBaseUrl(rvUrl);
+        const cleanKey = normalizeApiCredential(rvKey);
+        if (!cleanUrl || !cleanKey) return;
+        if (rvSaveTimerRef.current) {
+            clearTimeout(rvSaveTimerRef.current);
+            rvSaveTimerRef.current = null;
+        }
+        rvDirtyRef.current = false;
+        setRvUrl(cleanUrl);
+        setRvKey(cleanKey);
+        const attempt = ++rvTestAttempt.current;
         setRvTesting(true);
         setRvTestResult('');
         try {
-            const { testConnection } = await import('../utils/memoryPalace/supabaseVector');
-            const result = await testConnection({ enabled: true, supabaseUrl: rvUrl, supabaseAnonKey: rvKey, initialized: false });
-            if (result.ok && result.tableExists) setRvTestResult('[ok]' + result.message);
-            else if (result.ok) setRvTestResult('[warn]' + result.message);
-            else setRvTestResult('[err]' + result.message);
-        } catch (e: any) { setRvTestResult('[err]' + e.message); }
-        setRvTesting(false);
-    };
-
-    // 远程向量：保存配置
-    const handleSaveRemoteVector = () => {
-        const initialized = rvTestResult.startsWith('[ok]');
-        updateRemoteVectorConfig({ enabled: true, supabaseUrl: rvUrl, supabaseAnonKey: rvKey, initialized });
-        addToast('远程向量存储配置已保存', 'success');
+            const result = await testConnection({ enabled: true, supabaseUrl: cleanUrl, supabaseAnonKey: cleanKey, initialized: false });
+            if (attempt !== rvTestAttempt.current) return;
+            if (result.ok && result.tableExists) {
+                setRvTestResult('[ok]' + result.message);
+                updateRemoteVectorConfig({ enabled: true, supabaseUrl: cleanUrl, supabaseAnonKey: cleanKey, initialized: true });
+                setRvAutoSaveHint('已验证并自动启用远程向量存储');
+            } else {
+                setRvTestResult('[err]' + result.message);
+                updateRemoteVectorConfig({ enabled: true, supabaseUrl: cleanUrl, supabaseAnonKey: cleanKey, initialized: false });
+            }
+        } catch (e: any) { if (attempt === rvTestAttempt.current) setRvTestResult('[err]' + e.message); }
+        if (attempt === rvTestAttempt.current) setRvTesting(false);
     };
 
     // 远程向量：关闭
     const handleDisableRemoteVector = () => {
+        if (rvSaveTimerRef.current) {
+            clearTimeout(rvSaveTimerRef.current);
+            rvSaveTimerRef.current = null;
+        }
+        rvDirtyRef.current = false;
+        setRvAutoSaveHint('');
         updateRemoteVectorConfig({ enabled: false, initialized: false });
         addToast('远程向量存储已关闭', 'info');
     };
 
     // 远程向量：同步本地到远程
     const handleSyncToRemote = async () => {
-        setRvSyncing(true);
         trackEvent('同步记忆向量到云端');
         try {
-            const { syncLocalToRemote } = await import('../utils/memoryPalace/supabaseVector');
-            const { MemoryNodeDB } = await import('../utils/memoryPalace/db');
-            const result = await syncLocalToRemote(
-                remoteVectorConfig,
-                async () => {
-                    const allVectors = await (await import('../utils/db')).openDB().then(db => new Promise<any[]>((resolve, reject) => {
-                        const tx = db.transaction('memory_vectors', 'readonly');
-                        const req = tx.objectStore('memory_vectors').getAll();
-                        req.onsuccess = () => resolve(req.result || []);
-                        req.onerror = () => reject(req.error);
-                    }));
-                    const items = [];
-                    for (const v of allVectors) {
-                        const node = await MemoryNodeDB.getById(v.memoryId);
-                        if (node) items.push({ memoryId: v.memoryId, charId: node.charId, vector: v.vector, node, dimensions: v.dimensions, model: v.model });
-                    }
-                    return items;
-                },
-                () => {},
-            );
-            addToast(`同步完成: ${result.synced} 条成功, ${result.failed} 条失败`, result.failed > 0 ? 'error' : 'success');
-        } catch (e: any) { addToast(`同步失败: ${e.message}`, 'error'); }
-        setRvSyncing(false);
+            const result = await syncLocalToRemote(remoteVectorConfig);
+            trackEvent('记忆向量同步结果', { 结果: result.reason ? (result.synced ? '部分完成' : '失败') : '完成' });
+            const summary = `同步结束：成功 ${result.synced} 条，失败 ${result.failed} 条`;
+            addToast(result.reason ? `${summary}。${result.reason}` : summary, result.reason ? 'error' : 'success');
+        } catch (error) {
+            addToast(error instanceof Error ? error.message : '同步未启动', 'error');
+        }
     };
 
     // 远程向量：复制初始化 SQL
     const handleCopyInitSQL = async () => {
         try {
-            const { INIT_SQL } = await import('../utils/memoryPalace/supabaseVector');
-            await navigator.clipboard.writeText(INIT_SQL).catch(() => {
+            try {
+                await navigator.clipboard.writeText(INIT_SQL);
+            } catch {
                 const ta = document.createElement('textarea');
                 ta.value = INIT_SQL;
                 document.body.appendChild(ta);
                 ta.select();
-                document.execCommand('copy');
-                document.body.removeChild(ta);
-            });
+                try {
+                    if (!document.execCommand('copy')) throw new Error('复制失败');
+                } finally { ta.remove(); }
+            }
             addToast('SQL 已复制到剪贴板', 'success');
         } catch { addToast('复制失败', 'error'); }
     };
@@ -1844,9 +2191,7 @@ export default function MemoryPalaceApp() {
         trackEvent('打开手动区间总结面板');
         setRangeModalOpen(true);
         setRangeLoading(true);
-        setRangeResult(null);
         setRangeResultData(null);
-        setRangeProgress('');
         setRangeStartId(null);
         setRangeEndId(null);
         setRangePendingId(null);
@@ -1867,136 +2212,165 @@ export default function MemoryPalaceApp() {
         setRangePendingId(null);
     };
 
-    // 跑一次区间总结：调 processMessageRange，全程不碰水位线
-    const runRangeSummary = async () => {
-        if (!char || rangeRunning) return;
-        if (rangeStartId == null || rangeEndId == null) {
-            addToast('请先点选起点和终点', 'info');
+    // 跑一次区间总结：调 processMessageRange，全程不碰水位线。retry：只补上次失败的那几段
+    const runRangeSummary = async (retry?: { from: number; to: number }[]) => {
+        if (!char || rangeRun.running) return;
+        if (!retry && (rangeStartId == null || rangeEndId == null)) {
+            addToast('请先选择起点和终点', 'info');
             return;
         }
         const emb = memoryPalaceConfig.embedding;
-        const llm = memoryPalaceConfig.lightLLM;
+        const llm = resolveMemoryPalaceLlm(memoryPalaceConfig.lightLLM, apiConfig);
         if (!emb?.baseUrl || !emb?.apiKey) {
             addToast('请先配置 Embedding API', 'error');
             return;
         }
-        if (!llm?.baseUrl || !llm?.apiKey) {
-            addToast('请先配置副 API（用于 LLM 记忆提取）', 'error');
+        if (!hasRunnableMemoryPalaceLlm(llm)) {
+            addToast('请先在设置中配置主 API 或在记忆宫殿设置中配置副 API', 'error');
             return;
         }
 
-        const lo = Math.min(rangeStartId, rangeEndId);
-        const hi = Math.max(rangeStartId, rangeEndId);
-
-        setRangeRunning(true);
-        setRangeResult(null);
-        setRangeProgress('准备中...');
+        const ranges = retry ?? [{ from: Math.min(rangeStartId!, rangeEndId!), to: Math.max(rangeStartId!, rangeEndId!) }];
+        const key = memoryRunKey.chatRange(char.id);
+        setNote(key, null);
+        rememberRunInput(key, ranges);
         trackEvent('运行手动区间总结');
-        try {
+        const result = await rangeRun.run('正在读取聊天记录', async gen => {
             const { processMessageRange } = await import('../utils/memoryPalace/pipeline');
-            const r = await processMessageRange(
-                char.id, char.name, emb, llm, lo, hi, userProfile?.name || '',
-                (s) => setRangeProgress(s),
-            );
-            if (r.error === 'lock') {
-                setRangeResult('[err]有其它记忆任务正在运行，请稍后再试');
-            } else if (r.error === 'empty') {
-                setRangeResult('[err]选定区间没有可处理的消息');
-            } else if (r.error === 'no_memories') {
-                setRangeResult('[warn]这段对话没有提取出新记忆（可能内容太碎，或都已存在于记忆里）');
-            } else if (r.error) {
-                setRangeResult(`[err]总结失败：${r.error}`);
-            } else {
-                setRangeResult(`[ok]完成！新增 ${r.stored} 条记忆${r.skipped > 0 ? `，${r.skipped} 条因重复跳过` : ''}（处理了 ${r.processedMessages} 条消息，未改动水位线）`);
-                // 弹出"记忆整理完成"结果弹窗（逐条列出新增内容，和水位线总结一致）
-                setRangeResultData(r);
-                // 复位选择，避免误点再跑同一段
-                setRangeStartId(null);
-                setRangeEndId(null);
-                setRangePendingId(null);
+            const total = { stored: 0, skipped: 0, processedMessages: 0, memories: [], batches: [] } as RangeProcessResult;
+            const failedRanges: { from: number; to: number }[] = [];
+            for (const range of ranges) {
+                const r = await processMessageRange(
+                    char.id, char.name, { ...emb, signal: gen.signal }, { ...llm, signal: gen.signal }, range.from, range.to, userProfile?.name || '',
+                    stage => gen.progress(stage),
+                );
+                if (r.error === 'lock') throw new Error('该角色有其他记忆任务正在运行。请稍后再试。');
+                if (r.error === 'empty') throw new Error('选定区间没有可处理的消息。请重新选择。');
+                if (r.error && r.error !== 'no_memories' && r.batches.length === 0) throw r.cause ?? new Error(r.error);
+                total.stored += r.stored;
+                total.skipped += r.skipped;
+                total.processedMessages += r.processedMessages;
+                total.memories.push(...r.memories);
+                total.batches.push(...r.batches);
+                failedRanges.push(...r.failedRanges ?? []);
+                rememberRunInput(key, [...failedRanges, ...ranges.slice(ranges.indexOf(range) + 1)]);
             }
-            loadStats();
-        } catch (e: any) {
-            setRangeResult(`[err]总结失败：${e?.message || e}`);
-        } finally {
-            setRangeRunning(false);
-            setRangeProgress('');
+            const failed = total.batches.filter(batch => !batch.ok);
+            if (total.memories.length > 0) {
+                setNote(key, `[ok]新增 ${total.stored} 条记忆${total.skipped > 0 ? `，${total.skipped} 条因重复跳过` : ''}（处理了 ${total.processedMessages} 条消息，未改动水位线）`);
+                // 弹出"记忆整理完成"结果弹窗（逐条列出新增内容，和水位线总结一致）
+                setRangeResultData(total);
+            } else if (failed.length === 0) {
+                setNote(key, '[warn]该段对话未提取到新记忆（可能内容过于零散，或记忆已存在）');
+            }
+            if (failed.length > 0) {
+                throw partialFailure({ done: total.batches.length - failed.length, failed: failed.length, unit: '批', error: failed[0].cause ?? failed[0].error });
+            }
+            rememberRunInput(key, undefined);
+            return total;
+        });
+        // 复位选择，避免误点再跑同一段
+        if (result?.memories.length) {
+            setRangeStartId(null);
+            setRangeEndId(null);
+            setRangePendingId(null);
         }
     };
 
-    const handleMigrate = async () => {
-        if (!char || migrating) return;
+    /** retry：只补上次失败的那几批 */
+    const handleMigrate = async (retry?: string[]) => {
+        if (!char || migrateRun.running || migrationWrapping) return;
+        const key = memoryRunKey.migrate(char.id);
+        trackEvent('迁移旧记忆到记忆宫殿');
         const emb = memoryPalaceConfig.embedding;
         if (!emb?.baseUrl || !emb?.apiKey) {
-            setMigrationResult('[err]请先配置 Embedding API');
+            setNote(key, '[err]请先配置 Embedding API');
             return;
         }
 
         const oldMemories = char.memories || [];
         if (oldMemories.length === 0) {
-            setMigrationResult('没有旧记忆可以迁移');
+            setNote(key, '暂无可迁移的旧记忆');
             return;
         }
 
-        const lightApi = memoryPalaceConfig.lightLLM;
-        if (!lightApi?.baseUrl) {
-            setMigrationResult('[err]需要配置副 API（轻量副模型），用于 LLM 记忆提取');
+        const lightApi = resolveMemoryPalaceLlm(memoryPalaceConfig.lightLLM, apiConfig);
+        if (!hasRunnableMemoryPalaceLlm(lightApi)) {
+            setNote(key, '[err]请先在设置中配置主 API 或在记忆宫殿设置中配置副 API');
             return;
         }
 
-        setMigrating(true);
-        setMigrationResult(null);
-
-        try {
-
-            const charContext = (await ContextBuilder.buildCoreContext(char, userProfile, false));
-            // selectedMonths 现在存的是分块 key（如 "2026-03 上旬"）
-            const monthsToProcess = selectedMonths.size > 0 ? Array.from(selectedMonths) : undefined;
+        setNote(key, null);
+        rememberRunInput(`${key}:rest`, undefined);
+        // 存的是分块 key（如 "2026-03 上旬"），重试时是其中失败的那几批
+        const selection = retry ?? (selectedMonths.size > 0 ? Array.from(selectedMonths) : undefined);
+        rememberRunInput(key, selection);
+        rememberRunInput(`${key}:active`, true);
+        await migrateRun.run('正在准备迁移', async gen => {
+            try {
+            const charContext = await ContextBuilder.buildCoreContext(char, userProfile, false, undefined, undefined, { worldbookScene: 'memory.palace' });
             const result = await migrateOldMemories(
                 char.id,
                 char.name,
                 oldMemories,
                 char.refinedMemories,
-                lightApi,
-                emb,
-                (p) => setMigrationProgress(p),
+                { ...lightApi, signal: gen.signal },
+                { ...emb, signal: gen.signal },
+                p => gen.progress(migrationLabel(p)),
                 charContext,
-                monthsToProcess,
+                selection,
                 userProfile?.name,
                 remoteVectorConfig,
             );
-            setMigrationResult(`[ok]迁移完成：${result.months} 个月 → ${result.migrated} 条记忆，${result.skipped} 条去重跳过`);
-            loadStats(); // 刷新数据
-        } catch (err: any) {
-            setMigrationResult(`[err]迁移失败：${err.message}`);
-        } finally {
-            setMigrating(false);
-            setMigrationProgress(null);
-        }
+            const { failures, remaining } = result;
+            const migrated = `${result.migrated} 条记忆，${result.skipped} 条去重跳过`;
+            if (gen.signal.aborted) {
+                rememberRunInput(`${key}:rest`, [...failures.map(item => item.label), ...remaining]);
+                setNote(key, result.batches > failures.length + 1 || result.migrated ? `[ok]停止前新增 ${migrated}` : null);
+                return;
+            }
+            if (result.batches === 0) {
+                setNote(key, '[warn]所选时段已没有旧记忆，请重新选择');
+                rememberRunInput(key, undefined);
+                return;
+            }
+            if (failures.length === 0) {
+                setNote(key, `[ok]迁移完成：新增 ${migrated}`);
+                rememberRunInput(key, undefined);
+                return;
+            }
+            if (failures.length < result.batches) setNote(key, `[ok]已完成的部分新增 ${migrated}`);
+            rememberRunInput(key, failures.map(item => item.label));
+            throw partialFailure({
+                done: result.batches - failures.length, failed: failures.length, unit: '批',
+                error: failures[0].cause, which: failures.map(item => item.label),
+            });
+            } finally {
+                rememberRunInput(`${key}:active`, undefined);
+            }
+        });
     };
 
     const handleDigest = async () => {
-        if (!char || digesting) return;
+        if (!char || digestRun.running) return;
+        const key = memoryRunKey.digest(char.id);
         trackEvent('手动触发认知消化');
-        const lightApi = memoryPalaceConfig.lightLLM;
-        if (!lightApi?.baseUrl) {
-            setDigestResult('[err]请先在设置中配置副 API');
+        const lightApi = resolveMemoryPalaceLlm(memoryPalaceConfig.lightLLM, apiConfig);
+        if (!hasRunnableMemoryPalaceLlm(lightApi)) {
+            setNote(key, '[err]请先在设置中配置主 API 或在记忆宫殿设置中配置副 API');
             return;
         }
 
-        setDigesting(true);
-        setDigestResult(null);
-
-        try {
+        setNote(key, null);
+        await digestRun.run('正在审视记忆', async gen => {
             const persona = [char.systemPrompt || '', char.worldview || ''].filter(Boolean).join('\n');
             const embApi = memoryPalaceConfig.embedding;
             const result = await runCognitiveDigestion(
-                char.id, char.name, persona, lightApi, true, userProfile?.name, embApi,
-                (stage) => setDigestResult(stage), // 审视→回填续传→整理门牌, 逐阶段刷给用户看
+                char.id, char.name, persona, { ...lightApi, signal: gen.signal }, true, userProfile?.name, embApi,
+                stage => gen.progress(stage), // 审视→回填续传→整理门牌, 逐阶段刷给用户看
             );
-            if (!result) {
-                setDigestResult('没有需要消化的内容');
-            } else {
+            if (!result) throw new Error('该角色的消化已在进行中。请稍后在消化日志中查看结果。');
+            {
                 // 自我领悟的归宿已改为 self_room 门牌（digestion 内部提交），
                 // 不再追加 char.selfInsights；这里只做结果摘要展示
                 const parts: string[] = [];
@@ -2016,22 +2390,14 @@ export default function MemoryPalaceApp() {
                 // 门牌整理是交给云端跑的（页面关着也能跑完），交出去就返回，门牌得过几分钟
                 // 才动。手动消化时用户刚盯着「正在整理门牌…」一路看到这里，不说这一句的话
                 // 他看到的就是整理阶段一闪而过、门牌纹丝不动，跟没跑过一模一样。
-                if (result.plateCloudPending) parts.push('门牌整理在云端跑，结果晚几分钟落地');
-                setDigestResult(parts.length > 0 ? `[ok]${parts.join('，')}` : '没有变化');
+                if (result.plateCloudPending) parts.push('门牌整理正在云端进行，结果将在几分钟后更新');
+                setNote(key, parts.length > 0 ? `[ok]${parts.join('，')}` : '没有变化');
+                if (result.restError) throw new Error(`云端已审视的部分已写入，其余记忆未审视。${failureText(result.restError)}`);
             }
-            loadStats();
-            // 消化日志面板开着的话，刷新出刚落的这条报告
-            if (digestReports !== null) {
-                try { setDigestReports(await DigestReportDB.getByCharId(char.id)); } catch { /* ignore */ }
-            }
-        } catch (err: any) {
-            setDigestResult(`[err]消化失败：${err.message}`);
-        } finally {
-            setDigesting(false);
-        }
+        });
     };
 
-    /** 彻底删除一条记忆（node + vector + links + EventBox 成员引用 + 远程同步） */
+    /** 彻底删除一条记忆：问清日度档案备份怎么处理后交给 deleteMemoryNode */
     const deleteMemory = async (nodeId: string) => {
         const node = await MemoryNodeDB.getById(nodeId);
         if (!node) return true;
@@ -2039,43 +2405,66 @@ export default function MemoryPalaceApp() {
         const hasBackup = character?.memories?.some(memory => memory.palaceMemoryId === nodeId);
         const choice = hasBackup ? await askLinkedArchiveDeletion() : undefined;
         if (choice === null) return false;
-        // 先从 EventBox 中移除（若属于某盒）
-        try { await removeMemoryFromBox(nodeId); } catch { /* ignore */ }
-        // 删关联
-        const links = await MemoryLinkDB.getByNodeId(nodeId);
-        for (const link of links) {
-            await MemoryLinkDB.delete(link.id);
-        }
-        // 删向量（本地）
-        const { MemoryVectorDB } = await import('../utils/memoryPalace');
-        await MemoryVectorDB.delete(nodeId);
-        // 删向量（远程同步）
-        if (remoteVectorConfig?.enabled && remoteVectorConfig.initialized) {
-            import('../utils/memoryPalace/supabaseVector').then(({ deleteVector }) =>
-                deleteVector(remoteVectorConfig, nodeId).catch(() => {})
-            );
-        }
-        // 删节点
-        await deleteNodeAndLinkedArchive(node, choice);
+        await deleteMemoryNode(nodeId, { archiveChoice: choice, remoteVectorConfig });
         return true;
+    };
+
+    /** 批量按年/月/日局部修改选中记忆的日期（单选或多选共用，留空字段保留原值） */
+    const handleBatchUpdateDate = async () => {
+        if (selectedIds.size === 0 || !char || updatingDates) return;
+        let patch;
+        try {
+            patch = parsePartialDateDraft(batchDateDraft, { requireAtLeastOne: true });
+        } catch (error: any) {
+            addToast(error?.message || '日期格式无效', 'error');
+            return;
+        }
+        setUpdatingDates(true);
+        try {
+            const updatedNodes = await batchUpdateMemoryDates(selectedIds, patch, remoteVectorConfig);
+            syncUpdatedNodesInLists(updatedNodes);
+            updateCharacter(char.id, latest => {
+                const memories = syncLinkedArchiveFragmentDates(latest.memories, updatedNodes);
+                return memories ? { memories } : {};
+            });
+            addToast(`已修改 ${updatedNodes.length} 条记忆的日期`, 'success');
+            resetSelectionState(false);
+            loadStats();
+        } catch (error: any) {
+            addToast(error?.message || '修改日期失败，请重试', 'error');
+        } finally {
+            setUpdatingDates(false);
+        }
     };
 
     /** 批量删除选中的记忆 */
     const handleBatchDelete = async () => {
         if (selectedIds.size === 0 || !char) return;
+        const confirmed = await requestConfirm({
+            title: '批量删除记忆？',
+            message: `确定删除选中的 ${selectedIds.size} 条记忆吗？删除后无法恢复。`,
+            confirmText: '删除',
+            variant: 'danger',
+        });
+        if (!confirmed) return;
         setDeleting(true);
         try {
+            const deletedIds = new Set<string>();
             for (const id of selectedIds) {
                 if (!await deleteMemory(id)) break;
+                deletedIds.add(id);
             }
-            // 刷新房间数据
             if (selectedRoom) {
                 const nodes = await MemoryNodeDB.getByRoom(char.id, selectedRoom);
                 nodes.sort((a: MemoryNode, b: MemoryNode) => b.createdAt - a.createdAt);
                 setRoomNodes(nodes);
             }
-            setSelectedIds(new Set());
-            setSelectMode(false);
+            if (deletedIds.size > 0) {
+                setAllNodes(prev => prev.filter(n => !deletedIds.has(n.id)));
+                setPinnedNodes(prev => prev.filter(n => !deletedIds.has(n.id)));
+                setGlobalSearchResults(prev => prev.filter(n => !deletedIds.has(n.id)));
+            }
+            resetSelectionState(false);
             loadStats();
         } catch (error) {
             addToast(error instanceof Error ? error.message : '删除失败，请重试', 'error');
@@ -2091,7 +2480,10 @@ export default function MemoryPalaceApp() {
             if (!await deleteMemory(nodeId)) return;
             setSelectedNode(null);
             setView(prevView);
-            if (prevView === 'room' && selectedRoom && char) {
+            if (prevView === 'palace') {
+                setPinnedNodes(prev => prev.filter(n => n.id !== nodeId));
+                setGlobalSearchResults(prev => prev.filter(n => n.id !== nodeId));
+            } else if (prevView === 'room' && selectedRoom && char) {
                 const nodes = await MemoryNodeDB.getByRoom(char.id, selectedRoom);
                 nodes.sort((a: MemoryNode, b: MemoryNode) => b.createdAt - a.createdAt);
                 setRoomNodes(nodes);
@@ -2123,8 +2515,20 @@ export default function MemoryPalaceApp() {
             : '即将清空【本地】所有记忆宫殿数据（云端保留）。\n\n' +
               '包括所有角色的记忆节点、向量、关联、事件盒、高水位标记。\n\n' +
               '此操作不可撤销。确定继续？';
-        if (!confirm(firstPrompt)) return;
-        if (!confirm('再次确认：真的要清空？')) return;
+        const firstConfirmed = await requestConfirm({
+            title: includeRemote ? '清空本地与云端记忆宫殿？' : '清空本地记忆宫殿？',
+            message: <span className="whitespace-pre-line">{firstPrompt}</span>,
+            confirmText: '继续',
+            variant: 'danger',
+        });
+        if (!firstConfirmed) return;
+        const secondConfirmed = await requestConfirm({
+            title: '再次确认清空',
+            message: '确定要清空吗？此操作不可撤销。',
+            confirmText: '确定清空',
+            variant: 'danger',
+        });
+        if (!secondConfirmed) return;
 
         setWiping(true);
         setWipeResult(null);
@@ -2148,8 +2552,10 @@ export default function MemoryPalaceApp() {
                 if (count > 0) parts.push(`${STORE_LABELS[store] || store} ${count}`);
             }
             const breakdown = parts.length > 0 ? `（${parts.join('、')}）` : '';
-            const msg = `本地已清空${breakdown}；高水位 ${result.highWatermarks} 条`
-                + (result.remoteAttempted ? `；云端向量 ${result.remote} 行` : '；云端未清');
+            const remoteNote = !result.remoteAttempted
+                ? '；云端未清空'
+                : (result.remoteError ? `；⚠️ 云端向量清空失败（${result.remoteError}）` : `；云端向量 ${result.remote} 行`);
+            const msg = `${result.remoteError ? '[err]' : ''}本地已清空${breakdown}；高水位 ${result.highWatermarks} 条${remoteNote}`;
             setWipeResult(msg);
             await loadStats();
         } catch (e: any) {
@@ -2173,7 +2579,7 @@ export default function MemoryPalaceApp() {
             const c = data.characters[0]?.counts;
             const nodeCount = c?.nodes ?? 0;
             if (nodeCount === 0) {
-                setExportResult('[warn]当前角色还没有记忆宫殿节点，没什么可导出的');
+                setExportResult('[warn]当前角色暂无记忆宫殿节点，无可导出的内容');
                 return;
             }
             // 导出前明文密钥体检 + 二次确认（记忆宫殿正常不含密钥 → 提示「安全，可分享」）。
@@ -2209,17 +2615,22 @@ export default function MemoryPalaceApp() {
             const text = await fileObj.text();
             const data = JSON.parse(text);
             if (!isMemoryPalaceExportFile(data)) {
-                setImportResult('[err]这不是 SullyOS·糯米机 记忆宫殿导出文件');
+                setImportResult('[err]该文件不是 SullyOS·糯米机 记忆宫殿导出文件');
                 return;
             }
             const totalNodes = data.characters.reduce((s, c) => s + (c.nodes?.length || 0), 0);
             const hadVectors = data.includeVectors;
-            if (!confirm(
-                `即将把文件里的 ${totalNodes} 条记忆合并进【${char.name}】的记忆宫殿。\n\n`
-                + `· 不会覆盖现有记忆，是追加合并（重复导入会得到多份副本）。\n`
-                + (hadVectors ? '· 文件含向量，将一并导入。\n' : '· 文件不含向量，导入后这些记忆需重建向量才能被语义检索。\n')
-                + `\n确定继续？`
-            )) return;
+            const confirmed = await requestConfirm({
+                title: `导入 ${totalNodes} 条记忆？`,
+                message: (
+                    <span className="whitespace-pre-line">
+                        {`即将把文件中的 ${totalNodes} 条记忆合并至【${char.name}】的记忆宫殿。\n\n· 不会覆盖现有记忆，仅追加合并（重复导入会产生多份副本）。\n${hadVectors ? '· 文件含向量，将一并导入。' : '· 文件不含向量，导入后这些记忆需重建向量才能被语义检索。'}`}
+                    </span>
+                ),
+                confirmText: '导入合并',
+                variant: 'warning',
+            });
+            if (!confirmed) return;
 
             const result = await importMemoryPalace(data, char.id);
             trackEvent('导入记忆宫殿备份');
@@ -2227,7 +2638,7 @@ export default function MemoryPalaceApp() {
             const platePart = result.roomPlateEntries > 0 ? `、${result.roomPlateEntries} 条门牌认知` : '';
             setImportResult(
                 `[ok]已导入 ${result.nodes} 条记忆、${result.eventBoxes} 个事件盒、${result.anticipations} 个期盼${vecPart}${platePart}`
-                + (hadVectors ? '' : '（无向量，建议到「全局设置」重建向量后再用语义检索）')
+                + (hadVectors ? '' : '（无向量，建议前往「全局设置」重建向量后再使用语义检索）')
             );
             await loadStats();
         } catch (err: any) {
@@ -2239,32 +2650,32 @@ export default function MemoryPalaceApp() {
 
     /** 外部原始文本 → 保真清洗 → 向量宫殿 + 神经链接传统档案双写。 */
     const handleExternalMemoryImport = async () => {
-        if (!char || externalImporting) return;
+        if (!char || externalRun.running) return;
+        const key = memoryRunKey.externalImport(char.id);
         const text = externalMemoryText.trim();
         if (!text) {
-            setExternalImportResult('[err]请先粘贴要搬家的记忆文本');
+            setNote(key, '[err]请先粘贴待导入的记忆文本');
             return;
         }
         if (externalLengthInfo.overLimit) {
-            setExternalImportResult(`[err]${getExternalMemoryOverLimitMessage(externalMemoryText)}`);
+            setNote(key, `[err]${getExternalMemoryOverLimitMessage(externalMemoryText)}`);
             return;
         }
         const emb = memoryPalaceConfig.embedding;
-        const llm = memoryPalaceConfig.lightLLM;
+        const llm = resolveMemoryPalaceLlm(memoryPalaceConfig.lightLLM, apiConfig);
         if (!emb?.baseUrl || !emb?.apiKey || !emb?.model) {
-            setExternalImportResult('[err]请先在记忆宫殿设置中配置 Embedding API');
+            setNote(key, '[err]请先在记忆宫殿设置中配置 Embedding API');
             return;
         }
-        if (!llm?.baseUrl || !llm?.apiKey || !llm?.model) {
-            setExternalImportResult('[err]请先在记忆宫殿设置中配置副 API');
+        if (!hasRunnableMemoryPalaceLlm(llm)) {
+            setNote(key, '[err]请先在设置中配置主 API 或在记忆宫殿设置中配置副 API');
             return;
         }
 
         const target = { id: char.id, name: char.name };
-        setExternalImporting(true);
-        setExternalImportResult(null);
-        setExternalImportProgress('准备搬家：只整理时间和结构，不压缩内容…');
-        try {
+        setNote(key, null);
+        await externalRun.run('正在准备导入', async gen => {
+            rememberRunInput(key, text);
             const {
                 importExternalMemoryText,
                 mergePalaceFragmentsIntoMemories,
@@ -2273,41 +2684,29 @@ export default function MemoryPalaceApp() {
                 text,
                 target.id,
                 target.name,
-                emb,
-                llm,
+                { ...emb, signal: gen.signal },
+                { ...llm, signal: gen.signal },
                 userProfile?.name || '',
-                stage => setExternalImportProgress(stage),
+                stage => gen.progress(stage),
             );
-            if (result.error === 'lock') {
-                setExternalImportResult('[err]这个角色已有其它记忆任务正在运行，请稍后再试');
-            } else if (result.error === 'no_memories') {
-                setExternalImportResult('[warn]没有整理出可导入的记忆，请检查原文或副 API 返回');
-            } else if (result.error) {
-                setExternalImportResult(`[err]搬家失败：${result.error}`);
-            } else {
-                // 与全自动总结水位线共用同一个桥接器：把本次真正写入向量库的
-                // 同一批节点按日期合并进角色 memories。外部导入没有消息 ID，
-                // 因此只双写记忆，不推进 hideBeforeMessageId / 聊天水位线。
-                setExternalImportProgress(`正在把同一批记忆同步到【${target.name}】的神经链接档案…`);
-                const latestMemories = characters.find(c => c.id === target.id)?.memories || [];
-                const mergedMemories = mergePalaceFragmentsIntoMemories(
-                    latestMemories,
-                    result.archiveFragments,
-                );
-                updateCharacter(target.id, { memories: mergedMemories });
-                setExternalImportResult(
-                    `[ok]已放入【${target.name}】：${result.stored} 条向量记忆；同一批内容已同步到神经链接档案`
-                    + (result.skipped ? `，${result.skipped} 条重复内容已跳过` : ''),
-                );
-                setExternalMemoryText('');
-                await loadStats();
-            }
-        } catch (error: any) {
-            setExternalImportResult(`[err]搬家失败：${error?.message || error}`);
-        } finally {
-            setExternalImporting(false);
-            setExternalImportProgress('');
-        }
+            if (result.error === 'lock') throw new Error('该角色有其他记忆任务正在运行。请稍后再试。');
+            if (result.error === 'no_memories') throw new Error('未整理出可导入的记忆。请检查原文内容。');
+            const failedBatch = result.batches.find(batch => !batch.ok);
+            if (failedBatch) throw new Error(`第 ${failedBatch.index} / ${failedBatch.total} 批清洗失败，本次未写入任何记忆。原因：${failureText(failedBatch.cause)}`, { cause: failedBatch.cause });
+            if (result.error) throw result.cause ?? new Error(result.error);
+            // 向量已经入库，这时才点停止也要把同一批写进档案，否则宫殿里有、神经链接里没有。
+            // 与全自动总结水位线共用同一个桥接器：把本次真正写入向量库的同一批节点按日期合并进角色 memories。
+            // 外部导入没有消息 ID，因此只双写记忆，不推进 hideBeforeMessageId / 聊天水位线。
+            gen.progress('正在同步至神经链接档案');
+            const found = await writeBackToCharacter(updateCharacter, target.id, latest => ({
+                memories: mergePalaceFragmentsIntoMemories(latest.memories || [], result.archiveFragments),
+            }));
+            setNote(key, !found ? '[warn]角色已删除，神经链接档案未写入' :
+                `[ok]已导入至【${target.name}】：${result.stored} 条向量记忆；同一批内容已同步至神经链接档案`
+                + (result.skipped ? `，${result.skipped} 条重复内容已跳过` : ''),
+            );
+            rememberRunInput(key, undefined);
+        });
     };
 
     const handleClearMigrated = async () => {
@@ -2319,7 +2718,7 @@ export default function MemoryPalaceApp() {
             for (const node of migrated) {
                 if (!await deleteMemory(node.id)) break;
             }
-            setMigrationResult(`已清除 ${migrated.length} 条迁移数据`);
+            setNote(memoryRunKey.migrate(char.id), `已清除 ${migrated.length} 条迁移数据`);
             loadStats();
         } finally {
             setDeleting(false);
@@ -2335,6 +2734,7 @@ export default function MemoryPalaceApp() {
         });
     };
 
+    const renderView = () => {
     // ─── 入口页：选角色（picker）─ view='picker' 或未选择 activeCharacterId 时渲染 ─────
     //     退出按钮在这里才真正关闭 App；其它 view 的"← 返回"只回到这一层
 
@@ -2342,8 +2742,8 @@ export default function MemoryPalaceApp() {
         return (
             <div
                 style={{
-                    paddingLeft: 20, paddingRight: 20, paddingBottom: 28, paddingTop: SAFE_PAD_TOP,
-                    maxHeight: '100%', overflowY: 'auto',
+                    ...safeSidePad(20), paddingBottom: 28, paddingTop: SAFE_PAD_TOP,
+                    maxHeight: '100%', overflowY: 'auto', overflowX: 'hidden',
                     background: 'linear-gradient(180deg, #faf5ff 0%, #f5f3ff 40%, #ffffff 100%)',
                     minHeight: '100%',
                     position: 'relative',
@@ -2368,19 +2768,7 @@ export default function MemoryPalaceApp() {
                 />
 
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 24, position: 'relative', zIndex: 1 }}>
-                    <div
-                        onClick={closeApp}
-                        style={{
-                            fontSize: 12, color: '#7c3aed', cursor: 'pointer',
-                            padding: '6px 12px', display: 'inline-flex', alignItems: 'center', gap: 6,
-                            borderRadius: 999, background: 'rgba(124,58,237,0.08)',
-                            border: '1px solid rgba(124,58,237,0.15)', fontWeight: 600,
-                            letterSpacing: '0.04em',
-                        }}
-                    >
-                        <Icon name="arrow-left" size={11} />
-                        <span>退出</span>
-                    </div>
+                    <BackButton onClick={closeApp} aria-label="退出记忆宫殿" className={MP_BACK_CLS} />
                     <div
                         onClick={() => setView('globalSettings')}
                         title="记忆宫殿全局配置（API 等）"
@@ -2440,7 +2828,7 @@ export default function MemoryPalaceApp() {
                             <div style={{ fontSize: 12, fontWeight: 700, color: '#78350f' }}>
                                 未配置 Embedding API
                             </div>
-                            <div style={{ fontSize: 10, color: '#92400e', marginTop: 2 }}>
+                            <div style={{ fontSize: 12, color: '#92400e', marginTop: 2 }}>
                                 点击此处进入全局配置 · 不配置则无法向量化
                             </div>
                         </div>
@@ -2472,8 +2860,8 @@ export default function MemoryPalaceApp() {
                     >
                         记忆宫殿
                     </div>
-                    <div style={{ fontSize: 12, color: '#8b5cf6', opacity: 0.8, letterSpacing: '0.04em' }}>
-                        选择一个角色 · 开启 Ta 的七房间思维空间
+                    <div style={{ fontSize: 12, color: '#7c3aed', letterSpacing: '0.04em' }}>
+                        选择一个角色 · 开启 TA 的七房间思维空间
                     </div>
                 </div>
 
@@ -2484,13 +2872,13 @@ export default function MemoryPalaceApp() {
                 {characters.length === 0 ? (
                     <div
                         style={{
-                            textAlign: 'center', color: '#9ca3af', fontSize: 13, marginTop: 40,
+                            textAlign: 'center', color: '#6b7280', fontSize: 13, marginTop: 40,
                             padding: 32, borderRadius: 24, background: 'rgba(255,255,255,0.6)',
                             border: '1px dashed #ddd6fe',
                             position: 'relative', zIndex: 1,
                         }}
                     >
-                        还没有角色——去神经链接创建一个吧
+                        暂无角色，请前往神经链接创建
                     </div>
                 ) : (
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 14, position: 'relative', zIndex: 1 }}>
@@ -2498,11 +2886,12 @@ export default function MemoryPalaceApp() {
                             const isActive = c.id === activeCharacterId;
                             const palaceOn = !!(c as any).memoryPalaceEnabled;
                             const autoOn = !!(c as any).autoArchiveEnabled;
-                            const syncing = autoArchiveSyncingId === c.id;
 
                             return (
+                                <RunState key={c.id} runKey={memoryRunKey.historySync(c.id)}>{syncRun => {
+                                const syncing = syncRun.running;
+                                return (
                                 <div
-                                    key={c.id}
                                     style={{
                                         position: 'relative',
                                         borderRadius: 22,
@@ -2568,9 +2957,9 @@ export default function MemoryPalaceApp() {
                                                 </div>
                                                 <div
                                                     style={{
-                                                        fontSize: 10, fontWeight: 600, letterSpacing: '0.12em',
+                                                        fontSize: 11, fontWeight: 600, letterSpacing: '0.12em',
                                                         textTransform: 'uppercase',
-                                                        color: palaceOn ? '#7c3aed' : '#9ca3af',
+                                                        color: palaceOn ? '#7c3aed' : '#6b7280',
                                                     }}
                                                 >
                                                     {palaceOn ? (syncing ? '同步中' : '已就绪') : '未启用'}
@@ -2627,7 +3016,7 @@ export default function MemoryPalaceApp() {
                                                         </div>
                                                         <div
                                                             style={{
-                                                                fontSize: 10, color: '#9ca3af', marginTop: 1,
+                                                                fontSize: 12, color: '#6b7280', marginTop: 1,
                                                                 overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
                                                             }}
                                                         >
@@ -2706,13 +3095,11 @@ export default function MemoryPalaceApp() {
                                                         </div>
                                                         <div
                                                             style={{
-                                                                fontSize: 10, color: '#9ca3af', marginTop: 1,
+                                                                fontSize: 12, color: '#6b7280', marginTop: 1,
                                                                 overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
                                                             }}
                                                         >
-                                                            {syncing
-                                                                ? autoArchiveSyncProgress || '追平中...'
-                                                                : '自动归档 · 推水位线 · 隐藏已总结'}
+                                                            自动归档 · 推进水位线 · 隐藏已总结
                                                         </div>
                                                     </div>
                                                 </div>
@@ -2754,6 +3141,15 @@ export default function MemoryPalaceApp() {
                                                     />
                                                 </label>
                                             </div>
+                                            <div onClick={e => e.stopPropagation()}>
+                                                <GenerationStatus layout="inline" generation={syncRun} onRetry={() => void syncHistory(c.id, c.name)} />
+                                                {palaceOn && autoOn && !syncing && !syncRun.failure && recallRunInput<boolean>(historySyncPendingKey(c.id)) && (
+                                                    <div className="flex items-center gap-2.5 rounded-2xl bg-slate-50 px-3 py-1.5 text-[13px] text-slate-600">
+                                                        <span className="min-w-0 flex-1">历史消息尚未同步完成</span>
+                                                        <button type="button" onClick={() => void syncHistory(c.id, c.name)} className="min-h-[40px] shrink-0 rounded-xl bg-white px-3.5 font-bold text-slate-700 ring-1 ring-slate-200 active:scale-95">继续</button>
+                                                    </div>
+                                                )}
+                                            </div>
 
                                             {palaceOn && autoOn && (
                                                 <MemoryWaterlineEditor
@@ -2772,12 +3168,13 @@ export default function MemoryPalaceApp() {
                                         </div>
                                     </div>
                                 </div>
+                                ); }}</RunState>
                             );
                         })}
                     </div>
                 )}
 
-                {/* 全自动记忆追平确认弹窗（替代原生 confirm） */}
+                {/* 全自动记忆的历史消息同步确认弹窗（替代原生 confirm） */}
                 {autoArchiveConfirm && (
                     <div
                         style={{
@@ -2796,6 +3193,7 @@ export default function MemoryPalaceApp() {
                     >
                         <div
                             onClick={e => e.stopPropagation()}
+                            className="short:max-h-full short:!overflow-y-auto"
                             style={{
                                 width: '100%', maxWidth: 360,
                                 borderRadius: 28, overflow: 'hidden',
@@ -2831,8 +3229,8 @@ export default function MemoryPalaceApp() {
                                 <div style={{ fontSize: 17, fontWeight: 800, color: '#1f1147', letterSpacing: '-0.01em' }}>
                                     全自动记忆已开启
                                 </div>
-                                <div style={{ fontSize: 12, color: '#7c3aed', marginTop: 4, opacity: 0.85 }}>
-                                    {autoArchiveConfirm.charName} · 历史消息追平
+                                <div style={{ fontSize: 12, color: '#7c3aed', marginTop: 4 }}>
+                                    {autoArchiveConfirm.charName} · 历史消息同步
                                 </div>
                             </div>
 
@@ -2851,11 +3249,11 @@ export default function MemoryPalaceApp() {
                                             border: '1px solid rgba(167,139,250,0.2)',
                                         }}
                                     >
-                                        <div style={{ fontSize: 9, fontWeight: 700, color: '#a78bfa', letterSpacing: '0.16em', textTransform: 'uppercase' }}>未同步</div>
+                                        <div style={{ fontSize: 11, fontWeight: 700, color: '#7c3aed', letterSpacing: '0.16em', textTransform: 'uppercase' }}>未同步</div>
                                         <div style={{ fontSize: 22, fontWeight: 800, color: '#4c1d95', marginTop: 4, fontFamily: `'Space Grotesk', sans-serif`, lineHeight: 1 }}>
                                             {autoArchiveConfirm.unprocessedCount}
                                         </div>
-                                        <div style={{ fontSize: 10, color: '#8b5cf6', marginTop: 2 }}>条历史消息</div>
+                                        <div style={{ fontSize: 11, color: '#7c3aed', marginTop: 2 }}>条历史消息</div>
                                     </div>
                                     <div
                                         style={{
@@ -2864,18 +3262,18 @@ export default function MemoryPalaceApp() {
                                             border: '1px solid rgba(236,72,153,0.2)',
                                         }}
                                     >
-                                        <div style={{ fontSize: 9, fontWeight: 700, color: '#ec4899', letterSpacing: '0.16em', textTransform: 'uppercase' }}>预计</div>
+                                        <div style={{ fontSize: 11, fontWeight: 700, color: '#be185d', letterSpacing: '0.16em', textTransform: 'uppercase' }}>预计</div>
                                         <div style={{ fontSize: 22, fontWeight: 800, color: '#9d174d', marginTop: 4, fontFamily: `'Space Grotesk', sans-serif`, lineHeight: 1 }}>
                                             ~{autoArchiveConfirm.minutes}
                                             <span style={{ fontSize: 13, fontWeight: 700, marginLeft: 2 }}>分钟</span>
                                         </div>
-                                        <div style={{ fontSize: 10, color: '#db2777', marginTop: 2 }}>保持应用打开</div>
+                                        <div style={{ fontSize: 12, color: '#be185d', marginTop: 2 }}>保持应用打开</div>
                                     </div>
                                 </div>
 
                                 {/* 说明 */}
-                                <div style={{ fontSize: 11, color: '#64748b', lineHeight: 1.7, padding: '4px 2px' }}>
-                                    追平会把过往未同步的消息分批交给副 API 处理、自动归档并推进水位线。
+                                <div style={{ fontSize: 12, color: '#64748b', lineHeight: 1.7, padding: '4px 2px' }}>
+                                    同步时，过往未处理的消息会分批交由副 API 处理，自动归档并推进水位线。
                                 </div>
                             </div>
 
@@ -2890,13 +3288,7 @@ export default function MemoryPalaceApp() {
                                     onClick={() => {
                                         const conf = autoArchiveConfirm;
                                         setAutoArchiveConfirm(null);
-                                        runAutoArchiveCatchUp({
-                                            charId: conf.charId,
-                                            charName: conf.charName,
-                                            unprocessedCount: conf.unprocessedCount,
-                                            mpEmb: conf.mpEmb,
-                                            mpLLM: conf.mpLLM,
-                                        });
+                                        void syncHistory(conf.charId, conf.charName);
                                     }}
                                     style={{
                                         padding: '13px 0', borderRadius: 16,
@@ -2909,7 +3301,7 @@ export default function MemoryPalaceApp() {
                                     }}
                                 >
                                     <Icon name="bolt" size={14} />
-                                    立即追平历史
+                                    立即同步历史消息
                                 </button>
                                 <button
                                     onClick={() => {
@@ -2924,7 +3316,7 @@ export default function MemoryPalaceApp() {
                                         color: '#7c3aed', fontSize: 13, fontWeight: 600,
                                     }}
                                 >
-                                    稍后按所选档位慢慢处理
+                                    稍后按所选档位逐步处理
                                 </button>
                             </div>
                         </div>
@@ -2937,7 +3329,7 @@ export default function MemoryPalaceApp() {
     // The pixel home keeps its existing per-character IndexedDB records. Opening
     // it does not require enabling memory extraction or changing the active owner.
     if (view === 'pixelHome' && char) {
-        return <React.Suspense fallback={<div role="status" className="h-full grid place-items-center bg-slate-900 text-slate-200">正在打开像素家园…</div>}>
+        return <React.Suspense fallback={<div role="status" className="h-full grid place-items-center bg-slate-900 text-slate-200" data-statusbar-tone="light">正在打开像素家园…</div>}>
             <PixelHomeView key={char.id} charId={char.id} charName={char.name} charAvatar={char.avatar} userName={userProfile?.name || '用户'} onBack={()=>setView('palace')} navigation={<CharacterHomePages pixel onChange={setView}/>} />
         </React.Suspense>;
     }
@@ -2948,15 +3340,12 @@ export default function MemoryPalaceApp() {
 
     if (char && !char.memoryPalaceEnabled && view !== 'globalSettings') {
         return (
-            <div style={{ paddingLeft: 16, paddingRight: 16, paddingBottom: 16, paddingTop: SAFE_PAD_TOP, maxHeight: '100%', overflowY: 'auto' }}>
-                <div
-                    onClick={() => setView('picker')}
-                    style={{ fontSize: 13, color: '#6b7280', cursor: 'pointer', marginBottom: 16, padding: '4px 0' }}
-                >
-                    ← 返回
+            <div style={{ ...safeSidePad(16), paddingBottom: 16, paddingTop: SAFE_PAD_TOP, maxHeight: '100%', overflowY: 'auto' }}>
+                <div style={{ marginBottom: 8 }}>
+                    <BackButton onClick={() => setView('picker')} aria-label="返回选择角色" className={MP_BACK_CLS} />
                 </div>
                 <CharacterHomePages onChange={setView} />
-                <div style={{ textAlign: 'center', color: '#9ca3af' }}>
+                <div style={{ textAlign: 'center', color: '#6b7280' }}>
                     <div style={{ marginBottom: 16, color: '#c4b5fd', display: 'inline-flex' }}>
                         <Icon name="palace" size={56} />
                     </div>
@@ -3011,17 +3400,21 @@ export default function MemoryPalaceApp() {
         v <= 0.5 ? '偶尔会想起旧事' :
         v <= 0.8 ? '敏感，容易纠结旧事' : '执念很深，难以释怀';
 
-    if (char && detectingPersonality && view !== 'globalSettings') {
+    if (char && personalityRun.running && view !== 'globalSettings') {
         return (
-            <div style={{ paddingLeft: 32, paddingRight: 32, paddingBottom: 32, paddingTop: SAFE_PAD_TOP, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', minHeight: 300 }}>
+            <div style={{ ...safeSidePad(32), paddingBottom: 32, paddingTop: SAFE_PAD_TOP, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', minHeight: 300 }}>
                 <div style={{ marginBottom: 16, color: '#7c3aed', animation: 'pulse 2s ease-in-out infinite', display: 'inline-flex' }}>
                     <Icon name="crystal" size={40} />
                 </div>
                 <div style={{ fontSize: 15, fontWeight: 700, color: '#4b5563', marginBottom: 8 }}>
                     正在分析 {char.name} 的性格特征…
                 </div>
-                <div style={{ fontSize: 12, color: '#9ca3af', textAlign: 'center', lineHeight: 1.6 }}>
+                <div style={{ fontSize: 12, color: '#6b7280', textAlign: 'center', lineHeight: 1.6 }}>
                     根据角色人设和已有记忆<br />判断认知风格与反刍倾向
+                </div>
+                <div style={{ display: 'flex', gap: 10, marginTop: 20 }}>
+                    <button onClick={() => setView('picker')} style={{ minHeight: 40, padding: '0 18px', borderRadius: 12, border: 'none', background: 'transparent', fontSize: 13, fontWeight: 600, color: '#6b7280', cursor: 'pointer' }}>返回</button>
+                    <button onClick={personalityRun.stop} disabled={!personalityRun.canStop} style={{ minHeight: 40, padding: '0 18px', borderRadius: 12, border: '1px solid #ddd6fe', background: 'white', fontSize: 13, fontWeight: 700, color: '#7c3aed', cursor: 'pointer' }}>停止</button>
                 </div>
             </div>
         );
@@ -3029,7 +3422,7 @@ export default function MemoryPalaceApp() {
 
     if (char && pendingPersonality && view !== 'globalSettings') {
         return (
-            <div style={{ paddingLeft: 24, paddingRight: 24, paddingBottom: 24, paddingTop: SAFE_PAD_TOP, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', minHeight: 300 }}>
+            <div style={{ ...safeSidePad(24), paddingBottom: 24, paddingTop: SAFE_PAD_TOP, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', minHeight: 300 }}>
                 <div style={{ marginBottom: 12, color: '#7c3aed', display: 'inline-flex' }}>
                     <Icon name="mask" size={40} />
                 </div>
@@ -3043,7 +3436,7 @@ export default function MemoryPalaceApp() {
                 }}>
                     {/* 认知风格 */}
                     <div style={{ padding: '16px 20px', borderBottom: '1px solid #f3f4f6' }}>
-                        <div style={{ fontSize: 11, color: '#9ca3af', marginBottom: 4 }}>认知风格</div>
+                        <div style={{ fontSize: 11, color: '#6b7280', marginBottom: 4 }}>认知风格</div>
                         <div style={{ fontSize: 18, fontWeight: 700, color: '#7c3aed' }}>
                             {STYLE_LABELS[pendingPersonality.style] || pendingPersonality.style}
                         </div>
@@ -3053,7 +3446,7 @@ export default function MemoryPalaceApp() {
                     </div>
                     {/* 反刍倾向 */}
                     <div style={{ padding: '16px 20px', borderBottom: '1px solid #f3f4f6' }}>
-                        <div style={{ fontSize: 11, color: '#9ca3af', marginBottom: 4 }}>反刍倾向</div>
+                        <div style={{ fontSize: 11, color: '#6b7280', marginBottom: 4 }}>反刍倾向</div>
                         <div style={{ display: 'flex', alignItems: 'baseline', gap: 8 }}>
                             <span style={{ fontSize: 18, fontWeight: 700, color: '#7c3aed' }}>
                                 {pendingPersonality.ruminationTendency.toFixed(1)}
@@ -3076,20 +3469,14 @@ export default function MemoryPalaceApp() {
                 <div style={{ display: 'flex', gap: 10, marginTop: 20, width: '100%', maxWidth: 320 }}>
                     <button
                         onClick={() => {
-                            // 防御：只把结果应用到产生它的角色
-                            if (pendingPersonalityCharId && pendingPersonalityCharId !== char.id) {
-                                setPendingPersonality(null);
-                                setPendingPersonalityCharId(null);
-                                return;
-                            }
                             updateCharacter(char.id, {
                                 personalityStyle: pendingPersonality.style,
                                 ruminationTendency: pendingPersonality.ruminationTendency,
                             } as any);
+                            void savePersonalityMemory(char.id, pendingPersonality).catch(error => console.warn('🎭 自我认知记忆保存失败', error));
                             // 标记已定过人格，之后永不自动重测
                             try { localStorage.setItem(`mp_personality_tried_${char.id}`, '1'); } catch {}
-                            setPendingPersonality(null);
-                            setPendingPersonalityCharId(null);
+                            clearPendingPersonality();
                         }}
                         style={{
                             flex: 1, padding: '12px 0', borderRadius: 12, border: 'none',
@@ -3101,20 +3488,13 @@ export default function MemoryPalaceApp() {
                     </button>
                     <button
                         onClick={() => {
-                            // 防御：只把跳过写到产生结果的角色
-                            if (pendingPersonalityCharId && pendingPersonalityCharId !== char.id) {
-                                setPendingPersonality(null);
-                                setPendingPersonalityCharId(null);
-                                return;
-                            }
                             // 用默认值，让用户后续在认知参数里改
                             updateCharacter(char.id, {
                                 personalityStyle: 'emotional',
                                 ruminationTendency: 0.3,
                             } as any);
                             try { localStorage.setItem(`mp_personality_tried_${char.id}`, '1'); } catch {}
-                            setPendingPersonality(null);
-                            setPendingPersonalityCharId(null);
+                            clearPendingPersonality();
                         }}
                         style={{
                             padding: '12px 16px', borderRadius: 12, border: '1px solid #e5e7eb',
@@ -3126,7 +3506,7 @@ export default function MemoryPalaceApp() {
                     </button>
                 </div>
 
-                <div style={{ fontSize: 10, color: '#c4c4c4', marginTop: 12, textAlign: 'center' }}>
+                <div style={{ fontSize: 12, color: '#6b7280', marginTop: 12, textAlign: 'center' }}>
                     可在设置页「认知参数」中随时调整
                 </div>
             </div>
@@ -3139,15 +3519,12 @@ export default function MemoryPalaceApp() {
         const isGlobal = view === 'globalSettings';
         const guideSetup = isGlobal && guideStep === 1;
         const backTarget: 'palace' | 'picker' = isGlobal ? 'picker' : 'palace';
-        const backLabel = isGlobal ? '← 返回选择角色' : '← 返回宫殿';
+        const backLabel = isGlobal ? '返回选择角色' : '返回宫殿';
         return (
-            <div data-guide={guideSetup ? 'memory-apis' : undefined} style={{ paddingLeft: 16, paddingRight: 16, paddingBottom: 16, paddingTop: guideSetup ? 16 : SAFE_PAD_TOP, maxHeight: '100%', overflowY: 'auto' }}>
+            <div data-guide={guideSetup ? 'memory-apis' : undefined} style={{ ...safeSidePad(16), paddingBottom: 16, paddingTop: guideSetup ? 16 : SAFE_PAD_TOP, maxHeight: '100%', overflowY: 'auto' }}>
                 {!guideSetup && <>
-                <div
-                    onClick={() => setView(backTarget)}
-                    style={{ fontSize: 13, color: '#6b7280', cursor: 'pointer', marginBottom: 16 }}
-                >
-                    {backLabel}
+                <div style={{ marginBottom: 8 }}>
+                    <BackButton onClick={() => setView(backTarget)} aria-label={backLabel} className={MP_BACK_CLS} />
                 </div>
 
                 <div style={{ textAlign: 'center', marginBottom: 20 }}>
@@ -3157,7 +3534,7 @@ export default function MemoryPalaceApp() {
                     <div style={{ fontSize: 16, fontWeight: 700 }}>
                         {isGlobal ? '记忆宫殿 · 全局配置' : `${char?.name ?? ''} 的记忆设置`}
                     </div>
-                    <div style={{ fontSize: 12, color: '#9ca3af', marginTop: 4 }}>
+                    <div style={{ fontSize: 12, color: '#6b7280', marginTop: 4 }}>
                         {isGlobal ? '所有角色共用同一套 API · 与角色无关' : '仅对当前角色生效'}
                     </div>
                 </div>
@@ -3168,12 +3545,12 @@ export default function MemoryPalaceApp() {
 
                 {!guideSetup && <div style={{ padding: 16, marginBottom: 16, borderRadius: 12, background: '#f5f3ff' }}>
                     <label style={{ display: 'flex', alignItems: 'center', gap: 10, fontWeight: 600 }}>
-                        <input type="checkbox" checked={memoryPalaceConfig.relativeTimeAnnotations === true}
-                            onChange={e => updateMemoryPalaceConfig({ relativeTimeAnnotations: e.target.checked })} />
+                        <Switch size="sm" checked={memoryPalaceConfig.relativeTimeAnnotations === true}
+                            onChange={next => updateMemoryPalaceConfig({ relativeTimeAnnotations: next })} />
                         相对时间补注
                     </label>
                     <p style={{ fontSize: 12, lineHeight: 1.7, margin: '8px 0 0', color: '#6b7280' }}>
-                        默认关闭。开启后，活节点正文和角色召回会显示“昨天〔具体日期〕”。紫色括号由系统生成，修改措辞会自动重算；直接写具体日期就不再补注。
+                        默认关闭。开启后，活节点正文和角色召回会显示“昨天〔具体日期〕”。紫色括号由系统生成，修改措辞后自动重算；直接写具体日期则不再补注。
                         上周按参照日前七天左右标注。封盒摘要不补注；没有可靠来源日期的旧记忆不补注，可自行在原文中写明日期。关闭后隐藏全部补注，保留原文，不重新向量化。
                     </p>
                 </div>}
@@ -3185,170 +3562,46 @@ export default function MemoryPalaceApp() {
                 }}>
                     <div style={{ fontSize: 14, fontWeight: 800, marginBottom: 6, display: 'flex', alignItems: 'center', gap: 6 }}>
                         <Icon name="warning" size={14} />
-                        <span>建议使用超低价模型</span>
+                        <span>兼顾记忆质量与费用</span>
                     </div>
                     记忆宫殿的后台处理（话题切分、记忆提取、关联分析、认知消化）使用下方配置的「副 API」，
-                    日常对话期间每轮会调用几次。<br/>
-                    <b>建议配一个超低价的模型</b>跑后台任务就行，具体选哪家哪款自己对比；按量 vs 按次差别在这个量级下都不大，真想省心自己比一下单价即可。<br/>
-                    <span style={{ fontSize: 11, color: '#b91c1c' }}>
-                        注：「导入旧记忆」是一次性大批量操作，调用次数会明显多于日常，单独见那里的提示。
+                    模型的理解和整理能力会影响记忆质量。<br/>
+                    <b>建议选择比主 API 更便宜、同时能可靠处理记忆的模型</b>，不必只追求最低价格。日常整理按所设节奏触发，并非每条消息都整理。<br/>
+                    <span style={{ fontSize: 12, color: '#b91c1c' }}>
+                        注：「导入旧记忆」是一次性大批量操作，调用次数会明显多于日常，详见该处提示。
                     </span>
                 </div>}
 
                 {/* 副 API 配置 */}
                 <div style={{ background: '#f0fdf4', borderRadius: 16, padding: 16, border: '1px solid #bbf7d0', marginBottom: 16 }}>
-                    <div style={{ fontSize: 12, fontWeight: 700, color: '#166534', marginBottom: 4, display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <div style={{ fontSize: 12, fontWeight: 700, color: '#166534', marginBottom: 8, display: 'flex', alignItems: 'center', gap: 6 }}>
                         <Icon name="robot" size={14} />
                         <span>副 API（后台处理用）</span>
                     </div>
-                    <div style={{ fontSize: 10, color: '#6b7280', marginBottom: 10, lineHeight: 1.6 }}>
-                        用于<b>记忆提取、关联分析、认知消化</b>等后台任务。此配置全局生效，所有角色共用。
-                        <span style={{ color: '#9ca3af' }}>仅作用于记忆宫殿相关流程，不影响主聊天，也不影响情绪感知。</span>
-                    </div>
                     <MainApiMemoryChoice />
-                    {!guideSetup && <div style={{
-                        fontSize: 10, color: '#9a3412', background: '#fff7ed',
-                        border: '1px solid #fed7aa', borderRadius: 8, padding: '6px 8px',
-                        marginBottom: 12, lineHeight: 1.6,
-                    }}>
-                        下方<b>不填</b>（URL 留空）时，记忆宫殿会<b>自动回退用主 API</b> 跑后台处理。
-                        想让后台任务走更便宜的账户 / 不想占主 API 额度，就在这里填一个便宜模型。
-                        看不懂怎么选？直接挑一个<b>每百万 token 几毛钱</b>的模型即可，后台任务不需要推理能力。
-                    </div>}
-
-                    {/* API 预设快速填充 */}
-                    {apiPresets.length > 0 && (
-                        <div style={{ marginBottom: 10 }}>
-                            <label className={labelClass}>从预设导入</label>
-                            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                                {apiPresets.map(p => (
-                                    <button key={p.id} onClick={() => {
-                                        setLightUrl(p.config.baseUrl);
-                                        setLightKey(p.config.apiKey);
-                                        setLightModel(p.config.model);
-                                    }} style={{
-                                        padding: '4px 10px', borderRadius: 8, fontSize: 11, fontWeight: 600,
-                                        border: '1px solid #bbf7d0', background: 'white', color: '#166534',
-                                        cursor: 'pointer',
-                                    }}>
-                                        {p.name}
-                                    </button>
-                                ))}
-                            </div>
-                        </div>
-                    )}
-
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                        <div>
-                            <label className={labelClass}>BASE URL</label>
-                            <input type="text" value={lightUrl} onChange={e => setLightUrl(e.target.value)}
-                                placeholder="https://..." className={inputClass} />
-                        </div>
-                        <div>
-                            <label className={labelClass}>API KEY</label>
-                            <input type="password" value={lightKey} onChange={e => setLightKey(e.target.value)}
-                                placeholder="sk-..." className={inputClass} />
-                        </div>
-                        <div>
-                            <label className={labelClass}>MODEL</label>
-                            <input type="text" value={lightModel} onChange={e => setLightModel(e.target.value)}
-                                placeholder="一个便宜的对话模型名" className={inputClass} />
-                            <div style={{ fontSize: 10, color: '#9ca3af', marginTop: 4, paddingLeft: 4 }}>
-                                填任意一家便宜的<b>对话模型</b>即可（按主 API 一样的填法），自己挑就好。
-                                注意：这里要的是跑后台文字任务的<b>对话</b>模型，<b>不是</b> embedding 向量模型——别填到下面 Embedding 区才该用的那类。
-                            </div>
-                        </div>
-                    </div>
-
-                    <button onClick={handleSaveLightApi}
-                        disabled={!lightUrl.trim() || !lightKey.trim() || !lightModel.trim()}
-                        style={{
-                            width: '100%', marginTop: 12, padding: '10px 0', borderRadius: 12,
-                            border: 'none', fontWeight: 700, fontSize: 13, color: 'white',
-                            background: (!lightUrl.trim() || !lightKey.trim() || !lightModel.trim()) ? '#cbd5e1' : '#16a34a',
-                            cursor: (!lightUrl.trim() || !lightKey.trim() || !lightModel.trim()) ? 'not-allowed' : 'pointer',
-                        }}
-                    >
-                        {lightSaved ? '✓ 已保存' : '保存副 API 配置'}
-                    </button>
-
-                    {/* 测试副 API 连接 */}
-                    <button
-                        onClick={async () => {
-                            if (!lightUrl.trim() || !lightKey.trim() || !lightModel.trim()) return;
-                            setTestingLight(true);
-                            setLightTestResult(null);
-                            try {
-                                const res = await fetch(`${lightUrl.trim().replace(/\/+$/, '')}/chat/completions`, {
-                                    method: 'POST',
-                                    headers: {
-                                        'Content-Type': 'application/json',
-                                        'Authorization': `Bearer ${lightKey.trim()}`,
-                                    },
-                                    body: JSON.stringify({
-                                        model: lightModel.trim(),
-                                        messages: [{ role: 'user', content: 'Hi' }],
-                                        max_tokens: 5,
-                                    }),
-                                });
-                                if (res.ok) {
-                                    const data = await res.json();
-                                    const reply = (data.choices?.[0]?.message?.content || '').toString();
-                                    setLightTestResult(`[ok]连接成功 — 模型回复: "${reply.slice(0, 30)}"`);
-                                } else {
-                                    const text = await res.text().catch(() => '');
-                                    setLightTestResult(`[err]HTTP ${res.status}: ${text.slice(0, 120)}`);
-                                }
-                            } catch (err: any) {
-                                setLightTestResult(`[err]连接失败: ${err?.message || String(err)}`);
-                            } finally {
-                                setTestingLight(false);
-                            }
-                        }}
-                        disabled={testingLight || !lightUrl.trim() || !lightKey.trim() || !lightModel.trim()}
-                        style={{
-                            width: '100%', marginTop: 8, padding: '10px 0', borderRadius: 12,
-                            border: '1px solid #16a34a44', fontWeight: 600, fontSize: 13,
-                            color: '#16a34a', background: 'white',
-                            cursor: (testingLight || !lightUrl.trim() || !lightKey.trim() || !lightModel.trim()) ? 'not-allowed' : 'pointer',
-                            opacity: (!lightUrl.trim() || !lightKey.trim() || !lightModel.trim()) ? 0.5 : 1,
-                        }}
-                    >
-                        {testingLight ? '测试中...' : (
-                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-                                <Icon name="beaker" size={13} />
-                                <span>测试 API 连接</span>
-                            </span>
-                        )}
-                    </button>
-
-                    {lightTestResult && (
-                        <div style={{
-                            marginTop: 8, fontSize: 12, padding: '8px 12px', borderRadius: 8,
-                            background: lightTestResult.startsWith('[ok]') ? '#f0fdf4' : '#fef2f2',
-                            color: lightTestResult.startsWith('[ok]') ? '#16a34a' : '#dc2626',
-                        }}>
-                            <StatusMessage msg={lightTestResult} />
-                        </div>
-                    )}
-
-                    {!guideSetup && !hasLightApi && (
-                        <div style={{ marginTop: 8, fontSize: 11, color: '#a16207', fontWeight: 600, display: 'flex', alignItems: 'center', gap: 5 }}>
-                            <Icon name="warning" size={12} />
-                            <span>副 API 未配置 — 后台处理会<b>回退使用主 API</b>（功能可用，但会占主 API 额度）</span>
-                        </div>
-                    )}
+                    <ApiSlotEditor
+                        slotName="记忆副API"
+                        value={isBlankApiSlot(memoryPalaceConfig.lightLLM) ? undefined : memoryPalaceConfig.lightLLM}
+                        onCommit={(next) => updateMemoryPalaceConfig({ lightLLM: next ?? { baseUrl: '', apiKey: '', model: '' } })}
+                        followButtonLabel="清空并回退主 API"
+                        globalScopeNotice="全局共用 · 所有角色的记忆整理共用此配置"
+                        helperText="留空时自动回退使用全局主对话 API（会消耗主 API 额度）；如需节省主 API 额度，可绑定或填写价格较低的对话模型。"
+                        meta={{ appId: 'memory_palace', appName: '记忆宫殿' }}
+                    />
                 </div>
 
                 {/* Embedding API */}
                 <div data-guide="embedding" style={{ background: '#f8f7ff', borderRadius: 16, padding: 16, border: '1px solid #e9e5ff' }}>
-                    <div style={{ fontSize: 12, fontWeight: 700, color: '#7c3aed', marginBottom: 12, display: 'flex', alignItems: 'center', gap: 6 }}>
-                        <Icon name="link" size={14} />
-                        <span>Embedding API（OpenAI 兼容格式）</span>
+                    <div style={{ fontSize: 12, fontWeight: 700, color: '#7c3aed', marginBottom: 12, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                            <Icon name="link" size={14} />
+                            <span>Embedding API（OpenAI 兼容格式）</span>
+                        </span>
+                        <span style={{ fontSize: 11, fontWeight: 600, color: '#7c3aed' }}>自动保存</span>
                     </div>
-                    <div style={{ fontSize: 11, color: '#6b7280', marginBottom: 16, lineHeight: 1.6 }}>
-                        新手可使用硅基流动（SiliconFlow），请先在网页版完成实名认证才能使用。
-                        下方选择向量模型并填入 API Key 后保存。熟悉 Embedding 的用户也可配置其他兼容向量模型；不要填聊天模型。
+                    <div style={{ fontSize: 12, color: '#6b7280', marginBottom: 16, lineHeight: 1.6 }}>
+                        首次使用可选择硅基流动（SiliconFlow），需先在网页版完成实名认证。
+                        下方选择向量模型并填入 API Key 后自动保存生效。熟悉 Embedding 的用户也可配置其他兼容向量模型；请勿填写聊天模型。
                         <br/>
                         <span style={{ color: '#a16207', fontWeight: 600 }}>
                             注意：Embedding 用的是 <code>/embeddings</code> 端点，和主 API 不通用，因此
@@ -3359,10 +3612,19 @@ export default function MemoryPalaceApp() {
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
                         <div>
                             <label className={labelClass}>BASE URL</label>
-                            <input
+                            <ApiInput
                                 type="text"
                                 value={embUrl}
-                                onChange={e => setEmbUrl(e.target.value)}
+                                onChange={e => {
+                                    const nextUrl = e.target.value;
+                                    setEmbUrl(nextUrl);
+                                    scheduleEmbeddingSave({ url: nextUrl, key: embKey, model: embModel, dimensions: embDimensions });
+                                }}
+                                onBlur={() => {
+                                    const cleanUrl = normalizeApiBaseUrl(embUrl);
+                                    if (cleanUrl !== embUrl) setEmbUrl(cleanUrl);
+                                    scheduleEmbeddingSave({ url: cleanUrl, key: embKey, model: embModel, dimensions: embDimensions }, true);
+                                }}
                                 placeholder="https://api.siliconflow.cn/v1"
                                 className={inputClass}
                             />
@@ -3371,16 +3633,19 @@ export default function MemoryPalaceApp() {
                         <div>
                             <label className={labelClass}>API KEY</label>
                             <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                                <input
-                                    type="password"
+                                <ApiSecretInput
                                     value={embKey}
-                                    onChange={e => setEmbKey(e.target.value)}
+                                    onApply={next => {
+                                        const nextKey = normalizeApiCredential(next);
+                                        setEmbKey(nextKey);
+                                        scheduleEmbeddingSave({ url: embUrl, key: nextKey, model: embModel, dimensions: embDimensions }, true);
+                                    }}
                                     placeholder="sk-..."
                                     className={inputClass}
                                     style={{ flex: 1 }}
                                 />
-                                <button onClick={() => window.open('https://cloud.siliconflow.cn/account/ak', '_blank')} style={{
-                                    padding: '8px 12px', borderRadius: 10, fontSize: 11, fontWeight: 600,
+                                <button type="button" onClick={() => window.open('https://cloud.siliconflow.cn/account/ak', '_blank')} style={{
+                                    padding: '8px 12px', borderRadius: 10, fontSize: 12, fontWeight: 600,
                                     border: '1px solid #e9e5ff', background: 'white', color: '#7c3aed',
                                     cursor: 'pointer', whiteSpace: 'nowrap', flexShrink: 0,
                                 }}>
@@ -3397,29 +3662,31 @@ export default function MemoryPalaceApp() {
                                 <div style={{
                                     margin: '0 0 10px 0', padding: '10px 14px', borderRadius: 12,
                                     border: '1.5px solid #fca5a5', background: '#fef2f2',
-                                    fontSize: 11, color: '#991b1b', lineHeight: 1.7,
+                                    fontSize: 12, color: '#991b1b', lineHeight: 1.7,
                                 }}>
                                     <span style={{ fontWeight: 700, display: 'inline-flex', alignItems: 'center', gap: 4, marginRight: 4 }}>
                                         <Icon name="warning" size={12} />
                                         <span>重要：</span>
                                     </span>
                                     当前已有 <b>{totalCount}</b> 条记忆使用 <b>{memoryPalaceConfig.embedding.model.split('/').pop()}</b> 模型生成。
-                                    更换模型后系统会自动重新生成所有向量（需要一点时间和 API 额度），
-                                    <b>建议选定后就不要再换了</b>。如果不确定，选「推荐」就好。
+                                    更换模型后系统会自动重新生成所有向量（需要一定时间和 API 额度），
+                                    <b>建议选定后不再更换</b>。如不确定，请选择「推荐」。
                                 </div>
                             )}
 
                             <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 8 }}>
                                 {[
                                     { model: 'BAAI/bge-m3', dim: 1024, tag: '推荐', desc: '多语言顶级模型，免费', color: '#7c3aed' },
-                                    { model: 'Pro/BAAI/bge-m3', dim: 1024, tag: '最强', desc: '加速推理版，¥0.7/百万token', color: '#f59e0b' },
+                                    { model: 'Pro/BAAI/bge-m3', dim: 1024, tag: '最强', desc: '加速推理版，¥0.7/百万token', color: '#b45309' },
                                 ].map(opt => {
                                     const isActive = embModel === opt.model && embDimensions === opt.dim;
                                     return (
-                                        <button key={opt.model} onClick={() => {
+                                        <button type="button" key={opt.model} onClick={() => {
+                                            const nextUrl = normalizeApiBaseUrl(embUrl) || 'https://api.siliconflow.cn/v1';
                                             setEmbModel(opt.model);
                                             setEmbDimensions(opt.dim);
-                                            if (!embUrl.trim()) setEmbUrl('https://api.siliconflow.cn/v1');
+                                            if (!normalizeApiBaseUrl(embUrl)) setEmbUrl(nextUrl);
+                                            scheduleEmbeddingSave({ url: nextUrl, key: embKey, model: opt.model, dimensions: opt.dim }, true);
                                         }} style={{
                                             display: 'flex', alignItems: 'center', gap: 8,
                                             padding: '10px 14px', borderRadius: 12, fontSize: 12,
@@ -3431,20 +3698,29 @@ export default function MemoryPalaceApp() {
                                             <span style={{ fontWeight: 700, fontSize: 11, color: opt.color, whiteSpace: 'nowrap' }}>{opt.tag}</span>
                                             <span style={{ flex: 1 }}>
                                                 <span style={{ fontWeight: 600, fontSize: 12, color: '#1f2937' }}>{opt.model.split('/').pop()}</span>
-                                                <span style={{ fontSize: 10, color: '#9ca3af', marginLeft: 6 }}>{opt.desc}</span>
+                                                <span style={{ fontSize: 12, color: '#6b7280', marginLeft: 6 }}>{opt.desc}</span>
                                             </span>
-                                            <span style={{ fontSize: 10, color: '#9ca3af' }}>{opt.dim}维</span>
+                                            <span style={{ fontSize: 11, color: '#6b7280' }}>{opt.dim}维</span>
                                         </button>
                                     );
                                 })}
                             </div>
-                            <div style={{ fontSize: 10, color: '#9ca3af', paddingLeft: 4, marginBottom: 4 }}>
+                            <div style={{ fontSize: 12, color: '#6b7280', paddingLeft: 4, marginBottom: 4 }}>
                                 或手动输入模型名（支持任何 OpenAI 兼容的 Embedding 端点）
                             </div>
-                            <input
+                            <ApiInput
                                 type="text"
                                 value={embModel}
-                                onChange={e => setEmbModel(e.target.value)}
+                                onChange={e => {
+                                    const nextModel = e.target.value;
+                                    setEmbModel(nextModel);
+                                    scheduleEmbeddingSave({ url: embUrl, key: embKey, model: nextModel, dimensions: embDimensions });
+                                }}
+                                onBlur={() => {
+                                    const cleanModel = normalizeApiModel(embModel) || 'BAAI/bge-m3';
+                                    if (cleanModel !== embModel) setEmbModel(cleanModel);
+                                    scheduleEmbeddingSave({ url: embUrl, key: embKey, model: cleanModel, dimensions: embDimensions }, true);
+                                }}
                                 placeholder="BAAI/bge-m3"
                                 className={inputClass}
                             />
@@ -3455,48 +3731,44 @@ export default function MemoryPalaceApp() {
                             <input
                                 type="number"
                                 value={embDimensions}
-                                onChange={e => setEmbDimensions(parseInt(e.target.value) || 1024)}
+                                onChange={e => {
+                                    const nextDim = parseInt(e.target.value, 10) || 1024;
+                                    setEmbDimensions(nextDim);
+                                    scheduleEmbeddingSave({ url: embUrl, key: embKey, model: embModel, dimensions: nextDim });
+                                }}
+                                onBlur={() => {
+                                    scheduleEmbeddingSave({ url: embUrl, key: embKey, model: embModel, dimensions: embDimensions }, true);
+                                }}
                                 placeholder="1024"
                                 className={inputClass}
                             />
-                            <div style={{ fontSize: 10, color: '#9ca3af', marginTop: 4, paddingLeft: 4 }}>
+                            <div style={{ fontSize: 12, color: '#6b7280', marginTop: 4, paddingLeft: 4 }}>
                                 选择预设模型会自动填入。手动输入时推荐 1024，部分模型支持 512 / 768
                             </div>
                         </div>
                     </div>
 
-                    <button
-                        onClick={handleSaveEmbeddingConfig}
-                        disabled={!embUrl.trim() || !embKey.trim()}
-                        style={{
-                            width: '100%',
-                            marginTop: 16,
-                            padding: '12px 0',
-                            borderRadius: 16,
-                            border: 'none',
-                            fontWeight: 700,
-                            fontSize: 14,
-                            color: 'white',
-                            background: (!embUrl.trim() || !embKey.trim()) ? '#cbd5e1' : '#7c3aed',
-                            cursor: (!embUrl.trim() || !embKey.trim()) ? 'not-allowed' : 'pointer',
-                            transition: 'all 0.15s',
-                        }}
-                    >
-                        {configSaved ? '✓ 已保存' : '保存配置'}
-                    </button>
+                    {embAutoSaveHint && (
+                        <div style={{ marginTop: 10, fontSize: 12, color: '#6b7280', paddingLeft: 4 }}>
+                            {embAutoSaveHint}
+                        </div>
+                    )}
 
                     {/* 测试 Embedding 连接 */}
                     <button
+                        type="button"
                         onClick={async () => {
-                            if (!embUrl.trim() || !embKey.trim()) return;
+                            const cleanUrl = normalizeApiBaseUrl(embUrl);
+                            const cleanKey = normalizeApiCredential(embKey);
+                            if (!cleanUrl || !cleanKey) return;
                             setTestingEmb(true);
                             setTestResult(null);
                             try {
                                 const { getEmbedding } = await import('../utils/memoryPalace/embedding');
                                 const config = {
-                                    baseUrl: embUrl.trim(),
-                                    apiKey: embKey.trim(),
-                                    model: embModel.trim() || 'BAAI/bge-m3',
+                                    baseUrl: cleanUrl,
+                                    apiKey: cleanKey,
+                                    model: normalizeApiModel(embModel) || 'BAAI/bge-m3',
                                     dimensions: embDimensions || 1024,
                                 };
                                 const vec = await getEmbedding('测试文本', config);
@@ -3507,10 +3779,10 @@ export default function MemoryPalaceApp() {
                                 setTestingEmb(false);
                             }
                         }}
-                        disabled={testingEmb || !embUrl.trim() || !embKey.trim()}
+                        disabled={testingEmb || !normalizeApiBaseUrl(embUrl) || !normalizeApiCredential(embKey)}
                         style={{
                             width: '100%',
-                            marginTop: 8,
+                            marginTop: 12,
                             padding: '10px 0',
                             borderRadius: 12,
                             border: '1px solid #7c3aed44',
@@ -3519,6 +3791,7 @@ export default function MemoryPalaceApp() {
                             color: '#7c3aed',
                             background: 'white',
                             cursor: testingEmb ? 'not-allowed' : 'pointer',
+                            opacity: (!normalizeApiBaseUrl(embUrl) || !normalizeApiCredential(embKey)) ? 0.5 : 1,
                         }}
                     >
                         {testingEmb ? '测试中...' : (
@@ -3534,7 +3807,7 @@ export default function MemoryPalaceApp() {
                         <div style={{
                             marginTop: 8, fontSize: 12, padding: '8px 12px', borderRadius: 8,
                             background: testResult.startsWith('[ok]') ? '#f0fdf4' : '#fef2f2',
-                            color: testResult.startsWith('[ok]') ? '#16a34a' : '#dc2626',
+                            color: testResult.startsWith('[ok]') ? '#15803d' : '#dc2626',
                         }}>
                             <StatusMessage msg={testResult} />
                         </div>
@@ -3549,13 +3822,13 @@ export default function MemoryPalaceApp() {
                             <Icon name="target" size={14} />
                             <span>Rerank 模型（可选 / 二次排序增强）</span>
                         </span>
-                        {rrEnabled && (
+                        {memoryPalaceConfig.rerank?.enabled && (
                             <span style={{
-                                fontSize: 9, fontWeight: 700, padding: '2px 6px', borderRadius: 4,
-                                color: (rrUrl && rrKey) ? '#15803d' : '#92400e',
-                                background: (rrUrl && rrKey) ? '#dcfce7' : '#fef3c7',
+                                fontSize: 12, fontWeight: 700, padding: '2px 6px', borderRadius: 4,
+                                color: (memoryPalaceConfig.rerank.baseUrl && memoryPalaceConfig.rerank.apiKey) ? '#15803d' : '#92400e',
+                                background: (memoryPalaceConfig.rerank.baseUrl && memoryPalaceConfig.rerank.apiKey) ? '#dcfce7' : '#fef3c7',
                             }}>
-                                {(rrUrl && rrKey) ? '已启用' : '待配置'}
+                                {(memoryPalaceConfig.rerank.baseUrl && memoryPalaceConfig.rerank.apiKey) ? '已启用' : '待配置'}
                             </span>
                         )}
                     </summary>
@@ -3563,20 +3836,26 @@ export default function MemoryPalaceApp() {
                     <div style={{
                         marginTop: 12, padding: 12, borderRadius: 12,
                         background: '#eff6ff', border: '1px solid #bfdbfe',
-                        fontSize: 11, color: '#1e3a8a', lineHeight: 1.7,
+                        fontSize: 12, color: '#1e3a8a', lineHeight: 1.7,
                     }}>
-                        <div style={{ fontWeight: 700, marginBottom: 4 }}>rerank 是干啥的？</div>
-                        开了之后能让跟你这句话最相关的记忆更准地被翻出来；可选增强，不开也不影响。
+                        <div style={{ fontWeight: 700, marginBottom: 4 }}>Rerank 的作用</div>
+                        启用后，可更准确地召回与当前对话最相关的记忆；可选增强，不启用也不影响使用（修改后自动保存）。
                     </div>
 
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 12, marginTop: 12 }}>
                         {/* 启用开关 */}
                         <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
-                            <input
-                                type="checkbox"
+                            <Switch
+                                size="sm"
                                 checked={rrEnabled}
-                                onChange={e => setRrEnabled(e.target.checked)}
-                                style={{ accentColor: '#0369a1' }}
+                                onChange={nextEnabled => {
+                                    setRrEnabled(nextEnabled);
+                                    scheduleRerankSave(
+                                        { enabled: nextEnabled, url: rrUrl, key: rrKey, model: rrModel, topN: rrTopN },
+                                        true,
+                                        true,
+                                    );
+                                }}
                             />
                             <span style={{ fontSize: 12, fontWeight: 600, color: '#0369a1' }}>
                                 启用 Rerank 通道
@@ -3585,33 +3864,49 @@ export default function MemoryPalaceApp() {
 
                         {/* 一键同步 embedding 服务商 */}
                         <button
+                            type="button"
                             onClick={() => {
-                                setRrUrl(embUrl.trim());
-                                setRrKey(embKey.trim());
+                                const syncedUrl = normalizeApiBaseUrl(embUrl || memoryPalaceConfig.embedding.baseUrl);
+                                const syncedKey = normalizeApiCredential(embKey || memoryPalaceConfig.embedding.apiKey);
+                                setRrUrl(syncedUrl);
+                                setRrKey(syncedKey);
+                                scheduleRerankSave(
+                                    { enabled: rrEnabled, url: syncedUrl, key: syncedKey, model: rrModel, topN: rrTopN },
+                                    true,
+                                );
                             }}
-                            disabled={!embUrl.trim() || !embKey.trim()}
+                            disabled={!normalizeApiBaseUrl(embUrl || memoryPalaceConfig.embedding.baseUrl) || !normalizeApiCredential(embKey || memoryPalaceConfig.embedding.apiKey)}
                             style={{
-                                padding: '8px 12px', borderRadius: 10, fontSize: 11, fontWeight: 600,
+                                padding: '8px 12px', borderRadius: 10, fontSize: 12, fontWeight: 600,
                                 border: '1px solid #bae6fd',
-                                background: (!embUrl.trim() || !embKey.trim()) ? '#f1f5f9' : 'white',
-                                color: (!embUrl.trim() || !embKey.trim()) ? '#94a3b8' : '#0369a1',
-                                cursor: (!embUrl.trim() || !embKey.trim()) ? 'not-allowed' : 'pointer',
+                                background: (!normalizeApiBaseUrl(embUrl || memoryPalaceConfig.embedding.baseUrl) || !normalizeApiCredential(embKey || memoryPalaceConfig.embedding.apiKey)) ? '#f1f5f9' : 'white',
+                                color: (!normalizeApiBaseUrl(embUrl || memoryPalaceConfig.embedding.baseUrl) || !normalizeApiCredential(embKey || memoryPalaceConfig.embedding.apiKey)) ? '#94a3b8' : '#0369a1',
+                                cursor: (!normalizeApiBaseUrl(embUrl || memoryPalaceConfig.embedding.baseUrl) || !normalizeApiCredential(embKey || memoryPalaceConfig.embedding.apiKey)) ? 'not-allowed' : 'pointer',
                                 textAlign: 'left',
                             }}
-                            title="把上面 Embedding 的 baseUrl 和 API Key 直接复制到 rerank（同一服务商通常可以复用）"
+                            title="将上方 Embedding 的 baseUrl 和 API Key 复制到 Rerank（同一服务商通常可复用）"
                         >
                             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                                 <Icon name="document" size={13} />
-                                <span>从 Embedding 配置一键同步（baseUrl + API Key）</span>
+                                <span>从 Embedding 配置一键同步<span style={{ whiteSpace: 'nowrap' }}>（baseUrl + API Key）</span></span>
                             </span>
                         </button>
 
                         <div>
                             <label className={labelClass}>BASE URL</label>
-                            <input
+                            <ApiInput
                                 type="text"
                                 value={rrUrl}
-                                onChange={e => setRrUrl(e.target.value)}
+                                onChange={e => {
+                                    const nextUrl = e.target.value;
+                                    setRrUrl(nextUrl);
+                                    scheduleRerankSave({ enabled: rrEnabled, url: nextUrl, key: rrKey, model: rrModel, topN: rrTopN });
+                                }}
+                                onBlur={() => {
+                                    const cleanUrl = normalizeApiBaseUrl(rrUrl);
+                                    if (cleanUrl !== rrUrl) setRrUrl(cleanUrl);
+                                    scheduleRerankSave({ enabled: rrEnabled, url: cleanUrl, key: rrKey, model: rrModel, topN: rrTopN }, true);
+                                }}
                                 placeholder="https://api.siliconflow.cn/v1"
                                 className={inputClass}
                             />
@@ -3619,10 +3914,13 @@ export default function MemoryPalaceApp() {
 
                         <div>
                             <label className={labelClass}>API KEY</label>
-                            <input
-                                type="password"
+                            <ApiSecretInput
                                 value={rrKey}
-                                onChange={e => setRrKey(e.target.value)}
+                                onApply={next => {
+                                    const nextKey = normalizeApiCredential(next);
+                                    setRrKey(nextKey);
+                                    scheduleRerankSave({ enabled: rrEnabled, url: rrUrl, key: nextKey, model: rrModel, topN: rrTopN }, true);
+                                }}
                                 placeholder="sk-..."
                                 className={inputClass}
                             />
@@ -3633,12 +3931,18 @@ export default function MemoryPalaceApp() {
                             <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 8 }}>
                                 {[
                                     { model: 'BAAI/bge-reranker-v2-m3', tag: '推荐', desc: '多语言 cross-encoder，中文强，免费额度大', color: '#0369a1' },
-                                    { model: 'Pro/BAAI/bge-reranker-v2-m3', tag: 'Pro 版', desc: '加速推理，延迟更低，按量计费', color: '#f59e0b' },
-                                    { model: 'netease-youdao/bce-reranker-base_v1', tag: '免费', desc: '网易有道 BCE，中文专精', color: '#10b981' },
+                                    { model: 'Pro/BAAI/bge-reranker-v2-m3', tag: 'Pro 版', desc: '加速推理，延迟更低，按量计费', color: '#b45309' },
+                                    { model: 'netease-youdao/bce-reranker-base_v1', tag: '免费', desc: '网易有道 BCE，中文专精', color: '#047857' },
                                 ].map(opt => {
                                     const isActive = rrModel === opt.model;
                                     return (
-                                        <button key={opt.model} onClick={() => setRrModel(opt.model)} style={{
+                                        <button type="button" key={opt.model} onClick={() => {
+                                            setRrModel(opt.model);
+                                            scheduleRerankSave(
+                                                { enabled: rrEnabled, url: rrUrl, key: rrKey, model: opt.model, topN: rrTopN },
+                                                true,
+                                            );
+                                        }} style={{
                                             display: 'flex', alignItems: 'center', gap: 8,
                                             padding: '10px 14px', borderRadius: 12, fontSize: 12,
                                             border: isActive ? `2px solid ${opt.color}` : '1px solid #e5e7eb',
@@ -3648,19 +3952,28 @@ export default function MemoryPalaceApp() {
                                             <span style={{ fontWeight: 700, fontSize: 11, color: opt.color, whiteSpace: 'nowrap' }}>{opt.tag}</span>
                                             <span style={{ flex: 1 }}>
                                                 <span style={{ fontWeight: 600, fontSize: 12, color: '#1f2937' }}>{opt.model.split('/').pop()}</span>
-                                                <span style={{ fontSize: 10, color: '#9ca3af', marginLeft: 6 }}>{opt.desc}</span>
+                                                <span style={{ fontSize: 12, color: '#6b7280', marginLeft: 6 }}>{opt.desc}</span>
                                             </span>
                                         </button>
                                     );
                                 })}
                             </div>
-                            <div style={{ fontSize: 10, color: '#9ca3af', paddingLeft: 4, marginBottom: 4 }}>
+                            <div style={{ fontSize: 12, color: '#6b7280', paddingLeft: 4, marginBottom: 4 }}>
                                 或手动输入（支持任何遵循 Cohere/Jina 协议的 /rerank 端点）
                             </div>
-                            <input
+                            <ApiInput
                                 type="text"
                                 value={rrModel}
-                                onChange={e => setRrModel(e.target.value)}
+                                onChange={e => {
+                                    const nextModel = e.target.value;
+                                    setRrModel(nextModel);
+                                    scheduleRerankSave({ enabled: rrEnabled, url: rrUrl, key: rrKey, model: nextModel, topN: rrTopN });
+                                }}
+                                onBlur={() => {
+                                    const cleanModel = normalizeApiModel(rrModel) || 'BAAI/bge-reranker-v2-m3';
+                                    if (cleanModel !== rrModel) setRrModel(cleanModel);
+                                    scheduleRerankSave({ enabled: rrEnabled, url: rrUrl, key: rrKey, model: cleanModel, topN: rrTopN }, true);
+                                }}
                                 placeholder="BAAI/bge-reranker-v2-m3"
                                 className={inputClass}
                             />
@@ -3671,38 +3984,43 @@ export default function MemoryPalaceApp() {
                             <input
                                 type="number"
                                 value={rrTopN}
-                                onChange={e => setRrTopN(parseInt(e.target.value) || 5)}
+                                onChange={e => {
+                                    const nextTopN = parseInt(e.target.value, 10) || 5;
+                                    setRrTopN(nextTopN);
+                                    scheduleRerankSave({ enabled: rrEnabled, url: rrUrl, key: rrKey, model: rrModel, topN: nextTopN });
+                                }}
+                                onBlur={() => {
+                                    scheduleRerankSave({ enabled: rrEnabled, url: rrUrl, key: rrKey, model: rrModel, topN: rrTopN }, true);
+                                }}
                                 min={1}
                                 max={20}
                                 className={inputClass}
                             />
-                            <div style={{ fontSize: 10, color: '#9ca3af', marginTop: 4, paddingLeft: 4 }}>
-                                去重后追加到主 15 条记忆后面。默认 5，一般 3-10 合适。
+                            <div style={{ fontSize: 12, color: '#6b7280', marginTop: 4, paddingLeft: 4 }}>
+                                去重后追加至主 15 条记忆之后。默认 5，建议 3-10。
                             </div>
                         </div>
                     </div>
 
-                    <button
-                        onClick={handleSaveRerankConfig}
-                        style={{
-                            width: '100%', marginTop: 16, padding: '12px 0',
-                            borderRadius: 16, border: 'none', fontWeight: 700, fontSize: 14,
-                            color: 'white', background: '#0369a1', cursor: 'pointer',
-                        }}
-                    >
-                        {rrSaved ? '✓ 已保存' : '保存 Rerank 配置'}
-                    </button>
+                    {rrAutoSaveHint && (
+                        <div style={{ marginTop: 10, fontSize: 12, color: '#0369a1', paddingLeft: 4 }}>
+                            {rrAutoSaveHint}
+                        </div>
+                    )}
 
                     {/* 测试 rerank 连接 */}
                     <button
+                        type="button"
                         onClick={async () => {
-                            if (!rrUrl.trim() || !rrKey.trim()) return;
+                            const cleanUrl = normalizeApiBaseUrl(rrUrl);
+                            const cleanKey = normalizeApiCredential(rrKey);
+                            if (!cleanUrl || !cleanKey) return;
                             setRrTesting(true);
                             setRrTestResult(null);
                             try {
                                 const { rerankDocuments } = await import('../utils/memoryPalace/rerank');
                                 const results = await rerankDocuments(
-                                    { baseUrl: rrUrl.trim(), apiKey: rrKey.trim(), model: rrModel.trim() || 'BAAI/bge-reranker-v2-m3' },
+                                    { baseUrl: cleanUrl, apiKey: cleanKey, model: normalizeApiModel(rrModel) || 'BAAI/bge-reranker-v2-m3' },
                                     '测试问题：外公身体怎么样',
                                     ['外公前几天去医院做了心脏检查，结果正常', '今天下雨了，路上有点堵', '她最喜欢吃妈妈做的红烧肉'],
                                     3,
@@ -3710,7 +4028,7 @@ export default function MemoryPalaceApp() {
                                 if (results.length > 0) {
                                     setRrTestResult(`[ok]成功！返回 ${results.length} 条，top1 index=${results[0].index} score=${results[0].relevance_score.toFixed(3)}`);
                                 } else {
-                                    setRrTestResult(`[warn]API 接通了但返回空数组，检查模型名是否正确`);
+                                    setRrTestResult(`[warn]API 已连接但返回空结果，请检查模型名是否正确`);
                                 }
                             } catch (err: any) {
                                 setRrTestResult(`[err]失败：${err.message}`);
@@ -3718,13 +4036,14 @@ export default function MemoryPalaceApp() {
                                 setRrTesting(false);
                             }
                         }}
-                        disabled={rrTesting || !rrUrl.trim() || !rrKey.trim()}
+                        disabled={rrTesting || !normalizeApiBaseUrl(rrUrl) || !normalizeApiCredential(rrKey)}
                         style={{
-                            width: '100%', marginTop: 8, padding: '10px 0',
+                            width: '100%', marginTop: 12, padding: '10px 0',
                             borderRadius: 12, border: '1px solid #0369a144',
                             fontWeight: 600, fontSize: 13, color: '#0369a1',
                             background: 'white',
                             cursor: rrTesting ? 'not-allowed' : 'pointer',
+                            opacity: (!normalizeApiBaseUrl(rrUrl) || !normalizeApiCredential(rrKey)) ? 0.5 : 1,
                         }}
                     >
                         {rrTesting ? '测试中...' : (
@@ -3739,7 +4058,7 @@ export default function MemoryPalaceApp() {
                         <div style={{
                             marginTop: 8, fontSize: 12, padding: '8px 12px', borderRadius: 8,
                             background: rrTestResult.startsWith('[ok]') ? '#f0fdf4' : rrTestResult.startsWith('[warn]') ? '#fffbeb' : '#fef2f2',
-                            color: rrTestResult.startsWith('[ok]') ? '#16a34a' : rrTestResult.startsWith('[warn]') ? '#92400e' : '#dc2626',
+                            color: rrTestResult.startsWith('[ok]') ? '#15803d' : rrTestResult.startsWith('[warn]') ? '#92400e' : '#dc2626',
                         }}>
                             <StatusMessage msg={rrTestResult} />
                         </div>
@@ -3747,7 +4066,7 @@ export default function MemoryPalaceApp() {
                 </details>
 
                 {/* 远程向量存储（Supabase，可选）— 默认折叠 */}
-                <details style={{ marginTop: 16, background: '#faf5ff', borderRadius: 16, padding: 16, border: '1px solid #e9d5ff' }}>
+                <details data-remote-vector-settings style={{ marginTop: 16, background: '#faf5ff', borderRadius: 16, padding: 16, border: '1px solid #e9d5ff' }}>
                     <summary style={{ cursor: 'pointer', userSelect: 'none', display: 'flex', alignItems: 'center', gap: 8 }}>
                         <span style={{ fontSize: 12, fontWeight: 700, color: '#7c3aed', display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                             <Icon name="cloud" size={14} />
@@ -3755,11 +4074,11 @@ export default function MemoryPalaceApp() {
                         </span>
                         {remoteVectorConfig.enabled && (
                             <span style={{
-                                fontSize: 9, fontWeight: 700, padding: '2px 6px', borderRadius: 4,
+                                fontSize: 12, fontWeight: 700, padding: '2px 6px', borderRadius: 4,
                                 color: remoteVectorConfig.initialized ? '#15803d' : '#92400e',
                                 background: remoteVectorConfig.initialized ? '#dcfce7' : '#fef3c7',
                             }}>
-                                {remoteVectorConfig.initialized ? '已连接' : '待初始化'}
+                                {remoteVectorConfig.initialized ? '已配置' : '待验证'}
                             </span>
                         )}
                     </summary>
@@ -3768,18 +4087,18 @@ export default function MemoryPalaceApp() {
                     <div style={{
                         marginTop: 12, padding: 12, borderRadius: 12,
                         background: '#fffbeb', border: '1px solid #fde68a',
-                        fontSize: 11, color: '#78350f', lineHeight: 1.7,
+                        fontSize: 12, color: '#78350f', lineHeight: 1.7,
                     }}>
-                        <div style={{ fontWeight: 700, marginBottom: 4 }}>什么时候考虑搞这个？</div>
-                        当你觉得<b>向量搜索变卡</b>的时候（一般要到 2–3 万条记忆以上才会有感觉）。
-                        万条以内本地完全跑得动，<b>不用折腾</b>。
+                        <div style={{ fontWeight: 700, marginBottom: 4 }}>何时需要远程存储</div>
+                        当<b>向量搜索明显变慢</b>时可考虑启用（一般在 2–3 万条记忆以上才会出现）。
+                        万条以内本地性能足够，<b>无需启用</b>。
                         <div style={{ marginTop: 8, padding: 8, borderRadius: 8, background: '#fef2f2', border: '1px solid #fecaca', color: '#991b1b', display: 'flex', alignItems: 'flex-start', gap: 5 }}>
                             <span style={{ flexShrink: 0, marginTop: 2 }}><Icon name="warning" size={12} /></span>
                             <div>
-                                <b>开了远程 ≠ 数据万事大吉。</b>
-                                目前是双写模式（本地也会存一份，不是挪到云上），
+                                <b>启用远程存储不等于数据已备份。</b>
+                                目前为双写模式（本地同时保留一份，并非迁移至云端），
                                 Supabase 免费版也不保证永久可用。
-                                <b>该导出备份还是要导出备份</b>，别指望一开了就高枕无忧。
+                                <b>仍请定期导出备份</b>。
                             </div>
                         </div>
                     </div>
@@ -3789,7 +4108,7 @@ export default function MemoryPalaceApp() {
                         style={{
                             display: 'block', marginTop: 10, padding: '10px 12px', borderRadius: 12,
                             background: 'white', border: '1px dashed #c4b5fd', color: '#7c3aed',
-                            fontSize: 11, fontWeight: 600, textDecoration: 'none', textAlign: 'center',
+                            fontSize: 12, fontWeight: 600, textDecoration: 'none', textAlign: 'center',
                         }}
                     >
                         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
@@ -3799,15 +4118,15 @@ export default function MemoryPalaceApp() {
                     </a>
 
                     {/* 3 步操作提示 */}
-                    <div style={{ marginTop: 12, padding: 12, borderRadius: 12, background: '#f5f3ff', fontSize: 11, color: '#5b21b6', lineHeight: 1.8 }}>
-                        <b>3 步搞定：</b><br/>
+                    <div style={{ marginTop: 12, padding: 12, borderRadius: 12, background: '#f5f3ff', fontSize: 12, color: '#5b21b6', lineHeight: 1.8 }}>
+                        <b>首次创建项目：</b><br/>
                         1. 注册 Supabase（GitHub 一键登录，见上方教程）<br/>
                         2. 在 Supabase SQL Editor 里运行下方初始化 SQL<br/>
-                        3. 填入 Project URL 和 anon key，点测试连接
+                        3. 填入 Project URL 和 anon key，点击测试连接
                         <a href="https://supabase.com/dashboard" target="_blank" rel="noopener noreferrer"
                             style={{
                                 marginTop: 8, display: 'inline-block', padding: '6px 12px', borderRadius: 8,
-                                background: '#7c3aed', color: 'white', fontSize: 11, fontWeight: 700, textDecoration: 'none',
+                                background: '#7c3aed', color: 'white', fontSize: 12, fontWeight: 700, textDecoration: 'none',
                             }}>
                             前往 Supabase →
                         </a>
@@ -3815,16 +4134,16 @@ export default function MemoryPalaceApp() {
 
                     {/* 初始化 SQL */}
                     <div style={{ marginTop: 12 }}>
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-                            <span style={{ fontSize: 11, color: '#6b7280', fontWeight: 600 }}>初始化 SQL</span>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+                            <span style={{ fontSize: 11, color: '#6b7280', fontWeight: 600 }}>初始化 / 升级 SQL</span>
                             <div style={{ display: 'flex', gap: 8 }}>
-                                <button onClick={() => setShowInitSQL(!showInitSQL)} style={{
-                                    fontSize: 10, color: '#7c3aed', fontWeight: 600, background: 'none', border: 'none', cursor: 'pointer',
+                                <button className="relative before:absolute before:-inset-y-2 before:-left-3 before:-right-1 before:content-['']" onClick={() => setShowInitSQL(!showInitSQL)} style={{
+                                    fontSize: 12, color: '#7c3aed', fontWeight: 600, background: 'none', border: 'none', cursor: 'pointer',
                                 }}>
                                     {showInitSQL ? '收起' : '查看'}
                                 </button>
-                                <button onClick={handleCopyInitSQL} style={{
-                                    fontSize: 10, color: 'white', fontWeight: 700, background: '#7c3aed',
+                                <button className="relative before:absolute before:-inset-y-2 before:-left-1 before:-right-2 before:content-['']" onClick={handleCopyInitSQL} style={{
+                                    fontSize: 12, color: 'white', fontWeight: 700, background: '#7c3aed',
                                     border: 'none', borderRadius: 6, padding: '3px 10px', cursor: 'pointer',
                                 }}>
                                     复制
@@ -3833,46 +4152,69 @@ export default function MemoryPalaceApp() {
                         </div>
                         {showInitSQL && (
                             <pre style={{
-                                background: '#0f172a', color: '#86efac', fontSize: 9, padding: 12, borderRadius: 10,
+                                background: '#0f172a', color: '#86efac', fontSize: 11, padding: 12, borderRadius: 10,
                                 overflow: 'auto', maxHeight: 200, lineHeight: 1.6, whiteSpace: 'pre-wrap',
-                            }}>{`create extension if not exists vector;
-create table if not exists memory_vectors (
-  memory_id text primary key, char_id text not null,
-  content text not null default '', vector vector(1024),
-  dimensions int default 1024, model text, room text,
-  importance int default 5, tags text[] default '{}',
-  mood text default '',
-  created_at bigint default (extract(epoch from now()) * 1000)::bigint,
-  last_accessed_at bigint default 0,
-  access_count int default 0
-);
--- 完整 SQL 请点"复制"按钮获取`}</pre>
+                            }}>{INIT_SQL}</pre>
                         )}
-                        <div style={{ fontSize: 10, color: '#9ca3af', marginTop: 4 }}>复制此 SQL → Supabase Dashboard → SQL Editor → 运行</div>
+                        <div style={{ fontSize: 12, color: '#6b7280', marginTop: 4 }}>已配置的项目由 SullyOS 自动适配。首次建库可复制此 SQL，默认向量维度为 1024。</div>
                     </div>
 
                     {/* Project URL & anon key */}
                     <div style={{ marginTop: 12 }}>
                         <label className={labelClass}>PROJECT URL</label>
-                        <input type="url" value={rvUrl} onChange={e => setRvUrl(e.target.value)}
-                            placeholder="https://xxxxx.supabase.co" className={inputClass} />
-                        <div style={{ fontSize: 10, color: '#9ca3af', marginTop: 2, paddingLeft: 4 }}>Settings → API → Project URL</div>
+                        <ApiInput
+                            type="url"
+                            value={rvUrl}
+                            onChange={e => {
+                                const nextUrl = e.target.value;
+                                ++rvTestAttempt.current;
+                                setRvTesting(false);
+                                setRvTestResult('');
+                                setRvUrl(nextUrl);
+                                scheduleRemoteVectorSave({ url: nextUrl, key: rvKey });
+                            }}
+                            onBlur={() => {
+                                const cleanUrl = normalizeApiBaseUrl(rvUrl);
+                                if (cleanUrl !== rvUrl) setRvUrl(cleanUrl);
+                                scheduleRemoteVectorSave({ url: cleanUrl, key: rvKey }, true);
+                            }}
+                            placeholder="https://xxxxx.supabase.co"
+                            className={inputClass}
+                        />
+                        <div style={{ fontSize: 12, color: '#6b7280', marginTop: 2, paddingLeft: 4 }}>Settings → API → Project URL</div>
                     </div>
                     <div style={{ marginTop: 10 }}>
                         <label className={labelClass}>ANON / PUBLIC KEY</label>
-                        <input type="password" value={rvKey} onChange={e => setRvKey(e.target.value)}
-                            placeholder="eyJhbGciOiJIUzI1NiIs..." className={inputClass} />
-                        <div style={{ fontSize: 10, color: '#9ca3af', marginTop: 2, paddingLeft: 4 }}>Settings → API → anon public key</div>
+                        <ApiSecretInput
+                            value={rvKey}
+                            onApply={next => {
+                                const nextKey = normalizeApiCredential(next);
+                                ++rvTestAttempt.current;
+                                setRvTesting(false);
+                                setRvTestResult('');
+                                setRvKey(nextKey);
+                                scheduleRemoteVectorSave({ url: rvUrl, key: nextKey }, true);
+                            }}
+                            placeholder="eyJhbGciOiJIUzI1NiIs..."
+                            className={inputClass}
+                        />
+                        <div style={{ fontSize: 12, color: '#6b7280', marginTop: 2, paddingLeft: 4 }}>Settings → API → anon public key</div>
                     </div>
 
-                    {/* 测试 + 保存 */}
-                    <button onClick={handleTestRemoteVector} disabled={rvTesting || !rvUrl || !rvKey}
+                    {rvAutoSaveHint && (
+                        <div style={{ marginTop: 10, fontSize: 12, color: '#7c3aed', paddingLeft: 4 }}>
+                            {rvAutoSaveHint}
+                        </div>
+                    )}
+
+                    {/* 测试连接（自动落盘验证结果） */}
+                    <button type="button" onClick={handleTestRemoteVector} disabled={rvSyncing || rvTesting || !normalizeApiBaseUrl(rvUrl) || !normalizeApiCredential(rvKey)}
                         style={{
                             width: '100%', marginTop: 12, padding: '10px 0', borderRadius: 12,
                             border: '1px solid #e5e7eb', fontWeight: 600, fontSize: 12,
                             color: '#475569', background: 'white',
-                            cursor: (rvTesting || !rvUrl || !rvKey) ? 'not-allowed' : 'pointer',
-                            opacity: (rvTesting || !rvUrl || !rvKey) ? 0.5 : 1,
+                            cursor: (rvTesting || !normalizeApiBaseUrl(rvUrl) || !normalizeApiCredential(rvKey)) ? 'not-allowed' : 'pointer',
+                            opacity: (rvTesting || !normalizeApiBaseUrl(rvUrl) || !normalizeApiCredential(rvKey)) ? 0.5 : 1,
                         }}
                     >
                         {rvTesting ? '测试中...' : (
@@ -3884,25 +4226,15 @@ create table if not exists memory_vectors (
                     </button>
                     {rvTestResult && (
                         <div style={{
-                            marginTop: 8, fontSize: 11, textAlign: 'center', fontWeight: 600,
-                            color: rvTestResult.startsWith('[ok]') ? '#16a34a' : rvTestResult.startsWith('[warn]') ? '#d97706' : '#dc2626',
+                            marginTop: 8, fontSize: 12, textAlign: 'center', fontWeight: 600,
+                            color: rvTestResult.startsWith('[ok]') ? '#15803d' : rvTestResult.startsWith('[warn]') ? '#b45309' : '#dc2626',
                         }}>
                             <StatusMessage msg={rvTestResult} />
                         </div>
                     )}
-                    <button onClick={handleSaveRemoteVector} disabled={!rvUrl || !rvKey}
-                        style={{
-                            width: '100%', marginTop: 8, padding: '10px 0', borderRadius: 12,
-                            border: 'none', fontWeight: 700, fontSize: 13, color: 'white',
-                            background: (!rvUrl || !rvKey) ? '#cbd5e1' : '#7c3aed',
-                            cursor: (!rvUrl || !rvKey) ? 'not-allowed' : 'pointer',
-                        }}
-                    >
-                        保存配置
-                    </button>
 
                     {/* 已启用后的操作 */}
-                    {remoteVectorConfig.enabled && remoteVectorConfig.initialized && (
+                    {rvCredentialsSaved && remoteVectorConfig.enabled && remoteVectorConfig.initialized && (
                         <button onClick={handleSyncToRemote} disabled={rvSyncing}
                             style={{
                                 width: '100%', marginTop: 8, padding: '10px 0', borderRadius: 12,
@@ -3920,12 +4252,19 @@ create table if not exists memory_vectors (
                             )}
                         </button>
                     )}
+                    {rvCredentialsSaved && rvSync && (
+                        <div role="status" aria-live="polite" style={{ marginTop: 8, fontSize: 12, lineHeight: 1.6 }}>
+                            <div>{rvSyncing ? '本次上传进度' : '最近一次上传'} · {rvSync.synced + rvSync.failed} / {rvSync.total} 条</div>
+                            <div>成功 {rvSync.synced} · 失败 {rvSync.failed} {rvSync.uploading > 0 && `· 上传中 ${rvSync.uploading} `}· 尚未尝试 {rvSync.total - rvSync.synced - rvSync.failed - rvSync.uploading}</div>
+                            {rvSync.reason && <div style={{ color: '#b91c1c' }}>{rvSync.reason}。修复后可重新同步，已写入的记录按原 ID 更新。</div>}
+                        </div>
+                    )}
                     {remoteVectorConfig.enabled && (
-                        <button onClick={handleDisableRemoteVector}
+                        <button onClick={handleDisableRemoteVector} disabled={rvSyncing}
                             style={{
-                                width: '100%', marginTop: 8, padding: '8px 0',
+                                width: '100%', marginTop: 8, padding: '12px 0',
                                 border: 'none', background: 'none',
-                                fontSize: 11, color: '#ef4444', fontWeight: 600, cursor: 'pointer',
+                                fontSize: 12, color: '#dc2626', fontWeight: 600, cursor: 'pointer',
                             }}
                         >
                             关闭远程存储
@@ -3938,7 +4277,7 @@ create table if not exists memory_vectors (
                 {/* 人格风格 & 反刍倾向：由 LLM 自动推断，默认折叠 */}
                 {!isGlobal && char && (<>
                 <details style={{ marginTop: 16 }}>
-                    <summary style={{ fontSize: 10, color: '#c4c4c4', cursor: 'pointer', userSelect: 'none' }}>
+                    <summary className="-my-2.5 py-2.5" style={{ fontSize: 12, color: '#6b7280', cursor: 'pointer', userSelect: 'none' }}>
                         认知参数
                     </summary>
                     <div style={{ marginTop: 8, background: '#f9fafb', borderRadius: 12, padding: 14, border: '1px solid #e5e7eb', display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -3975,31 +4314,31 @@ create table if not exists memory_vectors (
                         </div>
                         <button
                             onClick={manualDetectPersonality}
-                            disabled={detectingPersonality}
+                            disabled={personalityRun.running}
                             style={{
                                 width: '100%', padding: '10px 0', borderRadius: 10,
                                 border: '1px solid #ddd6fe', background: '#f5f3ff',
                                 fontSize: 12, fontWeight: 700, color: '#7c3aed',
-                                cursor: detectingPersonality ? 'wait' : 'pointer',
-                                opacity: detectingPersonality ? 0.6 : 1,
+                                cursor: 'pointer',
                             }}
                         >
-                            {detectingPersonality ? '评估中…' : 'AI 评估认知参数'}
+                            AI 评估认知参数
                         </button>
-                        <div style={{ fontSize: 10, color: '#b0b0b0', lineHeight: 1.5 }}>
+                        <GenerationStatus layout="inline" generation={personalityRun} onRetry={manualDetectPersonality} />
+                        <div style={{ fontSize: 12, color: '#6b7280', lineHeight: 1.5 }}>
                             认知风格影响记忆联想偏好，反刍倾向影响想起旧事的概率。
                             可手动调整，也可让 AI 根据人设评估（结果需确认后才生效）。
                         </div>
                     </div>
                 </details>
 
-                <details style={{ marginTop: 12 }}>
-                    <summary style={{ fontSize: 10, color: '#0f766e', cursor: 'pointer', userSelect: 'none' }}>
+                <details style={{ marginTop: 20 }}>
+                    <summary className="-my-2.5 py-2.5" style={{ fontSize: 12, color: '#0f766e', cursor: 'pointer', userSelect: 'none' }}>
                         ChatApp 交流步伐
                     </summary>
                     <div style={{ marginTop: 8, background: '#f0fdfa', borderRadius: 12, padding: 14, border: '1px solid #99f6e4' }}>
-                        <div style={{ fontSize: 11, color: '#115e59', lineHeight: 1.65, marginBottom: 12 }}>
-                            设置这个角色愿意在多大程度上跟随用户当下的说话步伐。0% 表示该维度完全保持自己，100% 也只会在安全范围内适应，不会改写角色人格。
+                        <div style={{ fontSize: 12, color: '#115e59', lineHeight: 1.65, marginBottom: 12 }}>
+                            设置该角色在多大程度上跟随用户当前的说话步伐。0% 表示该维度完全保持自身风格，100% 也仅在安全范围内适应，不会改写角色人格。
                         </div>
                         {([
                             ['length', '回复长度'],
@@ -4033,13 +4372,13 @@ create table if not exists memory_vectors (
                             style={{
                                 width: '100%', marginTop: 12, padding: '8px 0', borderRadius: 9,
                                 border: '1px solid #99f6e4', background: '#ffffff',
-                                fontSize: 11, fontWeight: 700, color: '#0f766e', cursor: 'pointer',
+                                fontSize: 12, fontWeight: 700, color: '#0f766e', cursor: 'pointer',
                             }}
                         >
                             恢复温和默认值
                         </button>
-                        <div style={{ fontSize: 10, color: '#0f766e', lineHeight: 1.55, marginTop: 10 }}>
-                            这里只影响 ChatApp 回复。角色回复不会被拿来反向训练这些数值，其他 App 的写作人格也不会变化。
+                        <div style={{ fontSize: 12, color: '#0f766e', lineHeight: 1.55, marginTop: 10 }}>
+                            仅影响 ChatApp 回复。角色回复不会用于反向调整这些数值，其他 App 的写作人格也不会变化。
                         </div>
                     </div>
                 </details>
@@ -4050,17 +4389,13 @@ create table if not exists memory_vectors (
                         <Icon name="book" size={14} />
                         <span>手动总结与向量化</span>
                     </div>
-                    <div style={{ fontSize: 11, color: '#6b7280', marginBottom: 12, lineHeight: 1.6 }}>
-                        像翻聊天记录一样圈出一段对话（自己点<b>起点</b>和<b>终点</b>，支持模糊搜索），单独走一次总结 + 向量化。
-                        这是给「连续总结失败、不确定向量化成没成」的<b>保底手段</b>——
-                        它<b>完全不碰水位线</b>，和全自动记忆互不干扰，重复总结同一段也不会刷出重复记忆（已开启去重）。
+                    <div style={{ fontSize: 12, color: '#6b7280', marginBottom: 12, lineHeight: 1.6 }}>
+                        从聊天记录中选择一段对话（手动指定<b>起点</b>和<b>终点</b>，支持搜索），单独执行一次总结 + 向量化。
+                        适用于连续总结失败、不确定向量化是否成功的情况，是一种<b>保底手段</b>。
+                        该操作<b>不会改动水位线</b>，与全自动记忆互不干扰，重复总结同一段也不会产生重复记忆（已开启去重）。
                     </div>
 
-                    {rangeResult && (
-                        <div style={{ fontSize: 12, marginBottom: 8, color: rangeResult.startsWith('[ok]') ? '#16a34a' : rangeResult.startsWith('[warn]') ? '#d97706' : '#dc2626' }}>
-                            <StatusMessage msg={rangeResult} />
-                        </div>
-                    )}
+                    {!rangeModalOpen && renderRun(rangeRun, memoryRunKey.chatRange(char.id), retryRange)}
 
                     <button
                         onClick={openRangeModal}
@@ -4079,7 +4414,7 @@ create table if not exists memory_vectors (
 
                 {!isGlobal && char && <div style={{ marginTop: 16 }}>
                     <button type="button" onClick={() => setShowHistoryCleanup(true)} className="w-full rounded-2xl border border-red-100 bg-red-50 py-3 text-sm font-bold text-red-700">清理指定范围 / 保留最近 N 条</button>
-                    <p className="mt-2 text-center text-xs text-slate-500">不需要副 API。永久删除前会有两次确认。</p>
+                    <p className="mt-2 text-center text-xs text-slate-500">无需副 API。永久删除前需确认两次。</p>
                     {showHistoryCleanup && <ChatHistoryCleanupModal key={char.id} character={char} onClose={() => setShowHistoryCleanup(false)} onDeleted={() => {
                         trackEvent('清空聊天记录');
                         // 同 Chat.tsx：用户删的正是云端那份快照里存着的对话原文，不能让它
@@ -4101,6 +4436,7 @@ create table if not exists memory_vectors (
 
                     return (
                         <div
+                            className="short-kb:max-h-[var(--visual-viewport-height,100dvh)]"
                             style={{
                                 position: 'fixed', inset: 0, zIndex: 210,
                                 display: 'flex', alignItems: 'center', justifyContent: 'center',
@@ -4108,12 +4444,13 @@ create table if not exists memory_vectors (
                                 background: 'rgba(31,17,71,0.45)',
                                 animation: 'fade-in 0.2s ease-out',
                             }}
-                            onClick={() => { if (!rangeRunning) setRangeModalOpen(false); }}
+                            onClick={() => setRangeModalOpen(false)}
                         >
                             <div
                                 onClick={e => e.stopPropagation()}
+                                className="short:!h-[calc(var(--visual-viewport-height,100dvh)_-_24px)]"
                                 style={{
-                                    width: '100%', maxWidth: 420, height: 'min(82dvh, 720px)', maxHeight: 'calc(100dvh - 24px)',
+                                    width: '100%', maxWidth: 420, height: 'min(calc(var(--visual-viewport-height, 100dvh) * .82), 720px)', maxHeight: '100%',
                                     minHeight: 0,
                                     display: 'flex', flexDirection: 'column',
                                     borderRadius: 24, overflow: 'hidden',
@@ -4127,29 +4464,27 @@ create table if not exists memory_vectors (
                                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 4 }}>
                                         <div style={{ fontSize: 15, fontWeight: 800, color: '#1f1147' }}>手动总结与向量化</div>
                                         <button
-                                            onClick={() => { if (!rangeRunning) setRangeModalOpen(false); }}
-                                            style={{ border: 'none', background: 'transparent', cursor: rangeRunning ? 'not-allowed' : 'pointer', color: '#94a3b8', padding: 4 }}
+                                            onClick={() => setRangeModalOpen(false)}
+                                            aria-label="关闭"
+                                            style={{ border: 'none', background: 'transparent', cursor: 'pointer', color: '#94a3b8', padding: 12, margin: -8 }}
                                         >
                                             <Icon name="x" size={18} />
                                         </button>
                                     </div>
-                                    <div style={{ fontSize: 11, color: '#7c3aed' }}>{char.name} · 点一条消息，再选「设为起点 / 终点」</div>
+                                    <div className="short-kb:hidden" style={{ fontSize: 12, color: '#7c3aed' }}>{char.name} · 点击一条消息，再选择「设为起点 / 终点」</div>
 
-                                    {/* 模糊搜索 */}
-                                    <div style={{ marginTop: 10, position: 'relative' }}>
-                                        <span style={{ position: 'absolute', left: 10, top: '50%', transform: 'translateY(-50%)', color: '#94a3b8' }}>
-                                            <Icon name="search" size={14} />
-                                        </span>
-                                        <input
-                                            value={rangeQuery}
-                                            onChange={e => { setRangeQuery(e.target.value); setRangePage(0); setRangeCursor({}); }}
-                                            placeholder="模糊搜索内容或日期（如 生日 / 2026-03）"
-                                            style={{
-                                                width: '100%', padding: '8px 10px 8px 30px', borderRadius: 10,
-                                                border: '1px solid #e2e8f0', fontSize: 12, outline: 'none', boxSizing: 'border-box',
-                                            }}
-                                        />
-                                    </div>
+                                    <SearchField
+                                        className="mt-2.5"
+                                        inputClassName=""
+                                        value={rangeQuery}
+                                        onChange={query => { setRangeQuery(query); setRangePage(0); setRangeCursor({}); }}
+                                        aria-label="搜索聊天记录"
+                                        placeholder="搜索内容或日期（如 2026-03）"
+                                        style={{
+                                            paddingTop: 8, paddingBottom: 8, borderRadius: 10,
+                                            border: '1px solid #e2e8f0', fontSize: 12, outline: 'none', boxSizing: 'border-box',
+                                        }}
+                                    />
                                 </div>
 
                                 {/* 消息列表 */}
@@ -4158,11 +4493,11 @@ create table if not exists memory_vectors (
                                     WebkitOverflowScrolling: 'touch', overscrollBehavior: 'contain', touchAction: 'pan-y',
                                 }}>
                                     {rangeLoading && (
-                                        <div style={{ textAlign: 'center', color: '#94a3b8', fontSize: 12, padding: 24 }}>加载聊天记录中...</div>
+                                        <div style={{ textAlign: 'center', color: '#64748b', fontSize: 12, padding: 24 }}>加载聊天记录中...</div>
                                     )}
                                     {!rangeLoading && shown.length === 0 && (
-                                        <div style={{ textAlign: 'center', color: '#94a3b8', fontSize: 12, padding: 24 }}>
-                                            {rangeQuery ? '没有匹配的消息' : '没有聊天记录'}
+                                        <div style={{ textAlign: 'center', color: '#64748b', fontSize: 12, padding: 24 }}>
+                                            {rangeFailed ? '聊天记录读取失败，请稍后重试' : rangeQuery.trim() ? '未找到匹配的消息' : '暂无聊天记录'}
                                         </div>
                                     )}
                                     {!rangeLoading && (rangeHasOlder || rangeHasNewer) && (
@@ -4174,17 +4509,17 @@ create table if not exists memory_vectors (
                                             <button
                                                 onClick={() => { setRangeCursor({ beforeId: shown[0]?.id }); setRangePage(p => p + 1); }}
                                                 disabled={!rangeHasOlder}
-                                                style={{ fontSize: 11, fontWeight: 700, padding: '4px 10px', borderRadius: 7, border: '1px solid #ddd6fe', background: !rangeHasOlder ? '#f1f5f9' : '#fff', color: !rangeHasOlder ? '#cbd5e1' : '#7c3aed', cursor: !rangeHasOlder ? 'not-allowed' : 'pointer' }}
+                                                style={{ fontSize: 12, fontWeight: 700, padding: '4px 10px', borderRadius: 7, border: '1px solid #ddd6fe', background: !rangeHasOlder ? '#f1f5f9' : '#fff', color: !rangeHasOlder ? '#cbd5e1' : '#7c3aed', cursor: !rangeHasOlder ? 'not-allowed' : 'pointer' }}
                                             >
                                                 ‹ 更早
                                             </button>
-                                            <span style={{ fontSize: 10, color: '#7c3aed', fontWeight: 600 }}>
+                                            <span style={{ fontSize: 11, color: '#7c3aed', fontWeight: 600 }}>
                                                 从最新起第 {page + 1} 页 · 本页 {shown.length} 条
                                             </span>
                                             <button
                                                 onClick={() => { setRangeCursor({ afterId: shown[shown.length - 1]?.id }); setRangePage(p => Math.max(0, p - 1)); }}
                                                 disabled={!rangeHasNewer}
-                                                style={{ fontSize: 11, fontWeight: 700, padding: '4px 10px', borderRadius: 7, border: '1px solid #ddd6fe', background: !rangeHasNewer ? '#f1f5f9' : '#fff', color: !rangeHasNewer ? '#cbd5e1' : '#7c3aed', cursor: !rangeHasNewer ? 'not-allowed' : 'pointer' }}
+                                                style={{ fontSize: 12, fontWeight: 700, padding: '4px 10px', borderRadius: 7, border: '1px solid #ddd6fe', background: !rangeHasNewer ? '#f1f5f9' : '#fff', color: !rangeHasNewer ? '#cbd5e1' : '#7c3aed', cursor: !rangeHasNewer ? 'not-allowed' : 'pointer' }}
                                             >
                                                 更新 ›
                                             </button>
@@ -4203,22 +4538,22 @@ create table if not exists memory_vectors (
                                         return (
                                             <div
                                                 key={m.id}
-                                                onClick={() => { if (!rangeRunning) onTapRangeMessage(m.id); }}
+                                                onClick={() => { if (!rangeRun.running) onTapRangeMessage(m.id); }}
                                                 style={{
-                                                    padding: '8px 10px', marginBottom: 4, borderRadius: 10, cursor: rangeRunning ? 'default' : 'pointer',
+                                                    padding: '8px 10px', marginBottom: 4, borderRadius: 10, cursor: rangeRun.running ? 'default' : 'pointer',
                                                     background: isEndpoint ? '#ede9fe' : isPending ? '#faf5ff' : inRange ? '#f5f3ff' : '#fff',
                                                     border: isPending ? '1.5px solid #c4b5fd' : isEndpoint ? '1.5px solid #7c3aed' : inRange ? '1px solid #ddd6fe' : '1px solid #f1f5f9',
                                                 }}
                                             >
                                                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                                                    <span style={{ fontSize: 10, color: '#64748b', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                                                    <span style={{ fontSize: 11, color: '#64748b', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 5 }}>
                                                         {isDate && (
-                                                            <span style={{ fontSize: 9, fontWeight: 700, color: '#db2777', background: '#fce7f3', borderRadius: 5, padding: '0 5px' }}>约会</span>
+                                                            <span style={{ fontSize: 10, fontWeight: 700, color: '#be185d', background: '#fce7f3', borderRadius: 5, padding: '0 5px' }}>约会</span>
                                                         )}
                                                         {who} · {fmtRangeTs(m.timestamp)}
                                                     </span>
                                                     {(isStart || isEnd) && (
-                                                        <span style={{ fontSize: 9, fontWeight: 800, color: '#fff', background: '#7c3aed', borderRadius: 6, padding: '1px 6px' }}>
+                                                        <span style={{ fontSize: 11, fontWeight: 800, color: '#fff', background: '#7c3aed', borderRadius: 6, padding: '1px 6px' }}>
                                                             {endpointLabel}
                                                         </span>
                                                     )}
@@ -4232,19 +4567,19 @@ create table if not exists memory_vectors (
                                                     <div style={{ display: 'flex', gap: 6, marginTop: 8 }} onClick={e => e.stopPropagation()}>
                                                         <button
                                                             onClick={() => confirmRangeEndpoint(m.id, 'start')}
-                                                            style={{ flex: 1, padding: '6px 0', borderRadius: 8, border: '1px solid #7c3aed', background: '#7c3aed', color: '#fff', fontSize: 11, fontWeight: 700, cursor: 'pointer' }}
+                                                            style={{ flex: 1, padding: '6px 0', borderRadius: 8, border: '1px solid #7c3aed', background: '#7c3aed', color: '#fff', fontSize: 12, fontWeight: 700, cursor: 'pointer' }}
                                                         >
                                                             设为起点
                                                         </button>
                                                         <button
                                                             onClick={() => confirmRangeEndpoint(m.id, 'end')}
-                                                            style={{ flex: 1, padding: '6px 0', borderRadius: 8, border: '1px solid #7c3aed', background: '#fff', color: '#7c3aed', fontSize: 11, fontWeight: 700, cursor: 'pointer' }}
+                                                            style={{ flex: 1, padding: '6px 0', borderRadius: 8, border: '1px solid #7c3aed', background: '#fff', color: '#7c3aed', fontSize: 12, fontWeight: 700, cursor: 'pointer' }}
                                                         >
                                                             设为终点
                                                         </button>
                                                         <button
                                                             onClick={() => setRangePendingId(null)}
-                                                            style={{ padding: '6px 10px', borderRadius: 8, border: '1px solid #e2e8f0', background: '#fff', color: '#94a3b8', fontSize: 11, fontWeight: 600, cursor: 'pointer' }}
+                                                            style={{ padding: '6px 10px', borderRadius: 8, border: '1px solid #e2e8f0', background: '#fff', color: '#64748b', fontSize: 12, fontWeight: 600, cursor: 'pointer' }}
                                                         >
                                                             取消
                                                         </button>
@@ -4257,41 +4592,34 @@ create table if not exists memory_vectors (
 
                                 {/* 底部操作 */}
                                 <div style={{ borderTop: '1px solid #f1f5f9', padding: '10px 14px 14px' }}>
-                                    {rangeRunning && rangeProgress && (
-                                        <div style={{ fontSize: 11, color: '#7c3aed', marginBottom: 8, textAlign: 'center' }}>{rangeProgress}</div>
-                                    )}
-                                    {!rangeRunning && rangeResult && (
-                                        <div style={{ fontSize: 12, marginBottom: 8, color: rangeResult.startsWith('[ok]') ? '#16a34a' : rangeResult.startsWith('[warn]') ? '#d97706' : '#dc2626' }}>
-                                            <StatusMessage msg={rangeResult} />
-                                        </div>
-                                    )}
+                                    {renderRun(rangeRun, memoryRunKey.chatRange(char.id), retryRange)}
                                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
-                                        <span style={{ fontSize: 11, color: '#64748b' }}>
+                                        <span style={{ fontSize: 12, color: '#64748b' }}>
                                             {bothSet ? '已选区间（包含起点与终点）' : getRangeSelectionHint(rangeStartId, rangeEndId, 0)}
                                         </span>
-                                        <button
+                                        <button className="relative before:absolute before:-top-3 before:-bottom-2 before:-inset-x-2 before:content-['']"
                                             onClick={() => { setRangeStartId(null); setRangeEndId(null); }}
-                                            disabled={rangeRunning || !hasEndpoint}
+                                            disabled={rangeRun.running || !hasEndpoint}
                                             style={{
-                                                fontSize: 11, fontWeight: 600, color: (rangeRunning || !hasEndpoint) ? '#cbd5e1' : '#dc2626',
+                                                fontSize: 12, fontWeight: 600, color: (rangeRun.running || !hasEndpoint) ? '#cbd5e1' : '#dc2626',
                                                 background: 'transparent', border: 'none',
-                                                cursor: (rangeRunning || !hasEndpoint) ? 'not-allowed' : 'pointer',
+                                                cursor: (rangeRun.running || !hasEndpoint) ? 'not-allowed' : 'pointer',
                                             }}
                                         >
                                             清除选择
                                         </button>
                                     </div>
                                     <button
-                                        onClick={runRangeSummary}
-                                        disabled={rangeRunning || !bothSet}
+                                        onClick={() => void runRangeSummary()}
+                                        disabled={rangeRun.running || !bothSet}
                                         style={{
                                             width: '100%', padding: '11px 0', borderRadius: 12,
                                             border: 'none', fontWeight: 700, fontSize: 13, color: 'white',
-                                            background: (rangeRunning || !bothSet) ? '#cbd5e1' : '#7c3aed',
-                                            cursor: (rangeRunning || !bothSet) ? 'not-allowed' : 'pointer',
+                                            background: (rangeRun.running || !bothSet) ? '#cbd5e1' : '#7c3aed',
+                                            cursor: (rangeRun.running || !bothSet) ? 'not-allowed' : 'pointer',
                                         }}
                                     >
-                                        {rangeRunning ? '总结中…请保持应用打开' : '开始总结 + 向量化'}
+                                        {rangeRun.running ? '正在总结' : '开始总结 + 向量化'}
                                     </button>
                                 </div>
                             </div>
@@ -4313,16 +4641,17 @@ create table if not exists memory_vectors (
                     >
                         <div
                             onClick={e => e.stopPropagation()}
+                            className="short:!max-h-full"
                             style={{
-                                width: '100%', maxWidth: 380, maxHeight: '82vh',
+                                width: '100%', maxWidth: 380, maxHeight: 'calc(var(--visual-viewport-height, 100dvh) * .82)',
                                 display: 'flex', flexDirection: 'column', overflow: 'hidden',
                                 background: 'linear-gradient(160deg, #ffffff 0%, #f8fafc 100%)',
                                 borderRadius: 28, border: '1px solid rgba(148,163,184,0.18)',
                                 boxShadow: '0 20px 50px -20px rgba(15,23,42,0.35)',
                             }}
                         >
-                            <div style={{ padding: '26px 24px 14px', textAlign: 'center' }}>
-                                <div style={{
+                            <div className="short:!pt-3" style={{ padding: '26px 24px 14px', textAlign: 'center' }}>
+                                <div className="short:!hidden" style={{
                                     width: 54, height: 54, margin: '0 auto 12px', borderRadius: 18,
                                     display: 'flex', alignItems: 'center', justifyContent: 'center',
                                     background: 'linear-gradient(135deg, rgba(124,58,237,0.14), rgba(167,139,250,0.06))',
@@ -4330,48 +4659,39 @@ create table if not exists memory_vectors (
                                 }}>🗂️</div>
                                 <div style={{ fontSize: 10, fontWeight: 700, letterSpacing: '0.25em', textTransform: 'uppercase', color: '#7c3aed' }}>Manual Summary</div>
                                 <div style={{ fontSize: 17, fontWeight: 800, color: '#0f172a', marginTop: 4 }}>手动总结完成</div>
-                                <div style={{ fontSize: 11, color: '#94a3b8', marginTop: 4 }}>
+                                <div style={{ fontSize: 12, color: '#64748b', marginTop: 4 }}>
                                     新增 {rangeResultData.stored} 条 · 去重跳过 {rangeResultData.skipped} 条
                                     {rangeResultData.batches.length > 1 && ` · ${rangeResultData.batches.length} 批`}
                                     {' · '}处理 {rangeResultData.processedMessages} 条消息
                                 </div>
-                                <div style={{ fontSize: 10, color: '#16a34a', marginTop: 2 }}>未改动水位线，与全自动记忆互不干扰</div>
+                                <div style={{ fontSize: 12, color: '#15803d', marginTop: 2 }}>未改动水位线，与全自动记忆互不干扰</div>
                                 {rangeResultData.batches.some(b => !b.ok) && (
-                                    <div style={{ fontSize: 10, color: '#ef4444', marginTop: 2 }}>
-                                        {rangeResultData.batches.filter(b => !b.ok).map(b => `batch ${b.index} 失败`).join(', ')}
+                                    <div style={{ fontSize: 12, color: '#dc2626', marginTop: 2 }}>
+                                        {rangeResultData.batches.filter(b => !b.ok).map(b => `第 ${b.index} 批失败`).join(', ')}
                                     </div>
                                 )}
                             </div>
 
                             <div style={{ flex: 1, overflowY: 'auto', padding: '0 18px 8px', display: 'flex', flexDirection: 'column', gap: 8 }}>
                                 {rangeResultData.memories.map((m, i) => {
-                                    const roomMeta: Record<string, { label: string; color: string }> = {
-                                        living_room: { label: '客厅', color: '#f59e0b' },
-                                        bedroom: { label: '卧室', color: '#8b5cf6' },
-                                        study: { label: '书房', color: '#0ea5e9' },
-                                        user_room: { label: '用户房间', color: '#ec4899' },
-                                        self_room: { label: '自我房间', color: '#10b981' },
-                                        attic: { label: '阁楼', color: '#6366f1' },
-                                        windowsill: { label: '窗台', color: '#14b8a6' },
-                                    };
-                                    const meta = roomMeta[m.room] || { label: m.room, color: '#64748b' };
-                                    const roomLabel = getRoomLabel(m.room as any, userProfile?.name) || meta.label;
+                                    const room = m.room as MemoryRoom;
+                                    const roomColor = ROOM_COLORS[room] || '#64748b';
                                     return (
                                         <div key={i} style={{
                                             padding: 12, borderRadius: 16,
-                                            background: 'rgba(255,255,255,0.75)', border: `1px solid ${meta.color}22`,
-                                            boxShadow: `0 2px 8px ${meta.color}14`,
+                                            background: 'rgba(255,255,255,0.75)', border: `1px solid ${roomColor}22`,
+                                            boxShadow: `0 2px 8px ${roomColor}14`,
                                         }}>
                                             <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6 }}>
-                                                <span style={{ fontSize: 10, fontWeight: 600, padding: '1px 8px', borderRadius: 999, background: `${meta.color}18`, color: meta.color }}>{roomLabel}</span>
-                                                <span style={{ fontSize: 10, color: '#94a3b8' }}>{m.mood}</span>
-                                                <span style={{ fontSize: 10, fontWeight: 700, marginLeft: 'auto', color: '#f59e0b' }}>{'★'.repeat(Math.min(m.importance, 5))}</span>
+                                                <span style={{ fontSize: 11, fontWeight: 600, padding: '1px 8px', borderRadius: 999, background: `${roomColor}18`, color: ROOM_TEXT_COLORS[room] || '#475569' }}>{getRoomLabel(room, userProfile?.name) || m.room}</span>
+                                                <span style={{ fontSize: 11, color: '#64748b' }}>{m.mood}</span>
+                                                <span style={{ fontSize: 11, fontWeight: 700, marginLeft: 'auto', color: '#d97706' }}>{'★'.repeat(Math.min(m.importance, 5))}</span>
                                             </div>
                                             <div style={{ fontSize: 12, color: '#334155', lineHeight: 1.6 }}>{m.content}</div>
                                             {m.tags.length > 0 && (
                                                 <div style={{ display: 'flex', gap: 4, marginTop: 8, flexWrap: 'wrap' }}>
                                                     {m.tags.map((t, j) => (
-                                                        <span key={j} style={{ fontSize: 9, padding: '1px 6px', borderRadius: 999, background: 'rgba(148,163,184,0.15)', color: '#64748b' }}>{t}</span>
+                                                        <span key={j} style={{ fontSize: 11, padding: '1px 6px', borderRadius: 999, background: 'rgba(148,163,184,0.15)', color: '#475569' }}>{t}</span>
                                                     ))}
                                                 </div>
                                             )}
@@ -4379,8 +4699,8 @@ create table if not exists memory_vectors (
                                     );
                                 })}
                                 {rangeResultData.memories.length === 0 && (
-                                    <div style={{ textAlign: 'center', fontSize: 12, color: '#94a3b8', padding: 16 }}>
-                                        本次没提取到新记忆{rangeResultData.skipped > 0 ? '（这段对话的记忆此前已存在）' : ''}
+                                    <div style={{ textAlign: 'center', fontSize: 12, color: '#64748b', padding: 16 }}>
+                                        本次未提取到新记忆{rangeResultData.skipped > 0 ? '（该段对话的记忆此前已存在）' : ''}
                                     </div>
                                 )}
                             </div>
@@ -4409,8 +4729,8 @@ create table if not exists memory_vectors (
                         <Icon name="download" size={14} />
                         <span>导入旧记忆</span>
                     </div>
-                    <div style={{ fontSize: 11, color: '#78716c', marginBottom: 12, lineHeight: 1.6 }}>
-                        按月将旧的日度记忆 ({char.memories?.length || 0} 条) 送给 LLM，
+                    <div style={{ fontSize: 12, color: '#78716c', marginBottom: 12, lineHeight: 1.6 }}>
+                        按月将旧的日度记忆 ({char.memories?.length || 0} 条) 发送给 LLM，
                         以 {char.name} 的第一人称视角重新提取为记忆节点。可选择具体月份，不选则全部导入。旧数据不会被删除。
                     </div>
 
@@ -4418,41 +4738,41 @@ create table if not exists memory_vectors (
                     <div style={{
                         marginBottom: 12, padding: 10, borderRadius: 10,
                         border: '1px solid #fca5a5', background: '#fef2f2',
-                        fontSize: 11, color: '#991b1b', lineHeight: 1.7,
+                        fontSize: 12, color: '#991b1b', lineHeight: 1.7,
                     }}>
                         <div style={{ fontWeight: 700, marginBottom: 4, display: 'flex', alignItems: 'center', gap: 5 }}>
                             <Icon name="money" size={12} />
-                            <span>开销提示（请先看完再开跑）</span>
+                            <span>开销提示（开始前请阅读）</span>
                         </div>
                         <div>
-                            <b>1.</b> 每个分块（如"1 月上旬"）会调副 API 1-2 次 → <b>每个月最多 3-12 次</b>。强烈建议用<b>按次数计费的便宜 API</b>，别拿包月的高级模型来烧。
+                            <b>1.</b> 每个分块（如"1 月上旬"）会调用副 API 1-2 次 → <b>每个月最多 3-12 次</b>。强烈建议使用<b>按次数计费的低价 API</b>，请勿使用包月的高级模型。
                         </div>
                         <div>
-                            <b>2.</b> 这里用的是<b>本页配置的副 API</b>（不是聊天主 API），动手前确认一下你配的是哪个模型。
+                            <b>2.</b> 此处使用<b>本页配置的副 API</b>（并非聊天主 API），开始前请确认所配置的模型。
                         </div>
                         <div>
-                            <b>3.</b> 建议<b>先勾一个分块跑一次</b>，看完账单再决定要不要全量导。
+                            <b>3.</b> 建议<b>先选择一个分块试运行</b>，查看账单后再决定是否全部导入。
                         </div>
                         <div>
-                            <b>4.</b> 这里是<b>把历史记忆一口气重转成宫殿节点</b>，所以开销会有点吓人。日常聊天的自动归档不会这样。
+                            <b>4.</b> 此操作会<b>将历史记忆一次性重新转换为宫殿节点</b>，因此开销较高。日常聊天的自动归档不会产生同等开销。
                         </div>
                     </div>
 
                     {/* 分块选择器（每月拆上旬/中旬/下旬） */}
                     {availableChunks.length > 0 && (
                         <div style={{ marginBottom: 12 }}>
-                            <div style={{ fontSize: 11, fontWeight: 600, color: '#92400e', marginBottom: 6 }}>
-                                选择分块（不选 = 全部）· 每月拆为上旬/中旬/下旬，可单独选择避免重跑
+                            <div style={{ fontSize: 12, fontWeight: 600, color: '#92400e', marginBottom: 6 }}>
+                                选择分块（不选 = 全部）· 每月拆为上旬/中旬/下旬，可单独选择，避免重复运行
                             </div>
                             {availableMonths.map(month => {
                                 const monthChunks = availableChunks.filter(c => c.key.startsWith(month));
                                 if (monthChunks.length === 0) return null;
                                 return (
                                     <div key={month} style={{ marginBottom: 6 }}>
-                                        <div style={{ fontSize: 10, color: '#78716c', marginBottom: 3, fontWeight: 600 }}>{month}</div>
-                                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                                        <div style={{ fontSize: 11, color: '#78716c', marginBottom: 3, fontWeight: 600 }}>{month}</div>
+                                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '10px 8px' }}>
                                             {monthChunks.map(chunk => (
-                                                <button
+                                                <button className="relative before:absolute before:-inset-y-[5px] before:-inset-x-1 before:content-['']"
                                                     key={chunk.key}
                                                     onClick={() => {
                                                         setSelectedMonths(prev => {
@@ -4463,7 +4783,7 @@ create table if not exists memory_vectors (
                                                         });
                                                     }}
                                                     style={{
-                                                        padding: '3px 8px', borderRadius: 6, fontSize: 10, fontWeight: 600,
+                                                        padding: '3px 8px', borderRadius: 6, fontSize: 12, fontWeight: 600,
                                                         border: selectedMonths.has(chunk.key) ? '2px solid #f59e0b' : '1px solid #d4d4d4',
                                                         background: selectedMonths.has(chunk.key) ? '#fef3c7' : 'white',
                                                         color: selectedMonths.has(chunk.key) ? '#92400e' : '#6b7280',
@@ -4478,9 +4798,9 @@ create table if not exists memory_vectors (
                                 );
                             })}
                             {selectedMonths.size > 0 && (
-                                <div style={{ fontSize: 10, color: '#92400e', marginTop: 4 }}>
+                                <div style={{ fontSize: 12, color: '#92400e', marginTop: 16 }}>
                                     已选 {selectedMonths.size} 个分块
-                                    <span
+                                    <span className="relative before:absolute before:-inset-y-2.5 before:-inset-x-2 before:content-['']"
                                         onClick={() => setSelectedMonths(new Set())}
                                         style={{ marginLeft: 8, color: '#dc2626', cursor: 'pointer', textDecoration: 'underline' }}
                                     >
@@ -4491,40 +4811,39 @@ create table if not exists memory_vectors (
                         </div>
                     )}
 
-                    {migrationProgress && (
-                        <div style={{ fontSize: 11, color: '#92400e', marginBottom: 8 }}>
-                            {migrationProgress.phase === 'grouping' && `按月分组中...`}
-                            {migrationProgress.phase === 'extracting' && `LLM 提取中... ${migrationProgress.currentMonth || ''} (${migrationProgress.current}/${migrationProgress.total} 块)`}
-                            {migrationProgress.phase === 'vectorizing' && `Embedding 向量化中... ${migrationProgress.current}/${migrationProgress.total} 条`}
-                            {migrationProgress.phase === 'linking' && `建立记忆关联中...`}
-                            {migrationProgress.phase === 'done' && `完成`}
-                        </div>
-                    )}
-
-                    {migrationResult && (
-                        <div style={{ fontSize: 12, marginBottom: 8, color: migrationResult.startsWith('[ok]') ? '#16a34a' : '#dc2626' }}>
-                            <StatusMessage msg={migrationResult} />
+                    {renderRun(migrateRun, memoryRunKey.migrate(char.id), () => void handleMigrate(recallRunInput(memoryRunKey.migrate(char.id))))}
+                    {migrationWrapping && <div role="status" className="mb-2 text-[13px] text-slate-600">已停止，正在收尾</div>}
+                    {!migrateRun.running && !migrationWrapping && !migrateRun.failure && migrationRest && (
+                        <div className="mb-2 flex items-center gap-2 rounded-2xl bg-white/70 py-1.5 pl-3 pr-1.5">
+                            <p className="min-w-0 flex-1 text-[13px] leading-5 text-slate-600">上次停止时还有 {migrationRest.length} 批未迁移</p>
+                            <button onClick={() => void handleMigrate(migrationRest)} className="min-h-[40px] shrink-0 rounded-xl bg-white px-3.5 text-[13px] font-bold text-slate-700 ring-1 ring-slate-200 active:scale-95 transition-transform">继续</button>
                         </div>
                     )}
 
                     <button
-                        onClick={handleMigrate}
-                        disabled={migrating || !hasEmbeddingConfig}
+                        onClick={() => void handleMigrate()}
+                        disabled={migrateRun.running || migrationWrapping || !hasEmbeddingConfig}
                         style={{
                             width: '100%', padding: '10px 0', borderRadius: 12,
                             border: 'none', fontWeight: 700, fontSize: 13,
                             color: 'white',
-                            background: migrating ? '#d4d4d4' : !hasEmbeddingConfig ? '#cbd5e1' : '#f59e0b',
-                            cursor: migrating || !hasEmbeddingConfig ? 'not-allowed' : 'pointer',
+                            background: migrateRun.running ? '#d4d4d4' : !hasEmbeddingConfig ? '#cbd5e1' : '#f59e0b',
+                            cursor: migrateRun.running || !hasEmbeddingConfig ? 'not-allowed' : 'pointer',
                         }}
                     >
-                        {migrating ? '迁移中...' : !hasEmbeddingConfig ? '请先配置 Embedding API' : selectedMonths.size > 0 ? `开始迁移（${selectedMonths.size} 个分块）` : '开始迁移（全部）'}
+                        {migrateRun.running ? '正在迁移' : !hasEmbeddingConfig ? '请先配置 Embedding API' : selectedMonths.size > 0 ? `开始迁移（${selectedMonths.size} 个分块）` : '开始迁移（全部）'}
                     </button>
 
                     <button
-                        onClick={() => {
-                            if (confirm('确定清除所有已迁移的数据？（boxId 以 migrated_ 开头的记忆 + 向量 + 关联）')) {
-                                handleClearMigrated();
+                        onClick={async () => {
+                            const confirmed = await requestConfirm({
+                                title: '清除已迁移数据？',
+                                message: '确定清除所有从旧版总结迁移的记忆吗？（日常聊天产生的记忆不受影响）',
+                                confirmText: '清除',
+                                variant: 'danger',
+                            });
+                            if (confirmed) {
+                                void handleClearMigrated();
                             }
                         }}
                         disabled={deleting}
@@ -4550,52 +4869,47 @@ create table if not exists memory_vectors (
                     <div style={{ fontSize: 12, fontWeight: 700, color: '#166534', marginBottom: 8, display: 'flex', alignItems: 'center', gap: 6 }}>
                         <RoomIcon room="attic" size={14} style={{ color: ROOM_COLORS.attic }} />
                         <span>认知消化</span>
+                        <span style={{ marginLeft: 'auto' }}>已累计 {getDigestRoundCount(char.id)} 轮</span>
                     </div>
-                    <div style={{ fontSize: 11, color: '#6b7280', marginBottom: 12, lineHeight: 1.6 }}>
-                        角色会安静地回想最近的事情：阁楼里的困惑有没有想开？窗台上的期盼实现了吗？
-                        反复学到的东西是否已经内化成性格的一部分？聊天每 50 轮自动触发一次，也可以随时手动触发。
-                        整合出的概括（用户认知 / 知识内化 / 自我领悟）会沉淀到房间门牌，不再新增记忆条目。
+                    <div style={{ fontSize: 12, color: '#6b7280', marginBottom: 12, lineHeight: 1.6 }}>
+                        TA 会回想最近的经历、困惑和期盼，把新的认识写进房间门牌。
+                        记忆整理按消息条数计算，认知消化每 {AUTO_DIGEST_ROUNDS} 轮对话自动触发。一次回复分成多个气泡时仅计为一轮。手动消化开始时，轮数归零。
+                        {memoryPalaceConfig.manualMaintenance
+                            ? <div style={{ color: '#92400e' }}>低频维护已开启，自动消化暂停。</div>
+                            : !hasEmbeddingConfig && <div style={{ color: '#92400e' }}>自动消化需要先配置 Embedding API。</div>}
                     </div>
 
-                    {digestResult && (
-                        <div style={{ fontSize: 12, marginBottom: 8, color: digestResult.startsWith('[ok]') ? '#16a34a' : digestResult.startsWith('[err]') ? '#dc2626' : '#6b7280' }}>
-                            <StatusMessage msg={digestResult} />
-                        </div>
-                    )}
+                    {renderRun(digestRun, memoryRunKey.digest(char.id), () => void handleDigest())}
 
                     <button
                         onClick={handleDigest}
-                        disabled={digesting}
+                        disabled={digestRun.running}
                         style={{
                             width: '100%', padding: '10px 0', borderRadius: 12,
                             border: 'none', fontWeight: 700, fontSize: 13,
                             color: 'white',
-                            background: digesting ? '#d4d4d4' : '#16a34a',
-                            cursor: digesting ? 'not-allowed' : 'pointer',
+                            background: digestRun.running ? '#d4d4d4' : '#16a34a',
+                            cursor: digestRun.running ? 'not-allowed' : 'pointer',
                         }}
                     >
-                        {digesting ? `${char.name}正在静静地回想…` : '手动触发消化'}
+                        {digestRun.running ? `${char.name}正在静静地回想…` : '手动触发消化'}
                     </button>
 
                     {/* 门牌历史回填：老用户的积压不该白攒——分批扫全部历史立牌 */}
-                    {bootstrapStatus && (
-                        <div style={{ fontSize: 12, marginTop: 8, color: bootstrapStatus.startsWith('[ok]') ? '#7c3aed' : bootstrapStatus.startsWith('[err]') ? '#dc2626' : '#6b7280' }}>
-                            <StatusMessage msg={bootstrapStatus} />
-                        </div>
-                    )}
+                    {renderRun(platesRun, memoryRunKey.plates(char.id), () => void handleBootstrapPlates(), 'mt-2')}
                     <button
                         onClick={handleBootstrapPlates}
-                        disabled={bootstrapping}
+                        disabled={platesRun.running}
                         style={{
                             width: '100%', marginTop: 8, padding: '8px 0',
                             borderRadius: 10, border: '1px solid #ddd6fe',
                             fontSize: 12, fontWeight: 600,
                             color: '#7c3aed', background: 'white',
-                            cursor: bootstrapping ? 'not-allowed' : 'pointer',
-                            opacity: bootstrapping ? 0.6 : 1,
+                            cursor: platesRun.running ? 'not-allowed' : 'pointer',
+                            opacity: platesRun.running ? 0.6 : 1,
                         }}
                     >
-                        {bootstrapping ? '正在整理…' : '整理历史记忆到门牌（每次一小段，可分多次）'}
+                        {platesRun.running ? '正在整理' : '整理历史记忆到门牌（每次一小段，可分多次）'}
                     </button>
 
                     {/* 消化日志：每次消化到底审视了什么、改了什么、往门牌提交了什么 */}
@@ -4619,8 +4933,8 @@ create table if not exists memory_vectors (
                     {digestReports !== null && (
                         <div style={{ marginTop: 10 }}>
                             {digestReports.length === 0 && (
-                                <div style={{ fontSize: 11, color: '#9ca3af', textAlign: 'center', padding: '12px 0' }}>
-                                    还没有消化记录——触发一次消化后这里会记下它做了什么
+                                <div style={{ fontSize: 12, color: '#6b7280', textAlign: 'center', padding: '12px 0' }}>
+                                    暂无消化记录，触发消化后将在此显示处理内容
                                 </div>
                             )}
                             {digestReports.map(report => {
@@ -4630,9 +4944,9 @@ create table if not exists memory_vectors (
                                 const examinedCount = report.examined.reduce((s, sec) => s + sec.items.length, 0);
                                 const renderSection = (sec: { label: string; items: string[] }, color: string) => (
                                     <div key={sec.label} style={{ marginTop: 6 }}>
-                                        <div style={{ fontSize: 10, fontWeight: 700, color }}>{sec.label}</div>
+                                        <div style={{ fontSize: 11, fontWeight: 700, color }}>{sec.label}</div>
                                         {sec.items.map((it, i) => (
-                                            <div key={i} style={{ fontSize: 11, color: '#475569', lineHeight: 1.5, padding: '2px 0 2px 8px', borderLeft: `2px solid ${color}22` }}>{it}</div>
+                                            <div key={i} style={{ fontSize: 12, color: '#475569', lineHeight: 1.5, padding: '2px 0 2px 8px', borderLeft: `2px solid ${color}22` }}>{it}</div>
                                         ))}
                                     </div>
                                 );
@@ -4645,33 +4959,33 @@ create table if not exists memory_vectors (
                                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline' }}>
                                             <span style={{ fontSize: 11, fontWeight: 700, color: '#334155' }}>
                                                 {fmtRangeTs(report.createdAt)}
-                                                <span style={{ fontWeight: 400, color: '#94a3b8', marginLeft: 6 }}>{report.trigger === 'auto' ? '自动' : '手动'}</span>
+                                                <span style={{ fontWeight: 400, color: '#64748b', marginLeft: 6 }}>{report.trigger === 'auto' ? '自动' : '手动'}</span>
                                             </span>
-                                            <span style={{ fontSize: 10, color: '#94a3b8' }}>
+                                            <span style={{ fontSize: 11, color: '#64748b' }}>
                                                 审视 {examinedCount} · 变化 {outcomeCount} · 提交门牌 {submitCount}
                                             </span>
                                         </div>
                                         {expanded && (
                                             <div style={{ marginTop: 4 }} onClick={e => e.stopPropagation()}>
                                                 {examinedCount === 0 && outcomeCount === 0 && submitCount === 0 && (
-                                                    <div style={{ fontSize: 11, color: '#9ca3af', marginTop: 4 }}>这次没有待消化的内容{report.plateUpdated.length > 0 ? '，但整理了门牌' : ''}</div>
+                                                    <div style={{ fontSize: 12, color: '#6b7280', marginTop: 4 }}>本次没有待消化的内容{report.plateUpdated.length > 0 ? '，但整理了门牌' : ''}</div>
                                                 )}
-                                                {report.examined.map(sec => renderSection(sec, '#0ea5e9'))}
-                                                {report.outcomes.map(sec => renderSection(sec, '#16a34a'))}
-                                                {report.plateSubmissions.map(sec => renderSection(sec, '#8b5cf6'))}
+                                                {report.examined.map(sec => renderSection(sec, '#0369a1'))}
+                                                {report.outcomes.map(sec => renderSection(sec, '#15803d'))}
+                                                {report.plateSubmissions.map(sec => renderSection(sec, '#7c3aed'))}
                                                 {report.plateUpdated.length > 0 && (
-                                                    <div style={{ fontSize: 10, color: '#8b5cf6', marginTop: 6 }}>
+                                                    <div style={{ fontSize: 12, color: '#7c3aed', marginTop: 6 }}>
                                                         门牌已更新：{report.plateUpdated.map(r => (PLATE_TITLES as Record<string, string>)[r] || r).join('、')}
                                                     </div>
                                                 )}
                                                 {report.plateCloudPending && (
-                                                    <div style={{ fontSize: 10, color: '#8b5cf6', marginTop: 6 }}>
-                                                        门牌整理已交给云端跑，结果晚几分钟落地
+                                                    <div style={{ fontSize: 12, color: '#7c3aed', marginTop: 6 }}>
+                                                        门牌整理已交由云端处理，结果将在几分钟后更新
                                                     </div>
                                                 )}
                                                 {submitCount > 0 && report.plateUpdated.length === 0 && !report.plateCloudPending && (
-                                                    <div style={{ fontSize: 10, color: '#f59e0b', marginTop: 6 }}>
-                                                        ⚠️ 本次提交的候选未合并进门牌（整理未跑成或未被采纳）
+                                                    <div style={{ fontSize: 12, color: '#b45309', marginTop: 6 }}>
+                                                        ⚠️ 本次提交的候选未合并进门牌（整理未完成或未被采纳）
                                                     </div>
                                                 )}
                                             </div>
@@ -4689,15 +5003,15 @@ create table if not exists memory_vectors (
                         <Icon name="download" size={14} />
                         <span>导出 / 导入记忆</span>
                     </div>
-                    <div style={{ fontSize: 11, color: '#6b7280', marginBottom: 12, lineHeight: 1.6 }}>
-                        把 <b>{char.name}</b> 记忆宫殿里的全部记忆导出成 JSON：含每条记忆的正文、房间、重要性、情绪、标签、时间，
+                    <div style={{ fontSize: 12, color: '#6b7280', marginBottom: 12, lineHeight: 1.6 }}>
+                        将 <b>{char.name}</b> 记忆宫殿中的全部记忆导出为 JSON：含每条记忆的正文、房间、重要性、情绪、标签、时间，
                         以及事件盒（整合回忆）、窗台期盼和房间门牌（常驻认知）。
                     </div>
 
                     {/* 是否带向量：长期用同一 embedding 模型就勾上，向量可直接复用免重新向量化 */}
                     <label style={{
                         display: 'flex', alignItems: 'flex-start', gap: 8, cursor: 'pointer',
-                        marginBottom: 12, fontSize: 11, color: '#334155', lineHeight: 1.6,
+                        marginBottom: 12, fontSize: 12, color: '#334155', lineHeight: 1.6,
                     }}>
                         <input
                             type="checkbox"
@@ -4709,13 +5023,13 @@ create table if not exists memory_vectors (
                             <b>同时导出向量</b>（推荐）<br/>
                             <span style={{ color: '#64748b' }}>
                                 继续用<b>同一个 embedding 模型</b>时向量可直接复用，免重新向量化、检索结果一致；
-                                换模型则无效。取消勾选只导文本结构，文件更小。
+                                更换模型则无效。取消勾选则仅导出文本结构，文件更小。
                             </span>
                         </span>
                     </label>
 
                     {exportResult && (
-                        <div style={{ fontSize: 12, marginBottom: 8, overflowWrap: 'anywhere', color: exportResult.startsWith('[err]') ? '#dc2626' : exportResult.startsWith('[warn]') ? '#d97706' : '#16a34a' }}>
+                        <div style={{ fontSize: 12, marginBottom: 8, overflowWrap: 'anywhere', color: exportResult.startsWith('[err]') ? '#dc2626' : exportResult.startsWith('[warn]') ? '#b45309' : '#15803d' }}>
                             <StatusMessage msg={exportResult} />
                         </div>
                     )}
@@ -4743,18 +5057,18 @@ create table if not exists memory_vectors (
                     {/* 外部文本搬家：原文清洗后直接向量化、分房间并建链 */}
                     <div style={{ marginTop: 14, paddingTop: 14, borderTop: '1px solid #dbeafe' }}>
                         <div style={{ fontSize: 12, fontWeight: 700, color: '#1e40af', marginBottom: 6 }}>
-                            从其它地方搬入原始记忆
+                            导入外部原始记忆
                         </div>
-                        <div style={{ fontSize: 11, color: '#6b7280', marginBottom: 10, lineHeight: 1.65 }}>
-                            最多 5 万字，字数完全在本地统计。AI 只整理时间与事件结构，<b>不摘要、不合并、不省略细节</b>；
-                            随后直接生成向量、分配宫殿房间，并把<b>同一批内容</b>同步进
+                        <div style={{ fontSize: 12, color: '#6b7280', marginBottom: 10, lineHeight: 1.65 }}>
+                            最多 5 万字，字数完全在本地统计。AI 仅整理时间与事件结构，<b>不摘要、不合并、不省略细节</b>；
+                            随后直接生成向量、分配宫殿房间，并将<b>同一批内容</b>同步至
                             <b>【{char?.name || '当前角色'}】的神经链接记忆档案</b>。
-                            5 万字以内会自动按自然段分批，不需要手动切。
+                            5 万字以内会自动按自然段分批，无需手动拆分。
                         </div>
                         <textarea
                             value={externalMemoryText}
                             onChange={event => setExternalMemoryText(event.target.value)}
-                            disabled={externalImporting}
+                            disabled={externalRun.running}
                             placeholder="粘贴从其它应用、设备或记忆系统带来的原始文字…"
                             style={{
                                 width: '100%',
@@ -4762,7 +5076,7 @@ create table if not exists memory_vectors (
                                 resize: 'vertical',
                                 borderRadius: 12,
                                 border: '1px solid #bfdbfe',
-                                background: externalImporting ? '#f8fafc' : 'white',
+                                background: externalRun.running ? '#f8fafc' : 'white',
                                 color: '#334155',
                                 fontSize: 12,
                                 lineHeight: 1.65,
@@ -4771,8 +5085,8 @@ create table if not exists memory_vectors (
                             }}
                         />
                         <div style={{
-                            fontSize: 10,
-                            color: externalLengthInfo.overLimit ? '#dc2626' : '#94a3b8',
+                            fontSize: 11,
+                            color: externalLengthInfo.overLimit ? '#dc2626' : '#64748b',
                             fontWeight: externalLengthInfo.overLimit ? 700 : 400,
                             textAlign: 'right',
                             margin: '4px 2px 8px',
@@ -4781,7 +5095,7 @@ create table if not exists memory_vectors (
                         </div>
                         {externalLengthInfo.overLimit && (
                             <div style={{
-                                fontSize: 11,
+                                fontSize: 12,
                                 lineHeight: 1.65,
                                 color: '#92400e',
                                 background: '#fffbeb',
@@ -4794,7 +5108,7 @@ create table if not exists memory_vectors (
                             </div>
                         )}
                         <details style={{
-                            fontSize: 11,
+                            fontSize: 12,
                             color: '#475569',
                             background: '#f8fafc',
                             border: '1px solid #e2e8f0',
@@ -4802,39 +5116,24 @@ create table if not exists memory_vectors (
                             padding: '8px 10px',
                             marginBottom: 10,
                         }}>
-                            <summary style={{ cursor: 'pointer', fontWeight: 700, color: '#475569' }}>
+                            <summary className="-my-2 py-2" style={{ cursor: 'pointer', fontWeight: 700, color: '#475569' }}>
                                 导入前常见疑问
                             </summary>
                             <div style={{ marginTop: 8, lineHeight: 1.75 }}>
-                                <div><b>会导给谁？</b> 只导入当前选中的【{char?.name || '当前角色'}】，不会串到其他角色。</div>
-                                <div><b>会覆盖旧记忆吗？</b> 不会；只追加新节点，相似内容会在向量阶段去重。</div>
-                                <div><b>会压缩原文吗？</b> 不会；只整理时间、事件边界和第一人称视角，长事件宁可拆多条也不省略。</div>
-                                <div><b>会写到哪里？</b> 同一次清洗结果会双写：一份进记忆宫殿向量库，一份按日期合并进神经链接的角色记忆档案。</div>
-                                <div><b>和全自动水位线有什么不同？</b> 双写方式相同；但外部文本没有聊天消息 ID，所以不会推进水位线，也不会隐藏聊天记录。</div>
-                                <div><b>会调用什么？</b> 先用副 API 清洗和分房间，再用 Embedding API 生成向量；宫殿内部仍会建立记忆关联。</div>
+                                <div><b>会导入哪个角色？</b> 仅导入当前选中的【{char?.name || '当前角色'}】，不会影响其他角色。</div>
+                                <div><b>会覆盖旧记忆吗？</b> 不会；仅追加新节点，相似内容会在向量阶段去重。</div>
+                                <div><b>会压缩原文吗？</b> 不会；仅整理时间、事件边界和第一人称视角，长事件会拆分为多条，不会省略。</div>
+                                <div><b>会写入何处？</b> 同一次清洗结果会双写：一份写入记忆宫殿向量库，一份按日期合并至神经链接的角色记忆档案。</div>
+                                <div><b>与全自动水位线有何不同？</b> 双写方式相同；但外部文本没有聊天消息 ID，所以不会推进水位线，也不会隐藏聊天记录。</div>
+                                <div><b>会调用什么？</b> 先使用副 API 清洗并分配房间，再使用 Embedding API 生成向量；宫殿内部仍会建立记忆关联。</div>
                                 <div><b>超过 5 万字怎么办？</b> 页面会在本地计算并建议批数；超限内容不会上传或调用 API。</div>
                                 <div><b>中途失败怎么办？</b> 清洗阶段任一批格式不完整或疑似删减，整次都不会入库，输入框会保留原文；系统会先自动重试一次。</div>
                             </div>
                         </details>
-                        {externalImportProgress && (
-                            <div style={{ fontSize: 11, color: '#2563eb', marginBottom: 8 }}>
-                                {externalImportProgress}
-                            </div>
-                        )}
-                        {externalImportResult && (
-                            <div style={{
-                                fontSize: 12,
-                                marginBottom: 8,
-                                color: externalImportResult.startsWith('[err]')
-                                    ? '#dc2626'
-                                    : externalImportResult.startsWith('[warn]') ? '#d97706' : '#16a34a',
-                            }}>
-                                <StatusMessage msg={externalImportResult} />
-                            </div>
-                        )}
+                        {renderRun(externalRun, memoryRunKey.externalImport(char.id), () => void handleExternalMemoryImport())}
                         <button
                             onClick={handleExternalMemoryImport}
-                            disabled={externalImporting || !externalMemoryText.trim() || externalLengthInfo.overLimit}
+                            disabled={externalRun.running || !externalMemoryText.trim() || externalLengthInfo.overLimit}
                             style={{
                                 width: '100%',
                                 padding: '10px 0',
@@ -4843,24 +5142,24 @@ create table if not exists memory_vectors (
                                 fontWeight: 700,
                                 fontSize: 13,
                                 color: 'white',
-                                background: externalImporting || !externalMemoryText.trim() || externalLengthInfo.overLimit ? '#cbd5e1' : '#4f46e5',
-                                cursor: externalImporting || !externalMemoryText.trim() || externalLengthInfo.overLimit ? 'not-allowed' : 'pointer',
+                                background: externalRun.running || !externalMemoryText.trim() || externalLengthInfo.overLimit ? '#cbd5e1' : '#4f46e5',
+                                cursor: externalRun.running || !externalMemoryText.trim() || externalLengthInfo.overLimit ? 'not-allowed' : 'pointer',
                             }}
                         >
-                            {externalImporting
-                                ? '正在清洗并生成向量…'
+                            {externalRun.running
+                                ? '正在导入'
                                 : externalLengthInfo.overLimit ? '请按建议分批后再导入' : '开始清洗并导入'}
                         </button>
                     </div>
 
                     {/* 结构化导入：把本系统导出的 JSON 合并回当前角色（跨设备迁移 / 恢复） */}
                     <div style={{ marginTop: 14, paddingTop: 14, borderTop: '1px solid #dbeafe' }}>
-                        <div style={{ fontSize: 11, color: '#6b7280', marginBottom: 10, lineHeight: 1.6 }}>
+                        <div style={{ fontSize: 12, color: '#6b7280', marginBottom: 10, lineHeight: 1.6 }}>
                             已经是 SullyOS·糯米机 记忆宫殿 JSON 的文件无需清洗，可直接合并进 <b>{char.name}</b>（追加，不覆盖）。
                         </div>
 
                         {importResult && (
-                            <div style={{ fontSize: 12, marginBottom: 8, color: importResult.startsWith('[err]') ? '#dc2626' : importResult.startsWith('[warn]') ? '#d97706' : '#16a34a' }}>
+                            <div style={{ fontSize: 12, marginBottom: 8, color: importResult.startsWith('[err]') ? '#dc2626' : importResult.startsWith('[warn]') ? '#b45309' : '#15803d' }}>
                                 <StatusMessage msg={importResult} />
                             </div>
                         )}
@@ -4894,14 +5193,14 @@ create table if not exists memory_vectors (
                 </>)}
 
                 {/* 危险区：一键清空 */}
-                {!guideSetup && <MemoryMaintenancePanel key={char?.id || 'global'} config={memoryPalaceConfig} update={updateMemoryPalaceConfig} char={isGlobal ? null : char} userName={userProfile.name} />}
+                {!guideSetup && <MemoryMaintenancePanel key={char?.id || 'global'} config={memoryPalaceConfig} update={updateMemoryPalaceConfig} char={isGlobal ? null : char} userName={userProfile.name} apiConfig={apiConfig} />}
                 {isGlobal && !guideSetup && (
                 <div style={{ marginTop: 16, background: '#fef2f2', borderRadius: 16, padding: 16, border: '2px solid #fca5a5' }}>
                     <div style={{ fontSize: 12, fontWeight: 800, color: '#991b1b', marginBottom: 6, display: 'flex', alignItems: 'center', gap: 6 }}>
                         <Icon name="warning" size={14} />
                         <span>危险区：一键清空向量记忆</span>
                     </div>
-                    <div style={{ fontSize: 11, color: '#7f1d1d', marginBottom: 12, lineHeight: 1.7 }}>
+                    <div style={{ fontSize: 12, color: '#7f1d1d', marginBottom: 12, lineHeight: 1.7 }}>
                         清空【所有角色】的记忆节点、向量、关联、事件盒、便利贴、期盼、高水位标记。
                         可选择同时清空云端 Supabase <code>memory_vectors</code> 全表。
                         <b> 此操作不可撤销。</b>
@@ -4970,22 +5269,22 @@ create table if not exists memory_vectors (
 
     if (view === 'palace' && char) {
         return (
-            <div style={{ paddingLeft: 16, paddingRight: 16, paddingBottom: 16, paddingTop: SAFE_PAD_TOP, maxHeight: '100%', overflowY: 'auto' }}>
+            <div
+                key="palace"
+                ref={listScrollRef}
+                data-mp-scroll-view="palace"
+                onScroll={e => { scrollPositionsRef.current.palace = e.currentTarget.scrollTop; }}
+                style={{ ...safeSidePad(16), paddingBottom: 16, paddingTop: SAFE_PAD_TOP, maxHeight: '100%', overflowY: 'auto' }}
+            >
+                <GenerationStatus layout="inline" className="mb-3" generation={personalityRun} onRetry={manualDetectPersonality} text={{ lead: '性格分析未完成' }} />
                 {/* 标题 + 返回 + 设置 */}
                 <div style={{ textAlign: 'center', marginBottom: 20, position: 'relative' }}>
                     {/* 返回（到选角界面）按钮 */}
-                    <div
-                        onClick={() => setView('picker')}
-                        style={{
-                            position: 'absolute', left: 0, top: 0,
-                            fontSize: 13, color: '#6b7280', cursor: 'pointer',
-                            padding: '4px 0',
-                        }}
-                    >
-                        ← 返回
+                    <div style={{ position: 'absolute', left: 0, top: -4 }}>
+                        <BackButton onClick={() => setView('picker')} aria-label="返回选择角色" className={MP_BACK_CLS} />
                     </div>
                     {/* 设置齿轮 */}
-                    <div
+                    <div className="before:absolute before:-inset-1 before:content-['']"
                         onClick={() => setView('settings')}
                         style={{
                             position: 'absolute', right: 0, top: 0,
@@ -5007,7 +5306,7 @@ create table if not exists memory_vectors (
                         {char.name} 的记忆宫殿
                         <span style={{ fontSize: 10, color: '#9ca3af' }}>▼</span>
                     </div>
-                    <div style={{ fontSize: 12, color: '#9ca3af', marginTop: 4 }}>
+                    <div style={{ fontSize: 12, color: '#6b7280', marginTop: 4 }}>
                         {totalCount} 条记忆 · {boxCount} 个事件盒 · {anticipations.length} 个期盼
                     </div>
                     <div style={{ display: 'flex', justifyContent: 'center', gap: 8, marginTop: 8, flexWrap: 'wrap' }}>
@@ -5015,7 +5314,7 @@ create table if not exists memory_vectors (
                             onClick={openAllMemories}
                             style={{
                                 display: 'inline-flex', alignItems: 'center', gap: 5,
-                                fontSize: 11, fontWeight: 600, color: '#7c3aed',
+                                fontSize: 12, fontWeight: 600, color: '#7c3aed',
                                 cursor: 'pointer', padding: '4px 12px',
                                 borderRadius: 8, border: '1px solid #e9e5ff',
                                 background: '#f8f6ff',
@@ -5028,7 +5327,7 @@ create table if not exists memory_vectors (
                             onClick={openAllBoxes}
                             style={{
                                 display: 'inline-flex', alignItems: 'center', gap: 5,
-                                fontSize: 11, fontWeight: 600, color: '#6366f1',
+                                fontSize: 12, fontWeight: 600, color: '#4f46e5',
                                 cursor: 'pointer', padding: '4px 12px',
                                 borderRadius: 8, border: '1px solid #c7d2fe',
                                 background: '#eef2ff',
@@ -5041,39 +5340,19 @@ create table if not exists memory_vectors (
 
                     <CharacterHomePages onChange={setView} />
                     {/* 全局搜索 */}
-                    <div style={{ marginTop: 12, textAlign: 'left', position: 'relative' }}>
-                        <span style={{ position: 'absolute', left: 12, top: '50%', transform: 'translateY(-50%)', color: '#9ca3af', display: 'inline-flex', pointerEvents: 'none' }}>
-                            <Icon name="search" size={14} />
-                        </span>
-                        <input
-                            type="text"
-                            value={globalSearchQuery}
-                            onChange={(e) => {
-                                const q = e.target.value;
-                                setGlobalSearchQuery(q);
-                                if (globalSearchTimerRef.current) clearTimeout(globalSearchTimerRef.current);
-                                if (q.trim().length < 2) { setGlobalSearchResults([]); return; }
-                                globalSearchTimerRef.current = setTimeout(async () => {
-                                    const allNodes = await MemoryNodeDB.getByCharId(char!.id);
-                                    const keywords = q.trim().toLowerCase().split(/\s+/);
-                                    const filtered = allNodes
-                                        .filter(n => {
-                                            const text = (n.content + ' ' + n.tags.join(' ') + ' ' + n.mood).toLowerCase();
-                                            return keywords.every(kw => text.includes(kw));
-                                        })
-                                        .sort((a, b) => b.importance - a.importance)
-                                        .slice(0, 20);
-                                    setGlobalSearchResults(filtered);
-                                }, 300);
-                            }}
-                            placeholder="搜索记忆（关键词、标签、情绪...）"
-                            style={{
-                                width: '100%', padding: '10px 14px 10px 34px', borderRadius: 12,
-                                border: '1px solid #e5e7eb', background: '#f9fafb',
-                                fontSize: 13, outline: 'none', boxSizing: 'border-box',
-                            }}
-                        />
-                    </div>
+                    <SearchField
+                        className="mt-3 text-left"
+                        inputClassName=""
+                        value={globalSearchQuery}
+                        onChange={setGlobalSearchQuery}
+                        aria-label="搜索记忆"
+                        placeholder="搜索记忆、标签或情绪"
+                        style={{
+                            paddingTop: 10, paddingBottom: 10, borderRadius: 12,
+                            border: '1px solid #e5e7eb', background: '#f9fafb',
+                            fontSize: 13, outline: 'none', boxSizing: 'border-box',
+                        }}
+                    />
 
                     {/* 角色切换面板 */}
                     {showCharPicker && (
@@ -5095,7 +5374,7 @@ create table if not exists memory_vectors (
                                     <TokenImg value={c.avatar} alt="" style={{ width: 32, height: 32, borderRadius: 10, objectFit: 'cover' }} />
                                     <div>
                                         <div style={{ fontSize: 13, fontWeight: 600 }}>{c.name}</div>
-                                        <div style={{ fontSize: 10, color: '#9ca3af' }}>
+                                        <div style={{ fontSize: 11, color: '#6b7280' }}>
                                             {(c as any).memoryPalaceEnabled ? '已启用' : '未启用'}
                                         </div>
                                     </div>
@@ -5124,6 +5403,8 @@ create table if not exists memory_vectors (
                             <span>尚未配置 Embedding API — 点击此处配置</span>
                         </div>
                     )}
+                    {/* 手动分步维护本来就不自动整理，暂停与连接无关 */}
+                    {!memoryPalaceConfig.manualMaintenance && <MemoryTidyPausedNotice charId={char.id} />}
                 </div>
 
                 {/* 便利贴置顶 */}
@@ -5142,16 +5423,16 @@ create table if not exists memory_vectors (
                                     border: '1px solid #fde68a', background: '#fffbeb',
                                     display: 'flex', alignItems: 'flex-start', gap: 8,
                                 }}>
-                                    <div style={{ flex: 1, cursor: 'pointer' }} onClick={() => openMemory(node, 'all')}>
+                                    <div style={{ flex: 1, cursor: 'pointer' }} onClick={() => openMemory(node, 'palace')}>
                                         <div style={{ fontSize: 13, lineHeight: 1.5, color: '#1f2937' }}>
                                             <MemoryTimeText node={node} enabled={memoryPalaceConfig.relativeTimeAnnotations === true} maxLength={80} />
                                         </div>
-                                        <div style={{ fontSize: 10, color: '#92400e', marginTop: 4, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                                        <div style={{ fontSize: 11, color: '#92400e', marginTop: 4, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                                             <RoomIcon room={node.room} size={12} style={{ color: ROOM_COLORS[node.room] }} />
                                             <span>{getRoomLabel(node.room, userProfile?.name)} · 剩余 {daysLeft} 天</span>
                                         </div>
                                     </div>
-                                    <button
+                                    <button className="relative before:absolute before:-inset-y-1.5 before:-inset-x-1 before:content-['']"
                                         onClick={async () => {
                                             const updated = { ...node, pinnedUntil: null };
                                             await MemoryNodeDB.save(updated);
@@ -5160,7 +5441,7 @@ create table if not exists memory_vectors (
                                         style={{
                                             flexShrink: 0, padding: '4px 8px', borderRadius: 6,
                                             border: '1px solid #fde68a', background: 'white',
-                                            fontSize: 10, color: '#92400e', cursor: 'pointer',
+                                            fontSize: 12, color: '#92400e', cursor: 'pointer',
                                         }}
                                     >
                                         取消置顶
@@ -5172,19 +5453,17 @@ create table if not exists memory_vectors (
                 )}
 
                 {/* 搜索结果 or 七个房间 */}
-                {globalSearchQuery.trim().length >= 2 ? (
+                {globalSearchQuery.trim() ? (
                     <div style={{ marginBottom: 20 }}>
-                        <div style={{ fontSize: 12, color: '#9ca3af', marginBottom: 8 }}>
-                            {globalSearchResults.length > 0
-                                ? `找到 ${globalSearchResults.length} 条记忆`
-                                : '没有找到匹配的记忆'}
+                        <div style={{ fontSize: 12, color: '#6b7280', marginBottom: 8 }}>
+                            {memorySearchSummary(globalSearchStatus, globalSearchResults.length, GLOBAL_SEARCH_LIMIT)}
                         </div>
-                        {globalSearchResults.map(node => {
+                        {globalSearchResults.slice(0, GLOBAL_SEARCH_LIMIT).map(node => {
                             const color = ROOM_COLORS[node.room];
                             return (
                                 <div
                                     key={node.id}
-                                    onClick={() => openMemory(node, 'all')}
+                                    onClick={() => openMemory(node, 'palace')}
                                     style={{
                                         padding: '10px 12px', borderRadius: 10, marginBottom: 6,
                                         border: `1px solid ${color}33`, background: `${color}08`,
@@ -5194,7 +5473,7 @@ create table if not exists memory_vectors (
                                     <div style={{ fontSize: 13, lineHeight: 1.5, color: '#1f2937' }}>
                                         <MemoryTimeText node={node} enabled={memoryPalaceConfig.relativeTimeAnnotations === true} maxLength={100} />
                                     </div>
-                                    <div style={{ fontSize: 10, color: '#9ca3af', marginTop: 4, display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                                    <div style={{ fontSize: 11, color: '#6b7280', marginTop: 4, display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
                                         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
                                             <RoomIcon room={node.room} size={12} style={{ color: ROOM_COLORS[node.room] }} />
                                             {getRoomLabel(node.room, userProfile?.name)}
@@ -5207,8 +5486,8 @@ create table if not exists memory_vectors (
                                         <div style={{ marginTop: 4, display: 'flex', gap: 3, flexWrap: 'wrap' }}>
                                             {node.tags.map((t: string) => (
                                                 <span key={t} style={{
-                                                    fontSize: 9, padding: '1px 6px', borderRadius: 4,
-                                                    backgroundColor: `${color}18`, color,
+                                                    fontSize: 11, padding: '1px 6px', borderRadius: 4,
+                                                    backgroundColor: `${color}18`, color: ROOM_TEXT_COLORS[node.room],
                                                 }}>{t}</span>
                                             ))}
                                         </div>
@@ -5240,10 +5519,10 @@ create table if not exists memory_vectors (
                                     >
                                         <div style={{ marginBottom: 6, color }}><RoomIcon room={room} size={26} /></div>
                                         <div style={{ fontSize: 14, fontWeight: 600, color }}>{getRoomLabel(room, userProfile?.name)}</div>
-                                        <div style={{ fontSize: 11, color: '#9ca3af', marginTop: 2 }}>{config.description}</div>
+                                        <div style={{ fontSize: 12, color: '#4b5563', marginTop: 2 }}>{config.description}</div>
                                         <div style={{ fontSize: 20, fontWeight: 700, marginTop: 8, color }}>
                                             {count}
-                                            <span style={{ fontSize: 11, fontWeight: 400, color: '#9ca3af', marginLeft: 4 }}>
+                                            <span style={{ fontSize: 11, fontWeight: 400, color: '#4b5563', marginLeft: 4 }}>
                                                 {config.capacity ? `/ ${config.capacity}` : '条'}
                                             </span>
                                         </div>
@@ -5260,7 +5539,7 @@ create table if not exists memory_vectors (
                         <div style={{ fontSize: 14, fontWeight: 600, marginBottom: 8, display: 'flex', alignItems: 'center', gap: 6 }}>
                             <Icon name="sunrise" size={14} />
                             <span>窗台期盼</span>
-                            <span style={{ marginLeft: 'auto', fontSize: 10, color: '#9ca3af', fontWeight: 400 }}>长按可修改或删除</span>
+                            <span style={{ marginLeft: 'auto', fontSize: 12, color: '#6b7280', fontWeight: 400 }}>长按可修改或删除</span>
                         </div>
                         {anticipations.map((ant: Anticipation) => (
                             <div
@@ -5295,8 +5574,8 @@ create table if not exists memory_vectors (
                                 </span>
                                 <div style={{ minWidth: 0, flex: 1 }}>
                                     <div style={{ lineHeight: 1.5, color: '#1f2937', whiteSpace: 'pre-wrap' }}>{ant.content}</div>
-                                    <div style={{ fontSize: 11, color: '#9ca3af', marginTop: 2 }}>
-                                        {new Date(ant.createdAt).toLocaleDateString('zh-CN')} · {ant.status}
+                                    <div style={{ fontSize: 11, color: '#4b5563', marginTop: 2 }}>
+                                        {new Date(ant.createdAt).toLocaleDateString('zh-CN')} · {{ active: '期盼中', anchor: '长期挂念', fulfilled: '已实现', disappointed: '已落空' }[ant.status] || ant.status}
                                     </div>
                                 </div>
                             </div>
@@ -5312,6 +5591,7 @@ create table if not exists memory_vectors (
                                 setAnticipationDraft('');
                             }
                         }}
+                        className="short-kb:max-h-[var(--visual-viewport-height,100dvh)]"
                         style={{
                             position: 'fixed', inset: 0, zIndex: 120,
                             background: 'rgba(15,23,42,0.42)', backdropFilter: 'blur(4px)',
@@ -5321,6 +5601,7 @@ create table if not exists memory_vectors (
                     >
                         <div
                             onClick={e => e.stopPropagation()}
+                            className="short:max-h-full short:overflow-y-auto"
                             style={{
                                 width: '100%', maxWidth: 520, padding: 18,
                                 borderRadius: 22, background: 'white',
@@ -5328,8 +5609,8 @@ create table if not exists memory_vectors (
                             }}
                         >
                             <div style={{ fontSize: 16, fontWeight: 700, color: '#1f2937' }}>修改窗台期盼</div>
-                            <div style={{ fontSize: 11, color: '#9ca3af', marginTop: 3, marginBottom: 12 }}>
-                                只修改便利贴正文；状态与创建时间保持不变
+                            <div style={{ fontSize: 12, color: '#6b7280', marginTop: 3, marginBottom: 12 }}>
+                                仅修改便利贴正文；状态与创建时间保持不变
                             </div>
                             <textarea
                                 autoFocus
@@ -5390,6 +5671,118 @@ create table if not exists memory_vectors (
         );
     }
 
+    const renderSelectionToolbar = (visibleNodes: MemoryNode[]) => {
+        if (!selectMode) return null;
+        const selectedList = visibleNodes.filter(n => selectedIds.has(n.id));
+        const allSelected = visibleNodes.length > 0 && selectedList.length === visibleNodes.length;
+        const placeholders = getSharedDatePlaceholders(selectedList);
+        const busy = deleting || updatingDates;
+
+        return (
+            <div style={{
+                padding: '10px 12px', borderRadius: 10, marginBottom: 12,
+                background: '#f8f6ff', border: '1px solid #ddd6fe',
+                display: 'flex', flexDirection: 'column', gap: 10,
+            }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <div style={{ fontSize: 12, color: '#4c1d95', fontWeight: 600 }}>
+                        已选 {selectedIds.size} 条
+                        <span className="relative before:absolute before:-inset-y-2.5 before:-inset-x-2 before:content-['']"
+                            onClick={() => {
+                                if (busy) return;
+                                setSelectedIds(allSelected ? new Set() : new Set(visibleNodes.map(n => n.id)));
+                            }}
+                            style={{ marginLeft: 8, color: '#6b7280', fontWeight: 500, cursor: busy ? 'default' : 'pointer', textDecoration: 'underline' }}
+                        >
+                            {allSelected ? '清空选择' : '全选'}
+                        </span>
+                    </div>
+                    <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                        <button
+                            type="button"
+                            onClick={() => setBatchDateOpen(v => !v)}
+                            disabled={busy}
+                            style={{
+                                display: 'inline-flex', alignItems: 'center', gap: 4,
+                                padding: '4px 10px', borderRadius: 8,
+                                border: batchDateOpen ? '1px solid #7c3aed' : '1px solid #c4b5fd',
+                                fontSize: 12, fontWeight: 700,
+                                color: batchDateOpen ? 'white' : '#6d28d9',
+                                background: batchDateOpen ? '#7c3aed' : 'white',
+                                cursor: busy ? 'not-allowed' : 'pointer',
+                            }}
+                        >
+                            <Icon name="calendar" size={13} />
+                            <span>改日期</span>
+                        </button>
+                        <button className="relative before:absolute before:-inset-y-2 before:-left-[3px] before:-right-2.5 before:content-['']"
+                            type="button"
+                            onClick={handleBatchDelete}
+                            disabled={selectedIds.size === 0 || busy}
+                            style={{
+                                padding: '4px 10px', borderRadius: 8, border: 'none',
+                                fontSize: 12, fontWeight: 700,
+                                color: 'white', background: selectedIds.size > 0 && !busy ? '#dc2626' : '#d4d4d4',
+                                cursor: selectedIds.size > 0 && !busy ? 'pointer' : 'not-allowed',
+                            }}
+                        >
+                            {deleting ? '删除中...' : `删除 (${selectedIds.size})`}
+                        </button>
+                    </div>
+                </div>
+
+                {batchDateOpen && (
+                    <div style={{
+                        paddingTop: 10, borderTop: '1px solid #ede9fe',
+                        display: 'flex', flexDirection: 'column', gap: 8,
+                    }}>
+                        <div style={{ fontSize: 12, color: '#6b7280' }}>
+                            留空保留每条记忆原有的年 / 月 / 日
+                        </div>
+                        <PartialDateFields
+                            value={batchDateDraft}
+                            onChange={setBatchDateDraft}
+                            placeholders={placeholders}
+                            disabled={busy}
+                            ariaPrefix="批量记忆"
+                        />
+                        <div style={{ display: 'flex', gap: 8 }}>
+                            <button
+                                type="button"
+                                onClick={handleBatchUpdateDate}
+                                disabled={selectedIds.size === 0 || busy}
+                                style={{
+                                    flex: 1, padding: '7px 0', borderRadius: 8, border: 'none',
+                                    fontSize: 12, fontWeight: 700, color: 'white',
+                                    background: selectedIds.size > 0 && !busy ? '#7c3aed' : '#d4d4d4',
+                                    cursor: selectedIds.size > 0 && !busy ? 'pointer' : 'not-allowed',
+                                }}
+                            >
+                                {updatingDates ? '保存中...' : `应用日期 (${selectedIds.size})`}
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => {
+                                    setBatchDateOpen(false);
+                                    setBatchDateDraft(EMPTY_PARTIAL_DATE_DRAFT);
+                                }}
+                                disabled={busy}
+                                style={{
+                                    padding: '7px 12px', borderRadius: 8,
+                                    border: '1px solid #d1d5db', background: 'white',
+                                    fontSize: 12, fontWeight: 600, color: '#6b7280',
+                                    cursor: busy ? 'not-allowed' : 'pointer',
+                                }}
+                            >
+                                收起
+                            </button>
+                        </div>
+                    </div>
+                )}
+            </div>
+        );
+    };
+
     // ─── 全部记忆视图 ────────────────────────────────
 
     if (view === 'all') {
@@ -5400,15 +5793,26 @@ create table if not exists memory_vectors (
         });
 
         return (
-            <div style={{ paddingLeft: 16, paddingRight: 16, paddingBottom: 16, paddingTop: SAFE_PAD_TOP, maxHeight: '100%', overflowY: 'auto' }}>
+            <div
+                key="all"
+                ref={listScrollRef}
+                data-mp-scroll-view="all"
+                onScroll={e => { scrollPositionsRef.current.all = e.currentTarget.scrollTop; }}
+                style={{ ...safeSidePad(16), paddingBottom: 16, paddingTop: SAFE_PAD_TOP, maxHeight: '100%', overflowY: 'auto' }}
+            >
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
-                    <div
-                        onClick={() => { setView('palace'); }}
-                        style={{ fontSize: 13, color: '#6b7280', cursor: 'pointer' }}
-                    >
-                        ← 返回宫殿
+                    <BackButton onClick={() => { resetSelectionState(false); setView('palace'); }} aria-label="返回宫殿" className={MP_BACK_CLS} />
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                        <span style={{ fontSize: 12, color: '#6b7280' }}>{allNodes.length} 条记忆</span>
+                        {allNodes.length > 0 && (
+                            <span className="relative before:absolute before:-inset-y-3 before:-inset-x-2.5 before:content-['']"
+                                onClick={() => resetSelectionState(!selectMode)}
+                                style={{ fontSize: 12, color: selectMode ? '#7c3aed' : '#6b7280', cursor: 'pointer', fontWeight: 600 }}
+                            >
+                                {selectMode ? '取消选择' : '选择'}
+                            </span>
+                        )}
                     </div>
-                    <div style={{ fontSize: 12, color: '#9ca3af' }}>{allNodes.length} 条记忆</div>
                 </div>
 
                 <div style={{ fontSize: 18, fontWeight: 700, marginBottom: 12, display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -5420,11 +5824,11 @@ create table if not exists memory_vectors (
                 <div style={{ display: 'flex', gap: 6, marginBottom: 14, flexWrap: 'wrap', alignItems: 'center' }}>
                     <span style={{ fontSize: 11, color: '#6b7280' }}>排序：</span>
                     {(['time', 'importance'] as const).map(s => (
-                        <button
+                        <button className="relative before:absolute before:-inset-y-1.5 before:-inset-x-[3px] before:content-['']"
                             key={s}
                             onClick={() => setAllSortBy(s)}
                             style={{
-                                padding: '3px 10px', borderRadius: 6, fontSize: 11, fontWeight: 600,
+                                padding: '3px 10px', borderRadius: 6, fontSize: 12, fontWeight: 600,
                                 border: allSortBy === s ? '2px solid #7c3aed' : '1px solid #d4d4d4',
                                 background: allSortBy === s ? '#f3f0ff' : 'white',
                                 color: allSortBy === s ? '#7c3aed' : '#6b7280',
@@ -5434,10 +5838,10 @@ create table if not exists memory_vectors (
                             {s === 'time' ? '时间' : '重要性'}
                         </button>
                     ))}
-                    <button
+                    <button className="relative before:absolute before:-inset-y-1.5 before:-inset-x-[3px] before:content-['']"
                         onClick={() => setAllSortDir(d => d === 'desc' ? 'asc' : 'desc')}
                         style={{
-                            padding: '3px 10px', borderRadius: 6, fontSize: 11, fontWeight: 600,
+                            padding: '3px 10px', borderRadius: 6, fontSize: 12, fontWeight: 600,
                             border: '1px solid #d4d4d4', background: 'white', color: '#6b7280',
                             cursor: 'pointer',
                         }}
@@ -5446,23 +5850,31 @@ create table if not exists memory_vectors (
                     </button>
                 </div>
 
+                {renderSelectionToolbar(sorted)}
+
                 {sorted.length === 0 ? (
-                    <div style={{ textAlign: 'center', color: '#9ca3af', padding: 40, fontSize: 13 }}>
-                        这里还没有整理好的记忆
+                    <div style={{ textAlign: 'center', color: '#6b7280', padding: 40, fontSize: 13 }}>
+                        暂无已整理的记忆
                     </div>
                 ) : (
                     sorted.map((node: MemoryNode) => (
                         <div
                             key={node.id}
-                            onClick={() => openMemory(node, 'all')}
+                            onClick={() => selectMode ? toggleSelect(node.id) : openMemory(node, 'all')}
                             style={{
                                 padding: 12, borderRadius: 10, marginBottom: 8,
-                                border: '1px solid #e5e7eb', cursor: 'pointer',
-                                backgroundColor: '#fafafa',
+                                border: `1px solid ${selectMode && selectedIds.has(node.id) ? '#7c3aed' : '#e5e7eb'}`,
+                                cursor: 'pointer',
+                                backgroundColor: selectMode && selectedIds.has(node.id) ? '#f5f3ff' : '#fafafa',
                             }}
                         >
+                            {selectMode && (
+                                <div style={{ float: 'right', marginLeft: 8, color: selectedIds.has(node.id) ? '#7c3aed' : '#9ca3af', display: 'inline-flex' }}>
+                                    <Icon name={selectedIds.has(node.id) ? 'square-check' : 'square'} size={16} />
+                                </div>
+                            )}
                             <div style={{ fontSize: 13, lineHeight: 1.5 }}><MemoryTimeText node={node} enabled={memoryPalaceConfig.relativeTimeAnnotations === true} /></div>
-                            <div style={{ fontSize: 11, color: '#9ca3af', marginTop: 6, display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                            <div style={{ fontSize: 11, color: '#6b7280', marginTop: 6, display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
                                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
                                     <RoomIcon room={node.room} size={12} style={{ color: ROOM_COLORS[node.room] }} />
                                     {getRoomLabel(node.room, userProfile?.name)}
@@ -5476,7 +5888,7 @@ create table if not exists memory_vectors (
                                 <div style={{ marginTop: 4, display: 'flex', gap: 4, flexWrap: 'wrap' }}>
                                     {node.tags.map((t: string) => (
                                         <span key={t} style={{
-                                            fontSize: 10, padding: '1px 6px', borderRadius: 4,
+                                            fontSize: 11, padding: '1px 6px', borderRadius: 4,
                                             backgroundColor: '#f3f0ff', color: '#7c3aed',
                                         }}>{t}</span>
                                     ))}
@@ -5493,28 +5905,29 @@ create table if not exists memory_vectors (
 
     if (view === 'boxes') {
         return (
-            <div style={{ paddingLeft: 16, paddingRight: 16, paddingBottom: 16, paddingTop: SAFE_PAD_TOP, maxHeight: '100%', overflowY: 'auto' }}>
+            <div
+                key="boxes"
+                ref={listScrollRef}
+                data-mp-scroll-view="boxes"
+                onScroll={e => { scrollPositionsRef.current.boxes = e.currentTarget.scrollTop; }}
+                style={{ ...safeSidePad(16), paddingBottom: 16, paddingTop: SAFE_PAD_TOP, maxHeight: '100%', overflowY: 'auto' }}
+            >
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
-                    <div
-                        onClick={() => { setView('palace'); }}
-                        style={{ fontSize: 13, color: '#6b7280', cursor: 'pointer' }}
-                    >
-                        ← 返回宫殿
-                    </div>
-                    <div style={{ fontSize: 12, color: '#9ca3af' }}>{allBoxes.length} 个事件盒</div>
+                    <BackButton onClick={() => { setView('palace'); }} aria-label="返回宫殿" className={MP_BACK_CLS} />
+                    <div style={{ fontSize: 12, color: '#6b7280' }}>{allBoxes.length} 个事件盒</div>
                 </div>
 
                 <div style={{ fontSize: 18, fontWeight: 700, marginBottom: 6, display: 'flex', alignItems: 'center', gap: 8 }}>
                     <Icon name="box" size={18} />
                     <span>事件盒</span>
                 </div>
-                <div style={{ fontSize: 11, color: '#9ca3af', marginBottom: 14 }}>
-                    按同一事件自动聚合的记忆，点击展开可查看整合回忆、活节点与已归档节点
+                <div style={{ fontSize: 12, color: '#6b7280', marginBottom: 14 }}>
+                    按同一事件自动聚合的记忆，点击展开可查看整合回忆、近期片段与已合入总结的旧片段
                 </div>
 
                 {allBoxes.length === 0 ? (
-                    <div style={{ textAlign: 'center', color: '#9ca3af', padding: 40, fontSize: 13 }}>
-                        还没有事件盒 —— 对话中出现关联事件或手动绑定关联时会自动创建
+                    <div style={{ textAlign: 'center', color: '#6b7280', padding: 40, fontSize: 13 }}>
+                        暂无事件盒，对话中出现关联事件或手动绑定关联时会自动创建
                     </div>
                 ) : (
                     allBoxes.map(box => {
@@ -5538,9 +5951,9 @@ create table if not exists memory_vectors (
                                         <div style={{ fontSize: 14, fontWeight: 700, color: '#3730a3', flex: 1, display: 'flex', alignItems: 'center', gap: 6 }}>
                                             <Icon name="box" size={14} />
                                             <span>{box.name || '未命名'}</span>
-                                            {box.sealed && <span style={{ fontSize: 10, marginLeft: 4, padding: '1px 6px', borderRadius: 4, background: '#fef3c7', color: '#92400e' }}>已封盒</span>}
+                                            {box.sealed && <span style={{ fontSize: 11, marginLeft: 4, padding: '1px 6px', borderRadius: 4, background: '#fef3c7', color: '#92400e' }}>已封盒</span>}
                                         </div>
-                                        <button
+                                        <button className="relative before:absolute before:-inset-2 before:content-['']"
                                             onClick={(e) => { e.stopPropagation(); editingBoxId === box.id ? cancelEditBoxMeta() : startEditBoxMeta(box); }}
                                             title="编辑盒名和标签"
                                             style={{
@@ -5559,15 +5972,15 @@ create table if not exists memory_vectors (
                                         <div style={{ marginTop: 6, display: 'flex', gap: 4, flexWrap: 'wrap' }}>
                                             {box.tags.slice(0, 6).map(t => (
                                                 <span key={t} style={{
-                                                    fontSize: 10, padding: '1px 6px', borderRadius: 4,
+                                                    fontSize: 11, padding: '1px 6px', borderRadius: 4,
                                                     backgroundColor: '#e0e7ff', color: '#4338ca',
                                                 }}>{t}</span>
                                             ))}
                                         </div>
                                     )}
-                                    <div style={{ fontSize: 10, color: '#6b7280', marginTop: 6, display: 'flex', gap: 10, flexWrap: 'wrap' }}>
-                                        <span>活 {box.liveMemoryIds.length}</span>
-                                        <span>归档 {box.archivedMemoryIds.length}</span>
+                                    <div style={{ fontSize: 11, color: '#6b7280', marginTop: 6, display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+                                        <span>近期 {box.liveMemoryIds.length}</span>
+                                        <span>已合入总结 {box.archivedMemoryIds.length}</span>
                                         {box.compressionCount > 0 && <span>压缩 {box.compressionCount} 次</span>}
                                         <span>更新 {new Date(box.updatedAt).toLocaleDateString('zh-CN')}</span>
                                     </div>
@@ -5575,9 +5988,9 @@ create table if not exists memory_vectors (
 
                                 {editingBoxId === box.id && (
                                     <div style={{ padding: '0 12px 12px', borderTop: '1px solid #e0e7ff' }}>
-                                        <div style={{ fontSize: 10, color: '#6b7280', margin: '10px 0 8px', lineHeight: 1.5 }}>
-                                            盒名和标签仅用于召回时的展示抬头，不参与检索打分（改它不影响召回哪些记忆）。
-                                            注意：盒子之后再次压缩时，副 API 可能重新生成盒名/标签覆盖你的修改，不满意再改一次即可。
+                                        <div style={{ fontSize: 12, color: '#6b7280', margin: '10px 0 8px', lineHeight: 1.5 }}>
+                                            盒名和标签仅用于召回时的展示抬头，不参与检索打分（修改不影响召回结果）。
+                                            注意：事件盒再次压缩时，副 API 可能重新生成盒名/标签并覆盖你的修改，届时可再次编辑。
                                         </div>
                                         <label style={{ fontSize: 11, fontWeight: 600, color: '#4338ca' }}>盒名</label>
                                         <input
@@ -5636,31 +6049,34 @@ create table if not exists memory_vectors (
                                 {expanded && members && (
                                     <div style={{ padding: '0 12px 12px', borderTop: '1px solid #e0e7ff' }}>
                                         {(members.live.length > 0 || members.archived.length > 0) && (
+                                            <RunState runKey={memoryRunKey.eventBox(box.id)} onSettled={() => {
+                                                void refreshRegeneratedBox(box.id, box.charId).catch(error => console.warn('[记忆宫殿] 事件盒刷新失败', error));
+                                            }}>{run => (
                                             <div style={{
                                                 marginTop: 10, padding: '9px 10px', borderRadius: 8,
                                                 border: '1px solid #c7d2fe', background: '#eef2ff',
-                                                display: 'flex', alignItems: 'center', gap: 10,
                                             }}>
-                                                <div style={{ flex: 1, minWidth: 0, fontSize: 10, lineHeight: 1.45, color: '#6366f1' }}>
-                                                    从全部 {members.live.length + members.archived.length} 条原始记忆重做总结，并重新生成语义向量
+                                                <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                                                    <div style={{ flex: 1, minWidth: 0, fontSize: 12, lineHeight: 1.45, color: '#4f46e5' }}>
+                                                        从全部 {members.live.length + members.archived.length} 条原始记忆重做总结，并重新生成语义向量
+                                                    </div>
+                                                    {!run.running && <button
+                                                        onClick={(e) => { e.stopPropagation(); void handleRegenerateBoxSummary(box); }}
+                                                        title="不使用旧整合回忆，重新读取全部归档和活节点"
+                                                        style={{
+                                                            display: 'inline-flex', alignItems: 'center', gap: 4,
+                                                            flexShrink: 0, padding: '5px 9px', borderRadius: 7,
+                                                            border: '1px solid #a5b4fc', background: '#fff',
+                                                            color: '#4f46e5', fontSize: 12, fontWeight: 700, cursor: 'pointer',
+                                                        }}
+                                                    >
+                                                        <Icon name="refresh" size={11} />
+                                                        <span>重新整合</span>
+                                                    </button>}
                                                 </div>
-                                                <button
-                                                    onClick={(e) => { e.stopPropagation(); handleRegenerateBoxSummary(box); }}
-                                                    disabled={regeneratingBoxId !== null}
-                                                    title="不使用旧整合回忆，重新读取全部归档和活节点"
-                                                    style={{
-                                                        display: 'inline-flex', alignItems: 'center', gap: 4,
-                                                        flexShrink: 0, padding: '5px 9px', borderRadius: 7,
-                                                        border: '1px solid #a5b4fc', background: '#fff',
-                                                        color: '#4f46e5', fontSize: 10, fontWeight: 700,
-                                                        cursor: regeneratingBoxId !== null ? 'wait' : 'pointer',
-                                                        opacity: regeneratingBoxId !== null && regeneratingBoxId !== box.id ? 0.5 : 1,
-                                                    }}
-                                                >
-                                                    <Icon name="refresh" size={11} />
-                                                    <span>{regeneratingBoxId === box.id ? '重新整合中…' : '重新整合'}</span>
-                                                </button>
+                                                <GenerationStatus layout="inline" className="mt-2" generation={run} onRetry={() => void handleRegenerateBoxSummary(box, true)} />
                                             </div>
+                                            )}</RunState>
                                         )}
                                         {members.summary && (
                                             <div
@@ -5671,7 +6087,7 @@ create table if not exists memory_vectors (
                                                     cursor: 'pointer',
                                                 }}
                                             >
-                                                <div style={{ fontSize: 10, color: '#92400e', marginBottom: 4, display: 'flex', alignItems: 'center', gap: 4 }}>
+                                                <div style={{ fontSize: 11, color: '#92400e', marginBottom: 4, display: 'flex', alignItems: 'center', gap: 4 }}>
                                                     <Icon name="sparkle" size={11} />
                                                     <span>整合回忆</span>
                                                 </div>
@@ -5683,27 +6099,27 @@ create table if not exists memory_vectors (
 
                                         {members.live.length > 0 && (
                                             <>
-                                                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: 10, marginBottom: 4 }}>
-                                                    <div style={{ fontSize: 10, fontWeight: 600, color: '#6366f1', display: 'flex', alignItems: 'center', gap: 4 }}>
+                                                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 6, marginTop: 10, marginBottom: 8 }}>
+                                                    <div style={{ fontSize: 11, fontWeight: 600, color: '#4f46e5', display: 'flex', alignItems: 'center', gap: 4 }}>
                                                         <Icon name="box" size={11} />
-                                                        <span>活节点（{members.live.length}）</span>
+                                                        <span>近期片段（{members.live.length}）</span>
                                                         {members.live.length >= 15 && (
-                                                            <span style={{ marginLeft: 4, fontSize: 9, color: '#b91c1c', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+                                                            <span style={{ marginLeft: 4, fontSize: 12, color: '#b91c1c', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 3 }}>
                                                                 <Icon name="warning" size={10} />
                                                                 <span>压缩可能连续失败</span>
                                                             </span>
                                                         )}
                                                     </div>
-                                                    <button
+                                                    <button className="relative before:absolute before:-inset-y-[7px] before:-inset-x-1 before:content-['']"
                                                         onClick={(e) => { e.stopPropagation(); handleUnbindAllLive(box); }}
                                                         style={{
-                                                            fontSize: 10, padding: '3px 8px', borderRadius: 6,
+                                                            marginLeft: 'auto', fontSize: 12, padding: '3px 8px', borderRadius: 6,
                                                             border: '1px solid #fecaca', background: '#fef2f2', color: '#b91c1c',
                                                             cursor: 'pointer',
                                                         }}
-                                                        title="把所有活节点移出盒子，变回独立记忆（记忆不删）"
+                                                        title="将这些近期片段移出事件盒，恢复为独立记忆（不删除记忆）"
                                                     >
-                                                        一键移出活节点
+                                                        一键移出近期片段
                                                     </button>
                                                 </div>
                                                 {members.live.map(n => (
@@ -5719,7 +6135,7 @@ create table if not exists memory_vectors (
                                                         <div style={{ fontSize: 12, lineHeight: 1.5, color: '#1f2937' }}>
                                                             <MemoryTimeText node={n} enabled={memoryPalaceConfig.relativeTimeAnnotations === true} maxLength={80} />
                                                         </div>
-                                                        <div style={{ fontSize: 10, color: '#9ca3af', marginTop: 3, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                                                        <div style={{ fontSize: 11, color: '#6b7280', marginTop: 3, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                                                             <RoomIcon room={n.room} size={11} style={{ color: ROOM_COLORS[n.room] }} />
                                                             <span>{getRoomLabel(n.room, userProfile?.name)} · {new Date(n.createdAt).toLocaleDateString('zh-CN')}</span>
                                                         </div>
@@ -5730,7 +6146,7 @@ create table if not exists memory_vectors (
 
                                         {members.archived.length > 0 && (
                                             <>
-                                                <div style={{ fontSize: 10, fontWeight: 600, color: '#9ca3af', marginTop: 10, marginBottom: 4, display: 'flex', alignItems: 'center', gap: 4 }}>
+                                                <div style={{ fontSize: 11, fontWeight: 600, color: '#6b7280', marginTop: 10, marginBottom: 4, display: 'flex', alignItems: 'center', gap: 4 }}>
                                                     <Icon name="moon" size={11} />
                                                     <span>已归档（{members.archived.length}）</span>
                                                 </div>
@@ -5745,26 +6161,26 @@ create table if not exists memory_vectors (
                                                             position: 'relative',
                                                         }}
                                                     >
-                                                        <div style={{ fontSize: 12, lineHeight: 1.5, color: '#4b5563', paddingRight: 56 }}>
+                                                        <div style={{ fontSize: 12, lineHeight: 1.5, color: '#4b5563', paddingRight: 84 }}>
                                                             <MemoryTimeText node={n} enabled={memoryPalaceConfig.relativeTimeAnnotations === true} maxLength={80} />
                                                         </div>
-                                                        <div style={{ fontSize: 10, color: '#9ca3af', marginTop: 3, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                                                        <div style={{ fontSize: 11, color: '#374151', marginTop: 3, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                                                             <RoomIcon room={n.room} size={11} style={{ color: ROOM_COLORS[n.room] }} />
                                                             <span>{getRoomLabel(n.room, userProfile?.name)} · {new Date(n.createdAt).toLocaleDateString('zh-CN')}</span>
                                                         </div>
-                                                        <button
+                                                        <button className="before:absolute before:-top-1.5 before:-right-1.5 before:-bottom-2 before:-left-2 before:content-['']"
                                                             onClick={(e) => { e.stopPropagation(); handleReviveArchived(box, n); }}
-                                                            title="复活：把这条记忆单独拎出来，让它重新生效。"
+                                                            title="将此已合入总结的旧记忆重新设为近期片段，使其单独生效。"
                                                             style={{
                                                                 position: 'absolute', top: 6, right: 6,
-                                                                fontSize: 10, padding: '3px 8px', borderRadius: 6,
+                                                                fontSize: 12, padding: '3px 8px', borderRadius: 6,
                                                                 border: '1px solid #bbf7d0', background: '#f0fdf4', color: '#15803d',
                                                                 fontWeight: 600, cursor: 'pointer',
                                                             }}
                                                         >
                                                             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
                                                                 <Icon name="sparkle" size={10} />
-                                                                <span>复活</span>
+                                                                <span>恢复生效</span>
                                                             </span>
                                                         </button>
                                                     </div>
@@ -5773,7 +6189,7 @@ create table if not exists memory_vectors (
                                         )}
 
                                         {!members.summary && members.live.length === 0 && members.archived.length === 0 && (
-                                            <div style={{ fontSize: 11, color: '#c4c4c4', textAlign: 'center', padding: '12px 0' }}>
+                                            <div style={{ fontSize: 12, color: '#6b7280', textAlign: 'center', padding: '12px 0' }}>
                                                 盒内暂无成员
                                             </div>
                                         )}
@@ -5794,18 +6210,19 @@ create table if not exists memory_vectors (
         const roomColor = ROOM_COLORS[selectedRoom];
 
         return (
-            <div style={{ paddingLeft: 16, paddingRight: 16, paddingBottom: 16, paddingTop: SAFE_PAD_TOP, maxHeight: '100%', overflowY: 'auto' }}>
+            <div
+                key={`room:${selectedRoom}`}
+                ref={listScrollRef}
+                data-mp-scroll-view="room"
+                onScroll={e => { scrollPositionsRef.current.room = e.currentTarget.scrollTop; }}
+                style={{ ...safeSidePad(16), paddingBottom: 16, paddingTop: SAFE_PAD_TOP, maxHeight: '100%', overflowY: 'auto' }}
+            >
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
-                    <div
-                        onClick={() => { setView('palace'); setSelectedRoom(null); setSelectMode(false); setSelectedIds(new Set()); }}
-                        style={{ fontSize: 13, color: '#6b7280', cursor: 'pointer' }}
-                    >
-                        ← 返回宫殿
-                    </div>
+                    <BackButton onClick={() => { setView('palace'); setSelectedRoom(null); resetSelectionState(false); }} aria-label="返回宫殿" className={MP_BACK_CLS} />
                     {roomNodes.length > 0 && (
-                        <div
-                            onClick={() => { setSelectMode(!selectMode); setSelectedIds(new Set()); }}
-                            style={{ fontSize: 12, color: selectMode ? '#dc2626' : '#6b7280', cursor: 'pointer', fontWeight: 600 }}
+                        <div className="relative before:absolute before:-inset-y-3 before:-inset-x-2.5 before:content-['']"
+                            onClick={() => resetSelectionState(!selectMode)}
+                            style={{ fontSize: 12, color: selectMode ? '#7c3aed' : '#6b7280', cursor: 'pointer', fontWeight: 600 }}
                         >
                             {selectMode ? '取消选择' : '选择'}
                         </div>
@@ -5815,41 +6232,14 @@ create table if not exists memory_vectors (
                 <div style={{ marginBottom: 16, display: 'flex', alignItems: 'center', gap: 8 }}>
                     <span style={{ color: roomColor, display: 'inline-flex' }}><RoomIcon room={selectedRoom} size={26} /></span>
                     <span style={{ fontSize: 18, fontWeight: 700, color: roomColor }}>{roomLabel}</span>
-                    <span style={{ fontSize: 12, color: '#9ca3af' }}>{roomNodes.length} 条记忆</span>
+                    <span style={{ fontSize: 12, color: '#6b7280' }}>{roomNodes.length} 条记忆</span>
                 </div>
 
-                {/* 批量删除工具栏 */}
-                {selectMode && (
-                    <div style={{
-                        display: 'flex', justifyContent: 'space-between', alignItems: 'center',
-                        padding: '8px 12px', borderRadius: 10, marginBottom: 12,
-                        background: '#fef2f2', border: '1px solid #fecaca',
-                    }}>
-                        <div style={{ fontSize: 12, color: '#991b1b' }}>
-                            已选 {selectedIds.size} 条
-                            <span
-                                onClick={() => setSelectedIds(new Set(roomNodes.map(n => n.id)))}
-                                style={{ marginLeft: 8, color: '#6b7280', cursor: 'pointer', textDecoration: 'underline' }}
-                            >全选</span>
-                        </div>
-                        <button
-                            onClick={handleBatchDelete}
-                            disabled={selectedIds.size === 0 || deleting}
-                            style={{
-                                padding: '4px 12px', borderRadius: 8, border: 'none',
-                                fontSize: 12, fontWeight: 700,
-                                color: 'white', background: selectedIds.size > 0 ? '#dc2626' : '#d4d4d4',
-                                cursor: selectedIds.size > 0 ? 'pointer' : 'not-allowed',
-                            }}
-                        >
-                            {deleting ? '删除中...' : `删除 (${selectedIds.size})`}
-                        </button>
-                    </div>
-                )}
+                {renderSelectionToolbar(roomNodes)}
 
                 {roomNodes.length === 0 ? (
-                    <div style={{ textAlign: 'center', color: '#9ca3af', padding: 40, fontSize: 13 }}>
-                        这个房间还是空的
+                    <div style={{ textAlign: 'center', color: '#6b7280', padding: 40, fontSize: 13 }}>
+                        该房间暂无记忆
                     </div>
                 ) : (
                     roomNodes.map((node: MemoryNode) => (
@@ -5858,18 +6248,18 @@ create table if not exists memory_vectors (
                             onClick={() => selectMode ? toggleSelect(node.id) : openMemory(node)}
                             style={{
                                 padding: 12, borderRadius: 10, marginBottom: 8,
-                                border: `1px solid ${selectMode && selectedIds.has(node.id) ? '#dc2626' : '#e5e7eb'}`,
+                                border: `1px solid ${selectMode && selectedIds.has(node.id) ? '#7c3aed' : '#e5e7eb'}`,
                                 cursor: 'pointer',
-                                backgroundColor: selectMode && selectedIds.has(node.id) ? '#fef2f2' : '#fafafa',
+                                backgroundColor: selectMode && selectedIds.has(node.id) ? '#f5f3ff' : '#fafafa',
                             }}
                         >
                             {selectMode && (
-                                <div style={{ float: 'right', marginLeft: 8, color: selectedIds.has(node.id) ? '#dc2626' : '#9ca3af', display: 'inline-flex' }}>
+                                <div style={{ float: 'right', marginLeft: 8, color: selectedIds.has(node.id) ? '#7c3aed' : '#9ca3af', display: 'inline-flex' }}>
                                     <Icon name={selectedIds.has(node.id) ? 'square-check' : 'square'} size={16} />
                                 </div>
                             )}
                             <div style={{ fontSize: 13, lineHeight: 1.5 }}><MemoryTimeText node={node} enabled={memoryPalaceConfig.relativeTimeAnnotations === true} /></div>
-                            <div style={{ fontSize: 11, color: '#9ca3af', marginTop: 6, display: 'flex', gap: 8 }}>
+                            <div style={{ fontSize: 11, color: '#6b7280', marginTop: 6, display: 'flex', gap: 8 }}>
                                 <span>重要性: {node.importance}</span>
                                 <span>{node.mood}</span>
                                 <span>{new Date(node.createdAt).toLocaleDateString('zh-CN')}</span>
@@ -5879,8 +6269,8 @@ create table if not exists memory_vectors (
                                 <div style={{ marginTop: 4, display: 'flex', gap: 4, flexWrap: 'wrap' }}>
                                     {node.tags.map((t: string) => (
                                         <span key={t} style={{
-                                            fontSize: 10, padding: '1px 6px', borderRadius: 4,
-                                            backgroundColor: `${roomColor}22`, color: roomColor,
+                                            fontSize: 11, padding: '1px 6px', borderRadius: 4,
+                                            backgroundColor: `${roomColor}22`, color: ROOM_TEXT_COLORS[selectedRoom],
                                         }}>{t}</span>
                                     ))}
                                 </div>
@@ -5895,22 +6285,26 @@ create table if not exists memory_vectors (
     // ─── 单条记忆详情 ────────────────────────────────
 
     if (view === 'memory' && selectedNode) {
+        const linkCandidates = linkSearch.results.filter(n => n.id !== selectedNode.id && !n.archived);
         const roomColor = ROOM_COLORS[editing ? editRoom : selectedNode.room];
         const MOODS = ['happy', 'sad', 'angry', 'anxious', 'tender', 'peaceful', 'excited', 'nostalgic', 'frustrated', 'hopeful', 'lonely', 'grateful'];
 
         return (
-            <div style={{ paddingLeft: 16, paddingRight: 16, paddingBottom: 16, paddingTop: SAFE_PAD_TOP, maxHeight: '100%', overflowY: 'auto' }}>
+            <div
+                key={`memory:${selectedNode.id}`}
+                data-mp-scroll-view="memory"
+                style={{ ...safeSidePad(16), paddingBottom: 16, paddingTop: SAFE_PAD_TOP, maxHeight: '100%', overflowY: 'auto' }}
+            >
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
-                    <div
+                    <BackButton
                         onClick={() => { setView(prevView); setSelectedNode(null); setEditing(false); }}
-                        style={{ fontSize: 13, color: '#6b7280', cursor: 'pointer' }}
-                    >
-                        ← 返回 {prevView === 'all' ? '全部记忆' : prevView === 'boxes' ? '事件盒' : getRoomLabel(selectedRoom || selectedNode.room, userProfile?.name)}
-                    </div>
+                        aria-label={`返回${prevView === 'palace' ? '记忆宫殿' : prevView === 'all' ? '全部记忆' : prevView === 'boxes' ? '事件盒' : getRoomLabel(selectedRoom || selectedNode.room, userProfile?.name)}`}
+                        className={MP_BACK_CLS}
+                    />
                     {!editing && (
-                        <div
+                        <div className="relative before:absolute before:-inset-y-3 before:-inset-x-2.5 before:content-['']"
                             onClick={() => setEditing(true)}
-                            style={{ fontSize: 12, color: '#3b82f6', cursor: 'pointer', fontWeight: 600 }}
+                            style={{ fontSize: 12, color: '#2563eb', cursor: 'pointer', fontWeight: 600 }}
                         >
                             编辑
                         </div>
@@ -5957,6 +6351,16 @@ create table if not exists memory_vectors (
                                 </div>
                             </div>
                             <div>
+                                <label className={labelClass}>日期（留空保留原值）</label>
+                                <PartialDateFields
+                                    value={editDateDraft}
+                                    onChange={setEditDateDraft}
+                                    placeholders={getSharedDatePlaceholders([selectedNode])}
+                                    disabled={saving}
+                                    ariaPrefix="单条记忆"
+                                />
+                            </div>
+                            <div>
                                 <label className={labelClass}>重要性: {editImportance}</label>
                                 <input
                                     type="range" min="1" max="10" step="1"
@@ -5964,7 +6368,7 @@ create table if not exists memory_vectors (
                                     onChange={e => setEditImportance(parseInt(e.target.value))}
                                     style={{ width: '100%' }}
                                 />
-                                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10, color: '#9ca3af' }}>
+                                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, color: '#6b7280' }}>
                                     <span>1</span>
                                     <span style={{ color: roomColor, fontWeight: 600 }}>{'★'.repeat(editImportance)}{'☆'.repeat(10 - editImportance)}</span>
                                     <span>10</span>
@@ -6000,6 +6404,7 @@ create table if not exists memory_vectors (
                                         setEditMood(selectedNode.mood);
                                         setEditRoom(selectedNode.room);
                                         setEditTags(selectedNode.tags.join(', '));
+                                        setEditDateDraft(EMPTY_PARTIAL_DATE_DRAFT);
                                     }}
                                     style={{
                                         padding: '10px 16px', borderRadius: 10, border: '1px solid #e5e7eb',
@@ -6040,7 +6445,7 @@ create table if not exists memory_vectors (
                                     {selectedNode.tags.map((t: string) => (
                                         <span key={t} style={{
                                             fontSize: 11, padding: '2px 8px', borderRadius: 6,
-                                            backgroundColor: `${roomColor}22`, color: roomColor,
+                                            backgroundColor: `${roomColor}22`, color: ROOM_TEXT_COLORS[selectedNode.room],
                                         }}>{t}</span>
                                     ))}
                                 </div>
@@ -6053,12 +6458,12 @@ create table if not exists memory_vectors (
                                         <Icon name="link" size={12} />
                                         <span>关联事件{linkedMemories.length > 0 ? `（${linkedMemories.length}）` : ''}</span>
                                     </div>
-                                    <button
-                                        onClick={() => { setShowLinkSearch(!showLinkSearch); setLinkSearchQuery(''); setLinkSearchResults([]); }}
+                                    <button className="relative before:absolute before:-inset-y-1.5 before:-inset-x-2 before:content-['']"
+                                        onClick={() => { setShowLinkSearch(!showLinkSearch); setLinkSearchQuery(''); }}
                                         style={{
-                                            fontSize: 10, fontWeight: 600, padding: '3px 10px', borderRadius: 6,
+                                            fontSize: 12, fontWeight: 600, padding: '3px 10px', borderRadius: 6,
                                             border: '1px solid #e0e7ff', background: showLinkSearch ? '#e0e7ff' : 'white',
-                                            color: '#6366f1', cursor: 'pointer',
+                                            color: '#4f46e5', cursor: 'pointer',
                                         }}
                                     >
                                         {showLinkSearch ? '取消' : '+ 添加关联'}
@@ -6068,29 +6473,21 @@ create table if not exists memory_vectors (
                                 {/* 搜索添加关联 */}
                                 {showLinkSearch && (
                                     <div style={{ marginBottom: 10, padding: 10, borderRadius: 10, border: '1px solid #e0e7ff', background: '#faf9ff' }}>
-                                        <input
-                                            type="text"
+                                        <SearchField
+                                            className="mb-1.5"
+                                            inputClassName={inputClass}
                                             value={linkSearchQuery}
-                                            onChange={async (e) => {
-                                                const q = e.target.value;
-                                                setLinkSearchQuery(q);
-                                                if (q.trim().length < 2) { setLinkSearchResults([]); return; }
-                                                // 在当前角色的所有记忆中搜索关键词
-                                                const allNodes = await MemoryNodeDB.getByCharId(char!.id);
-                                                const filtered = allNodes
-                                                    .filter(n => n.id !== selectedNode.id && !n.archived && (
-                                                        n.content.includes(q.trim()) ||
-                                                        n.tags.some(t => t.includes(q.trim()))
-                                                    ))
-                                                    .sort((a, b) => b.importance - a.importance)
-                                                    .slice(0, 8);
-                                                setLinkSearchResults(filtered);
-                                            }}
-                                            placeholder="输入关键词搜索记忆..."
-                                            className={inputClass}
-                                            style={{ fontSize: 12, marginBottom: 6 }}
+                                            onChange={setLinkSearchQuery}
+                                            aria-label="搜索要关联的记忆"
+                                            placeholder="搜索记忆"
+                                            style={{ fontSize: 12 }}
                                         />
-                                        {linkSearchResults.map(node => {
+                                        {linkSearchQuery.trim() && (
+                                            <div style={{ fontSize: 12, color: '#6b7280', textAlign: 'center', padding: linkCandidates.length > 0 ? '0 8px 6px' : 8 }}>
+                                                {memorySearchSummary(linkSearch.status, linkCandidates.length, LINK_SEARCH_LIMIT)}
+                                            </div>
+                                        )}
+                                        {linkCandidates.slice(0, LINK_SEARCH_LIMIT).map(node => {
                                             const alreadyLinked = linkedMemories.some(l => l.node.id === node.id);
                                             return (
                                                 <div key={node.id} style={{
@@ -6100,15 +6497,15 @@ create table if not exists memory_vectors (
                                                     opacity: alreadyLinked ? 0.5 : 1,
                                                 }}>
                                                     <div style={{ flex: 1 }}>
-                                                        <div style={{ fontSize: 11, lineHeight: 1.5, color: '#1f2937' }}>
+                                                        <div style={{ fontSize: 12, lineHeight: 1.5, color: '#1f2937' }}>
                                                             <MemoryTimeText node={node} enabled={memoryPalaceConfig.relativeTimeAnnotations === true} maxLength={60} />
                                                         </div>
-                                                        <div style={{ fontSize: 10, color: '#9ca3af', marginTop: 2, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                                                        <div style={{ fontSize: 11, color: '#6b7280', marginTop: 2, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                                                             <RoomIcon room={node.room} size={11} style={{ color: ROOM_COLORS[node.room] }} />
                                                             <span>{getRoomLabel(node.room, userProfile?.name)} · {new Date(node.createdAt).toLocaleDateString('zh-CN')}</span>
                                                         </div>
                                                     </div>
-                                                    <button
+                                                    <button className="relative before:absolute before:-inset-y-1.5 before:-inset-x-1 before:content-['']"
                                                         disabled={alreadyLinked}
                                                         onClick={async () => {
                                                             // 新版：绑入 EventBox（取代旧的 causal MemoryLink 单边关联）
@@ -6121,7 +6518,7 @@ create table if not exists memory_vectors (
                                                         }}
                                                         style={{
                                                             flexShrink: 0, padding: '4px 10px', borderRadius: 6,
-                                                            border: 'none', fontSize: 10, fontWeight: 600,
+                                                            border: 'none', fontSize: 12, fontWeight: 600,
                                                             color: 'white', background: alreadyLinked ? '#d4d4d4' : '#6366f1',
                                                             cursor: alreadyLinked ? 'not-allowed' : 'pointer',
                                                         }}
@@ -6131,33 +6528,28 @@ create table if not exists memory_vectors (
                                                 </div>
                                             );
                                         })}
-                                        {linkSearchQuery.trim().length >= 2 && linkSearchResults.length === 0 && (
-                                            <div style={{ fontSize: 11, color: '#9ca3af', textAlign: 'center', padding: 8 }}>
-                                                没有找到匹配的记忆
-                                            </div>
-                                        )}
                                     </div>
                                 )}
 
                                 {loadingLinks && (
-                                    <div style={{ fontSize: 12, color: '#9ca3af' }}>加载中...</div>
+                                    <div style={{ fontSize: 12, color: '#6b7280' }}>加载中...</div>
                                 )}
 
                                 {currentBox && (
                                     <div style={{
                                         padding: '8px 10px', borderRadius: 8, marginBottom: 8,
                                         border: '1px solid #c7d2fe', background: '#eef2ff',
-                                        fontSize: 11, lineHeight: 1.5, color: '#3730a3',
+                                        fontSize: 12, lineHeight: 1.5, color: '#3730a3',
                                     }}>
                                         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
                                             <Icon name="box" size={12} />
                                             <span>事件盒：<b>{currentBox.name || '未命名'}</b></span>
                                         </span>
                                         {currentBox.tags.length > 0 && (
-                                            <span style={{ color: '#6366f1', fontSize: 10 }}> 〈{currentBox.tags.slice(0, 4).join(' · ')}〉</span>
+                                            <span style={{ color: '#4f46e5', fontSize: 11 }}> 〈{currentBox.tags.slice(0, 4).join(' · ')}〉</span>
                                         )}
-                                        <span style={{ color: '#6b7280', fontSize: 10 }}>
-                                            {' '}· 活 {currentBox.liveMemoryIds.length} 归档 {currentBox.archivedMemoryIds.length}
+                                        <span style={{ color: '#4b5563', fontSize: 11 }}>
+                                            {' '}· 近期 {currentBox.liveMemoryIds.length} · 已合入总结 {currentBox.archivedMemoryIds.length}
                                             {currentBox.compressionCount > 0 && ` · 压缩过 ${currentBox.compressionCount} 次`}
                                         </span>
                                     </div>
@@ -6174,9 +6566,9 @@ create table if not exists memory_vectors (
                                         : isLegacy ? 'link'
                                         : 'box';
                                     const relationText = isSummary ? '整合回忆'
-                                        : isArchived ? '已归档'
-                                        : isLegacy ? '旧关联'
-                                        : '同盒活节点';
+                                        : isArchived ? '已合入总结'
+                                        : isLegacy ? '早期关联'
+                                        : '同盒近期片段';
                                     return (
                                         <div key={id} style={{
                                             padding: '10px 12px', borderRadius: 10, marginBottom: 6,
@@ -6185,30 +6577,42 @@ create table if not exists memory_vectors (
                                             opacity: isArchived ? 0.75 : 1,
                                         }}>
                                             <div style={{ flex: 1, cursor: 'pointer' }} onClick={() => openMemory(linkedNode, prevView)}>
-                                                <div style={{ fontSize: 10, color: '#6b7280', marginBottom: 4, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                                                <div style={{ fontSize: 11, color: '#4b5563', marginBottom: 4, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                                                     <Icon name={relationIcon} size={11} />
                                                     <span>{relationText}</span>
                                                 </div>
                                                 <div style={{ fontSize: 12, lineHeight: 1.5, color: '#1f2937' }}>
                                                     <MemoryTimeText node={linkedNode} enabled={memoryPalaceConfig.relativeTimeAnnotations === true} maxLength={80} />
                                                 </div>
-                                                <div style={{ fontSize: 10, color: '#9ca3af', marginTop: 4, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                                                <div style={{ fontSize: 11, color: '#4b5563', marginTop: 4, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                                                     <RoomIcon room={linkedNode.room} size={11} style={{ color: ROOM_COLORS[linkedNode.room] }} />
                                                     <span>{getRoomLabel(linkedNode.room, userProfile?.name)} · {new Date(linkedNode.createdAt).toLocaleDateString('zh-CN')}</span>
                                                 </div>
                                             </div>
-                                            <button
+                                            <button className="relative before:absolute before:-inset-y-1.5 before:-inset-x-1 before:content-['']"
                                                 onClick={async () => {
                                                     if (isLegacy) {
                                                         // 遗留 causal link 删除
-                                                        if (confirm('解除这条旧关联？（不会删除记忆本身）')) {
+                                                        const confirmed = await requestConfirm({
+                                                            title: '解除早期关联？',
+                                                            message: '确定解除此早期关联吗？（不会删除记忆本身）',
+                                                            confirmText: '解除',
+                                                            variant: 'warning',
+                                                        });
+                                                        if (confirmed) {
                                                             await MemoryLinkDB.delete(id);
                                                             setLinkedMemories(prev => prev.filter(l => l.id !== id));
                                                         }
                                                     } else if (isSummary) {
-                                                        alert('整合回忆是事件盒的压缩产物，不能单独解除；若要重建请删除事件盒所有成员。');
+                                                        addToast('整合回忆是事件盒的压缩产物，无法单独解除；如需重建，请删除事件盒的所有成员。', 'info');
                                                     } else {
-                                                        if (confirm('把这条记忆移出事件盒？（记忆本身不删，会回到"地上"作为独立记忆）')) {
+                                                        const confirmed = await requestConfirm({
+                                                            title: '移出事件盒？',
+                                                            message: '确定将此记忆移出事件盒吗？（不会删除记忆本身，将恢复为普通独立记忆）',
+                                                            confirmText: '移出',
+                                                            variant: 'warning',
+                                                        });
+                                                        if (confirmed) {
                                                             await removeMemoryFromBox(linkedNode.id);
                                                             await loadLinkedMemories(selectedNode!.id);
                                                         }
@@ -6217,7 +6621,7 @@ create table if not exists memory_vectors (
                                                 style={{
                                                     flexShrink: 0, padding: '4px 8px', borderRadius: 6,
                                                     border: '1px solid #e5e7eb', background: 'white',
-                                                    fontSize: 10, color: '#9ca3af', cursor: 'pointer',
+                                                    fontSize: 12, color: '#6b7280', cursor: 'pointer',
                                                 }}
                                             >
                                                 {isSummary ? '查看' : '移出'}
@@ -6227,7 +6631,7 @@ create table if not exists memory_vectors (
                                 })}
 
                                 {!loadingLinks && linkedMemories.length === 0 && !showLinkSearch && (
-                                    <div style={{ fontSize: 11, color: '#c4c4c4', textAlign: 'center', padding: '8px 0' }}>
+                                    <div style={{ fontSize: 12, color: '#6b7280', textAlign: 'center', padding: '8px 0' }}>
                                         暂无事件盒关联
                                     </div>
                                 )}
@@ -6235,9 +6639,15 @@ create table if not exists memory_vectors (
 
                             {/* 删除按钮 */}
                             <button
-                                onClick={() => {
-                                    if (confirm('确定删除这条记忆？（包括对应的向量和关联）')) {
-                                        handleDeleteSingle(selectedNode.id);
+                                onClick={async () => {
+                                    const confirmed = await requestConfirm({
+                                        title: '删除此记忆？',
+                                        message: '确定删除此记忆吗？（删除后无法恢复）',
+                                        confirmText: '删除',
+                                        variant: 'danger',
+                                    });
+                                    if (confirmed) {
+                                        void handleDeleteSingle(selectedNode.id);
                                     }
                                 }}
                                 disabled={deleting}
@@ -6252,7 +6662,7 @@ create table if not exists memory_vectors (
                                 {deleting ? '删除中...' : (
                                     <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
                                         <Icon name="trash" size={13} />
-                                        <span>删除这条记忆</span>
+                                        <span>删除此记忆</span>
                                     </span>
                                 )}
                             </button>
@@ -6264,6 +6674,14 @@ create table if not exists memory_vectors (
     }
 
     return null;
+    };
+
+    return (
+        <>
+            {renderView()}
+            {confirmDialog}
+        </>
+    );
 }
 import { useAppShortcut } from '../utils/appShortcutLaunch';
 import { AppID as ShortcutAppID } from '../types';

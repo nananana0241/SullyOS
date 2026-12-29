@@ -1,15 +1,19 @@
 /**
  * Local Context Analyzer + 预留的 Recall Resolver 协议。
  *
- * Analyzer 不调 LLM、不做检索，只回答：当前话语在这一刻像什么交流动作。
+ * Analyzer 本身不调 LLM、不做检索，只回答：当前话语在这一刻像什么交流动作。
  * 关键词只是一组加分证据，最终连续信号还会同时看长度、论元是否完整、
  * 近邻上下文是否已有明确先行词、整句是否自足，以及表面的互动能量。
- * 主回复管线只消费本地分析；下方轻量 Resolver 协议暂时保留，但不在回复前调用。
+ * 配了决策模型时，pipeline 把它对三个提示条件（是否承接、是否报结果、承接对象是否不明）
+ * 的判断作为覆盖表传进来（contextDecisions.ts 发请求）；数值信号照旧按规则算，只进 Trace。
+ * 下方轻量 Resolver 协议暂时保留，但不在回复前调用。
  */
 
-import type { Message } from '../../types';
+import type { APIConfig, Message } from '../../types';
 import { extractContent, extractJson, safeFetchJson } from '../safeApi';
+import { MIN_FIXED_OUTPUT_TOKENS } from '../outputLimit';
 import { sanitizeQuerySourceMessages } from './querySanitizer';
+import { withReasoningEffort } from '../reasoningEffort';
 
 export type RecallQueryScope = 'memory' | 'event_box';
 export type RecallQuerySource = 'reference' | 'event_update' | 'continuation';
@@ -32,6 +36,7 @@ export interface RecallRouterLLMConfig {
     baseUrl: string;
     apiKey: string;
     model: string;
+    reasoningEffort?: APIConfig['reasoningEffort'];
 }
 
 export type RecallRouterExecutionStatus =
@@ -101,6 +106,11 @@ export interface ContextSignals {
     energy: number;
 }
 
+/** 决策模型能复核的三个提示条件：continuation 对应 shouldGuide，另两个对应【语境承接】里的附加句。 */
+export type LocalContextDecisionKey = 'continuation' | 'resultUpdate' | 'ambiguity';
+/** 已按置信度挑过的模型答案；表里没有的条件照规则算。 */
+export type LocalContextOverrides = Partial<Record<LocalContextDecisionKey, boolean>>;
+
 export interface LocalContextAnalysis {
     analyzable: boolean;
     /** 兼容旧 Gate 调试字段；现在只表示“值得给主模型语境提示”，不再触发副 API。 */
@@ -111,6 +121,8 @@ export interface LocalContextAnalysis {
     features: RecallGateFeatures;
     gateContributions: RecallGateContributions;
     signals: ContextSignals;
+    /** 只在用了决策模型答案时出现：采纳了的条件及其取值；revised 是和规则结论不同的条件。 */
+    decision?: Partial<Record<LocalContextDecisionKey, boolean>> & { revised: LocalContextDecisionKey[] };
 }
 
 /** @deprecated 请使用 LocalContextAnalysis。 */
@@ -145,6 +157,8 @@ export interface RecallRouterTrace {
 export const RECALL_ROUTER_TIMEOUT_MS = 1_800;
 export const RECALL_ROUTER_MIN_CONFIDENCE = 0.55;
 export const RECALL_GATE_ROUTE_THRESHOLD = 0.62;
+const RESULT_UPDATE_GUIDE_THRESHOLD = 0.4;
+const AMBIGUITY_GUIDE_THRESHOLD = 0.5;
 
 const REFERENCE_SIGNAL_RE = /(?:那个|这个|那些|这些|那件事|这件事|之前那个|之前的|还是那个|这样|那样|怎么又|果然|又来|又是|\bta\b|她|他|它)/iu;
 const RESULT_PREDICATE_RE = /(?:过了|通过了|成了|没成|成功了|失败了|好了|搞定了|结束了|出来了|到了|来了|走了|没了|赢了|输了|批了|拒了|录取了|挂了|崩了|修好了|办好了)(?:[!！?？。…]*)$/u;
@@ -237,6 +251,7 @@ export function analyzeLocalContext(
     charName?: string,
     userName?: string,
     explicitEntityPresent: boolean = false,
+    overrides?: LocalContextOverrides,
 ): LocalContextAnalysis {
     const { current, context } = splitCurrentUserBurst(messages);
     const safeCurrent = sanitizeQuerySourceMessages(current, charName, userName);
@@ -354,10 +369,24 @@ export function analyzeLocalContext(
     else reasons.push('recent_context_insufficient');
     if (selfContained) reasons.push('self_contained_structure');
 
+    const ruleConditions: Record<LocalContextDecisionKey, boolean> = {
+        continuation: shouldRoute,
+        resultUpdate: signals.resultUpdate >= RESULT_UPDATE_GUIDE_THRESHOLD,
+        ambiguity: signals.ambiguity >= AMBIGUITY_GUIDE_THRESHOLD,
+    };
+    const decidedKeys = (Object.keys(ruleConditions) as LocalContextDecisionKey[])
+        .filter(key => overrides?.[key] !== undefined);
+    const decision = decidedKeys.length
+        ? {
+            ...Object.fromEntries(decidedKeys.map(key => [key, overrides![key]])),
+            revised: decidedKeys.filter(key => overrides![key] !== ruleConditions[key]),
+        }
+        : undefined;
+
     return {
         analyzable: true,
         shouldRoute,
-        shouldGuide: shouldRoute,
+        shouldGuide: overrides?.continuation ?? shouldRoute,
         score,
         reasons,
         features: {
@@ -374,6 +403,7 @@ export function analyzeLocalContext(
         },
         gateContributions,
         signals,
+        ...(decision ? { decision } : {}),
     };
 }
 
@@ -396,16 +426,17 @@ export function renderLocalContextGuidance(analysis: LocalContextAnalysis | unde
     if (!analysis?.analyzable || !analysis.shouldGuide) return '';
 
     const lines = [
-        '### 此刻这句话怎么接',
-        '对方这轮更像是在承接刚才或既有事件，并省略了部分对象。先把它当作当前话题的后续，结合紧邻对话和本轮已经召回的记忆理解；不要因为句子短就把它当成无关的新话题。',
+        '### 【语境承接】',
+        '对方这轮在承接刚才或既有事件（可能省略了对象）。请结合紧邻对话和已召回记忆理解，不要因句子短就当成无关新话题。',
     ];
-    if (analysis.signals.resultUpdate >= 0.4) {
-        lines.push('这也像一次结果落地或进展更新。先接住结果和对方此刻的情绪，再决定是否追问细节；不要先输出分析报告。');
+    if (analysis.decision?.resultUpdate ?? (analysis.signals.resultUpdate >= RESULT_UPDATE_GUIDE_THRESHOLD)) {
+        lines.push('这像一次结果落地或进展更新。先按你的性格接住结果和对方此刻的情绪，再决定是否追问细节，不要先输出分析报告。');
     }
-    if (analysis.signals.ambiguity >= 0.5) {
-        lines.push('若现有线索共同指向同一件事，可以自然接住，不必解释检索过程；若线索互相冲突，保留不确定或自然确认，不要擅自补成唯一答案。');
+    if (analysis.decision?.ambiguity ?? (analysis.signals.ambiguity >= AMBIGUITY_GUIDE_THRESHOLD)) {
+        // ambiguity 是指代/对象不明确的信号，不代表确实查到了相互冲突的记忆。
+        lines.push('若现有线索互相冲突，保留不确定或按你的方式自然确认，不要擅自补成唯一答案。');
     }
-    lines.push('这只影响本轮的理解与反应顺序；你的身份、立场、关系距离和惯用表达仍然属于你自己。');
+    lines.push('（本条只影响理解与反应顺序，你的性格、立场和惯用表达不变。）');
     return `${lines.join('\n')}\n\n`;
 }
 
@@ -472,7 +503,7 @@ function formatRouterConversation(messages: Message[], charName?: string, userNa
 /**
  * 预留的轻量 Recall Resolver。它只产出额外检索支路，不回答用户，也不替换原始 query。
  * context-m1.4 暂不从 ChatApp 回复管线调用；等真实失败样本证明旧召回不足时再启用。
- * Chat completion 不自动重试，并由 safeFetchJson 的硬超时中止；任何失败都由上层 fail-open。
+ * 每次请求由 safeFetchJson 的硬超时中止；任何失败都由上层 fail-open。
  */
 export async function runLightRecallRouter(
     messages: Message[],
@@ -486,6 +517,7 @@ export async function runLightRecallRouter(
     if (!conversation) {
         return { status: 'invalid_response', plan: emptyRecallPlan(), durationMs: 0 };
     }
+    const charId = messages[messages.length - 1]?.charId || messages[0]?.charId;
 
     const systemPrompt = `你是聊天应用的记忆检索路由器，不回答用户，只生成额外检索计划。
 本地闸门已认为最后一句可能缺少指代对象。请结合给出的最近对话，判断是否能生成比原句更明确的检索词。
@@ -508,22 +540,23 @@ export async function runLightRecallRouter(
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json',
-                    'Authorization': `Bearer ${config.apiKey}`,
+                    'Authorization': `Bearer ${config.apiKey || 'sk-none'}`,
                 },
-                body: JSON.stringify({
+                body: JSON.stringify(withReasoningEffort({
                     model: config.model,
                     messages: [
                         { role: 'system', content: systemPrompt },
                         { role: 'user', content: `最近对话：\n${conversation}` },
                     ],
                     temperature: 0.1,
-                    max_tokens: 320,
+                    max_tokens: MIN_FIXED_OUTPUT_TOKENS,
                     stream: false,
-                }),
+                }, config)),
+                __sullyFixedOutputLimit: true,
             },
             0,
             timeoutMs,
-            { appName: 'ChatApp', purpose: '记忆召回路由' },
+            { appId: 'chat', appName: '消息', ...(charId ? { charId } : {}), ...(charName ? { charName } : {}), purpose: '记忆召回路由' },
         );
         const parsed = extractJson(extractContent(data));
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {

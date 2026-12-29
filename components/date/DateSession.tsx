@@ -1,10 +1,15 @@
-import {meetingAppearance, MEETING_READING_CSS} from '../../utils/meetingAppearance';
-import React, { useState, useEffect, useLayoutEffect, useRef, forwardRef, useImperativeHandle } from 'react';
-import { CharacterProfile, Message, DateState, DialogueItem, UserProfile, DateObservation } from '../../types';
+import {meetingAppearance, MEETING_READING_CSS, meetingCustomCss} from '../../utils/meetingAppearance';
+import React, { useState, useEffect, useRef, forwardRef, useImperativeHandle } from 'react';
+import { CharacterProfile, Message, DateState, DialogueItem, UserProfile, DateObservation, DateExperienceConfig } from '../../types';
 import Modal from '../../components/os/Modal';
 import { useOS } from '../../context/OSContext';
+import { useConfirmDialog } from '../../hooks/useConfirmDialog';
+import { useLlmRetryNotice } from '../../hooks/useLlmRetryNotice';
+import { useLocalBackHandler } from '../../hooks/useLocalBackHandler';
 
 import DateSettings from './DateSettings';
+import { dateSpritesForSkin } from '../../utils/dateSprites';
+import DateDialogueText, { type DateDialogueTextHandle } from './DateDialogueText';
 import ObserveHUD from './ObserveHUD';
 import { extractObservation, hasObservation } from '../../utils/datePrompts';
 import { useBlobRefUrl } from '../../utils/blobRef';
@@ -20,19 +25,27 @@ import {
 } from '../../utils/ttsRouter';
 
 import { getPendingReplyText } from '../../utils/pendingReply';
+import { MeetingStoppedError } from '../../utils/meetingGeneration';
+import { describeGenerationError } from '../../utils/generationRuns';
+import type { ErrorAdvice } from '../../utils/errorSelfCheck';
+import GenerationStatus from '../os/GenerationStatus';
 import { fetchBlobForShare } from '../../utils/shareExport';
 import VoiceFavoriteActionSheet from '../voice/VoiceFavoriteActionSheet';
 import { getVoiceFavorite, makeVoiceFavoriteId, removeVoiceFavorite, saveVoiceFavorite } from '../../utils/voiceFavorites';
 import { MEETING_CONTINUE_DISPLAY_TEXT } from '../../utils/meetingContinue';
-import { VOICE_LANGUAGE_OPTIONS, voiceLanguageAnalyticsValue, voiceLanguageLabel, voiceLanguagePromptLabel } from '../../utils/voiceLanguage';
+import { VOICE_LANGUAGE_OPTIONS, voiceLanguageAnalyticsValue, voiceLanguageLabel } from '../../utils/voiceLanguage';
 import { trackEvent } from '../../utils/analytics';
 import { SARSpeechSwitch } from '../sar/SARSpeechSwitch';
 import { resolveSARDateSpeech } from '../../utils/sarDatePresentation';
-import { extractDateDialogueText as extractDialogueText } from '../../utils/dateVoiceText';
+import { extractDateDialogueText as extractDialogueText, normalizeDateVoiceLines, stripDateVoiceTranslations, resolveDateSpeechText, buildDateReadingScript, dateVoiceCacheKey } from '../../utils/dateVoiceText';
 import { isElevenLabsV4Model } from '../../utils/elevenLabsModels';
 import { useStreamingVoice } from '../../hooks/useStreamingVoice';
 import StreamingVoiceBar from '../voice/StreamingVoiceBar';
-import type { StreamedVoice } from '../../utils/elevenLabsStream';
+import { streamElevenLabsSpeech, type StreamedVoice } from '../../utils/elevenLabsStream';
+import { useDateReadingScroll } from '../../utils/useDateReadingScroll';
+import { DATE_ACTION_KINDS, getDateActionChoices, type DateActionChoice } from '../../utils/dateActionChoices';
+import DateActionOverlay from './DateActionOverlay';
+import { hasSeenDateInputGuide, markDateInputGuideSeen } from '../../utils/dateEntryGuide';
 
 // 语音情绪标记 [v:xxx]：跟立绘情绪 [emotion] 分开的独立通道。立绘的 happy 是
 // 夸张的表情、语音的 happy 是音色情绪，两者强度/语义差异大，不能一概而论。
@@ -63,7 +76,7 @@ const isContextNoise = (line: string) => {
 const cleanTextForDisplay = (text: string) => {
     // Remove content inside brackets [] and trim extra spaces
     // Also remove typical system prompts if any leak through
-    return text.replace(/\[.*?\]/g, '').trim();
+    return stripDateVoiceTranslations(text).replace(/\[.*?\]/g, '').trim();
 };
 
 // Helper: Check if a line is dialogue (starts with quoted speech "...")
@@ -74,9 +87,9 @@ const isDialogueLine = (text: string) => {
     return /^[""\u201C\u300C]/.test(clean);
 };
 
-const parseDialogue = (fullText: string, initialEmotion: string = 'normal'): DialogueItem[] => {
+export const parseDialogue = (fullText: string, initialEmotion: string = 'normal'): DialogueItem[] => {
     if (!fullText) return [];
-    const lines = fullText.split('\n').map(l => l.trim()).filter(l => l.length > 0);
+    const lines = normalizeDateVoiceLines(fullText).split('\n').map(l => l.trim()).filter(l => l.length > 0);
     const results: DialogueItem[] = [];
     let currentEmotion = initialEmotion;
 
@@ -111,15 +124,37 @@ const getSARSurface = (message: Message): string | undefined => {
     return typeof value === 'string' && value.trim() ? value.trim() : undefined;
 };
 
+const WAITING_TEXT = '等待对方出现……';
+
+/** 页面重开后还原的场次只带着画面开关，台词从交出那一轮时的上一条回复拼回来，停在它的最后一句。 */
+export const rebuildDateState = (base: DateState, previousReply: Message | null, char: CharacterProfile): DateState => {
+    const lastAssistantContent = previousReply ? getSARSurface(previousReply) || previousReply.content || '' : '';
+    const { observation, rest } = extractObservation(lastAssistantContent, { lenient: char.dateObserve?.enabled === true, custom: char.dateObserve?.custom });
+    const dialogueBatch = parseDialogue(rest, 'normal');
+    return {
+        ...base, dialogueBatch, currentText: dialogueBatch.at(-1)?.text ?? WAITING_TEXT, lastAssistantContent,
+        ...(hasObservation(observation) ? { observation } : {}),
+    };
+};
+
 interface DateSessionProps {
+    experience?: DateExperienceConfig;
+    onExperienceChange?: (value: DateExperienceConfig) => void;
     char: CharacterProfile;
     userProfile: UserProfile;
     messages: Message[]; // The DB messages for history/novel mode
     peekStatus: string;  // Initial text from the Peek phase
     initialState?: DateState; // Resume state
+    /** 每次渲染写入当前画面状态，挂起时父组件从这里取（见 docs/date-leave-reminder.md）。 */
+    snapshotRef?: React.MutableRefObject<DateState | null>;
+    /** 不由这个画面发起、还没落定的那次回复：显示「正在输入」，落定前不让重试。打开画面时就有，或中途接上。 */
+    pendingTurn?: Promise<unknown>;
+    /** pendingTurn 是从登记表接回来的那一轮：失败时重试按它的种类走，到了的回复连观测一起更新。 */
+    restoredTurn?: 'send' | 'reroll';
     encounterId?: string;
     onSendMessage: (text: string, kind?: 'continue') => Promise<string>; // Returns AI content
     onReroll: () => Promise<string>;
+    onStopGeneration?: () => boolean;
     onExit: () => void;
     onEditMessage: (msg: Message) => void;
     onDeleteMessage: (msg: Message) => void;
@@ -177,6 +212,7 @@ const ReadingAvatar: React.FC<{ src?: string; name: string; light: boolean }> = 
 };
 
 const DateSession: React.FC<DateSessionProps> = ({ 
+    experience, onExperienceChange,
     onLoadMoreHistory,
     historyLoading = false,
     historyError = '',
@@ -186,9 +222,13 @@ const DateSession: React.FC<DateSessionProps> = ({
     messages: historyMessages,
     peekStatus, 
     initialState,
+    snapshotRef,
+    pendingTurn,
+    restoredTurn,
     encounterId,
     onSendMessage, 
     onReroll, 
+    onStopGeneration,
     onExit,
     onEditMessage,
     onDeleteMessage,
@@ -196,8 +236,10 @@ const DateSession: React.FC<DateSessionProps> = ({
     onSettings
 }) => {
     const { addToast, registerBackHandler, apiConfig, updateCharacter } = useOS();
+    const { requestConfirm, confirmDialog } = useConfirmDialog({ portal: true });
     
     const readingStyle = meetingAppearance(char.dateAppearance);
+    const readingCss = React.useMemo(() => MEETING_READING_CSS + '\n' + meetingCustomCss(char.dateAppearance), [char.dateAppearance]);
     const decoratedReading = readingStyle.id !== 'none';
     const lightReading = decoratedReading ? readingStyle.id !== 'night' : char.dateLightReading;
     // Core VN State
@@ -208,14 +250,16 @@ const DateSession: React.FC<DateSessionProps> = ({
     const bgImageUrl = useBlobRefUrl(bgImage);
     const [currentSprite, setCurrentSprite] = useState<string>('');
     const [currentSpriteKey, setCurrentSpriteKey] = useState<string>('');
+    const [spriteFailed, setSpriteFailed] = useState(false);
+    useEffect(() => setSpriteFailed(false), [currentSprite]);
     const [spriteConfig, setSpriteConfig] = useState(char.spriteConfig || { scale: 1, x: 0, y: 0 });
     
     // Dialogue Engine State
     const [dialogueQueue, setDialogueQueue] = useState<DialogueItem[]>([]);
     const [dialogueBatch, setDialogueBatch] = useState<DialogueItem[]>([]); // For replaying current batch
     const [currentText, setCurrentText] = useState('');
-    const [displayedText, setDisplayedText] = useState('');
     const [isTextAnimating, setIsTextAnimating] = useState(false);
+    const dialogueTextRef = useRef<DateDialogueTextHandle>(null);
 
     // 观测协议 OBSERVE：当前批次解析出的结构化观测，驱动全息 HUD
     const observeEnabled = !!char.dateObserve?.enabled;
@@ -223,23 +267,65 @@ const DateSession: React.FC<DateSessionProps> = ({
     
     // Interaction State
     const messages = React.useMemo(() => encounterId ? historyMessages.filter(message => message.metadata?.dateEncounterId === encounterId) : historyMessages, [historyMessages, encounterId]);
-    const [input, setInput] = useState('');
-    const [showInputBox, setShowInputBox] = useState(!peekStatus && !initialState);
-    const [isTyping, setIsTyping] = useState(false); // Waiting for API
-    const [isShowingOpening, setIsShowingOpening] = useState(!!peekStatus && !initialState); // True until first user interaction
+    const [input, setInput] = useState(initialState?.draftInput ?? '');
+    const [showInputBox, setShowInputBox] = useState(false);
+    const [expandedInput, setExpandedInput] = useState(false);
+    useEffect(() => { if (!showInputBox) setExpandedInput(false); }, [showInputBox]);
+    useLocalBackHandler(() => { setExpandedInput(false); return true; }, 63, expandedInput && showInputBox);
+    const [inputGuideSeen, setInputGuideSeen] = useState(hasSeenDateInputGuide);
+    const inputGuideId = React.useId();
+    useEffect(() => {
+        if (!showInputBox || inputGuideSeen) return;
+        markDateInputGuideSeen();
+        setInputGuideSeen(true);
+    }, [showInputBox, inputGuideSeen]);
+    const [isTyping, setIsTyping] = useState(!!pendingTurn); // Waiting for API
+    const retryNotice = useLlmRetryNotice(`date:${char.id}`);
+    const [turnFailure, setTurnFailure] = useState<{ failure: ErrorAdvice; reroll?: boolean } | null>(null);
+    /** 阅读和立绘两种模式都在输入框上方写明原因。用户停止的不算。 */
+    const showTurnFailure = (error: unknown, reroll = false) => {
+        const failure = error instanceof MeetingStoppedError ? null : describeGenerationError(error);
+        if (!failure) return;
+        console.warn('[date] 本轮生成未完成', error);
+        setTurnFailure({ failure, reroll });
+        setShowInputBox(true);
+    };
+    const [isShowingOpening, setIsShowingOpening] = useState(initialState ? !!initialState.showingOpening : !!peekStatus); // True until first user interaction
     // API 失败时本地记住本轮输入，不依赖父组件的 DB 刷新是否已经完成；用户可直接点重试。
     const [pendingRetryText, setPendingRetryText] = useState('');
+    const actionChoices = React.useMemo(() => getDateActionChoices(messages), [messages]);
+    const choicesEnabled = char.dateActionChoicesEnabled === true;
+    const latestMessageId = messages[messages.length - 1]?.id;
+    const [choicePanel, setChoicePanel] = useState<{ messageId: number; open: boolean }>();
+    const setChoicesOpen = (open: boolean) => {
+        if (latestMessageId != null) setChoicePanel({ messageId: latestMessageId, open });
+    };
+    const choicesReady = choicesEnabled && !isTyping && !pendingRetryText && actionChoices.length > 0
+        && (isNovelMode || (!isTextAnimating && dialogueQueue.length === 0));
+    const offerChoices = choicesReady && (choicePanel && choicePanel.messageId === latestMessageId ? choicePanel.open : !isNovelMode);
+    const inputVisible = showInputBox && !isTyping;
+    const inputFieldRef = useRef<HTMLTextAreaElement>(null);
+    const chooseAction = (choice: DateActionChoice) => {
+        if (isTyping) return;
+        setInput(previous => previous.trim() ? `${previous.trimEnd()}\n${choice.text}` : choice.text);
+        setChoicesOpen(false);
+        setShowInputBox(true);
+        const kind = DATE_ACTION_KINDS.find(item => item.id === choice.kind);
+        if (kind) trackEvent('选用见面行动建议', { 方向: kind.id });
+        requestAnimationFrame(() => inputFieldRef.current?.focus());
+    };
     const [sarTruthMessageIds, setSarTruthMessageIds] = useState<Set<number>>(new Set());
     const [sarVisualTruth, setSarVisualTruth] = useState(false);
 
-    const currentSarPair = React.useMemo(() => {
-        const speech = messages.filter(message => message.role === 'assistant' && getSARSurface(message)).map(message => {
+    const sarSpeech = React.useMemo(() => {
+        return messages.filter(message => message.role === 'assistant' && getSARSurface(message)).map(message => {
             const parse = (text: string) => parseDialogue(extractObservation(text, { lenient: observeEnabled, custom: char.dateObserve?.custom }).rest);
             return { id: message.id, moduleTitle: message.metadata?.sarModuleSurface?.moduleTitle || '临时模块',
                 surface: parse(getSARSurface(message)!), canonical: parse(message.content || '') };
         });
-        return resolveSARDateSpeech(speech, dialogueBatch, dialogueQueue.length, currentText);
-    }, [messages, dialogueBatch, dialogueQueue.length, currentText, observeEnabled, char.dateObserve?.custom]);
+    }, [messages, observeEnabled, char.dateObserve?.custom]);
+    const currentSarPair = React.useMemo(() => resolveSARDateSpeech(sarSpeech, dialogueBatch, dialogueQueue.length, currentText),
+        [sarSpeech, dialogueBatch, dialogueQueue.length, currentText]);
     const galShownText = currentSarPair ? (sarVisualTruth ? currentSarPair.canonical : currentSarPair.surface) : currentText;
 
     useEffect(() => {
@@ -259,9 +345,8 @@ const DateSession: React.FC<DateSessionProps> = ({
     const [selectedMsgIds, setSelectedMsgIds] = useState<Set<number>>(new Set());
     const longPressTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
     const touchStartRef = useRef<{x: number, y: number} | null>(null);
-    const novelScrollRef = useRef<HTMLDivElement>(null);
 
-    // Voice TTS — single shared cache keyed by dialogue text, used by both GAL & novel mode
+    // GAL、阅读与收藏共享完整音频缓存，按台词、语言和合成参数区分。
     const [dateVoicePlaying, setDateVoicePlaying] = useState(false);
     const [galVoiceLoading, setGalVoiceLoading] = useState(false);
     const [showVoiceLangPicker, setShowVoiceLangPicker] = useState(false);
@@ -274,10 +359,14 @@ const DateSession: React.FC<DateSessionProps> = ({
     const dateVoiceGenerationRef = useRef(0);
     const dateStreamUrls = useRef(new Set<string>());
     const stopDateStream = () => { dateVoiceGenerationRef.current += 1; streamingVoice.stop(); };
+    // 非流式合成每次都新建一个 blob: 地址存进缓存，只有这里会用它；不回收的话每次见面都留着整段音频
+    const revokeOwnedVoiceUrl = (url: string) => { if (url.startsWith('blob:')) URL.revokeObjectURL(url); };
     useEffect(() => () => {
         dateVoiceGenerationRef.current += 1;
         dateStreamUrls.current.forEach(url => URL.revokeObjectURL(url));
         dateStreamUrls.current.clear();
+        Object.values(voiceCacheRef.current).forEach(speech => revokeOwnedVoiceUrl(speech.url));
+        voiceCacheRef.current = {};
     }, [char.id]);
     useEffect(() => {
         if (apiConfig.ttsProvider !== 'elevenlabs') return;
@@ -288,7 +377,9 @@ const DateSession: React.FC<DateSessionProps> = ({
     }, [streamingVoice.state, apiConfig.ttsProvider]);
     const voiceEnabled = !!char.dateVoiceEnabled;
     const voiceLang = char.dateVoiceLang || '';
-    const preserveAudioTags = apiConfig.ttsProvider === 'elevenlabs' && isElevenLabsV4Model(apiConfig.elevenLabsModel);
+    // 鱼声的标签由 cleanTextForTtsFish 按模型收敛，这里删掉就到不了合成
+    const preserveAudioTags = apiConfig.ttsProvider === 'fishaudio'
+        || (apiConfig.ttsProvider === 'elevenlabs' && isElevenLabsV4Model(apiConfig.elevenLabsModel));
     // Bridges the current line's VOICE emotion ([v:xxx], 跟立绘情绪分开) to the GAL
     // voice effect (which keys off currentText only). undefined = 不传情绪，自然朗读。
     // A ref so it doesn't churn the effect's deps.
@@ -299,50 +390,81 @@ const DateSession: React.FC<DateSessionProps> = ({
     const voiceFavoriteLongPressTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
     const voiceFavoriteLongPressTriggered = useRef(false);
 
-    const translateAndSpeak = async (text: string, emotion?: string, streamId?: string): Promise<DateSpeechResult | null> => {
-        if (!canSynthesizeSpeech(char, apiConfig)) return null;
+    const speechTextForLine = (text: string) => resolveDateSpeechText(text, voiceLang, preserveAudioTags);
+    const displayTextForLine = (text: string) => stripTtsMarkupForDisplay(cleanTextForDisplay(text), apiConfig);
+    const speechCacheKey = (text: string, emotion?: string) => dateVoiceCacheKey(text, char, apiConfig, emotion);
+    // Parse reading content only when its source or presentation settings change, never per keystroke.
+    const readingMessages = React.useMemo(() => isNovelMode ? historyMessages.map(msg => {
+        const surface = getSARSurface(msg);
+        const shown = surface && !sarTruthMessageIds.has(msg.id) ? surface : msg.content;
+        const { observation: msgObs, rest } = msg.role === 'user'
+            ? { observation: null, rest: '' }
+            : extractObservation(shown || '', { lenient: observeEnabled, custom: char.dateObserve?.custom });
+        const lines = normalizeDateVoiceLines(rest || '').split('\n');
+        const readingLines = lines.map((line, idx) => {
+            const cleanLine = cleanTextForDisplay(line);
+            const lineIsDialogue = isDialogueLine(line);
+            const nextLine = lines[idx + 1] || '';
+            const joinsNarration = !lineIsDialogue && !!cleanTextForDisplay(nextLine) && !isDialogueLine(nextLine)
+                && line.match(/^\[([\w-]+)\]/)?.[1] === nextLine.match(/^\[([\w-]+)\]/)?.[1];
+            const lineKey = `${msg.id}-${idx}`;
+            const parsedVoiceLine = extractVoiceEmotionTag(line);
+            const dialogueText = resolveDateSpeechText(parsedVoiceLine.rest, voiceLang, preserveAudioTags);
+            const voiceTarget: DateVoiceFavoriteTarget = {
+                sourceKey: `${char.id}:${lineKey}`, originalText: extractDialogueText(parsedVoiceLine.rest),
+                speechText: dialogueText, sourceTimestamp: msg.timestamp, voiceEmotion: parsedVoiceLine.voiceEmotion,
+            };
+            return { cleanLine, lineIsDialogue, joinsNarration, lineKey, parsedVoiceLine, dialogueText, voiceTarget };
+        });
+        return { msg, userText: msg.role === 'user' ? cleanTextForDisplay(shown) : '', msgObs, readingLines };
+    }) : [], [isNovelMode, historyMessages, sarTruthMessageIds, observeEnabled, char.dateObserve?.custom, char.id, voiceLang, preserveAudioTags]);
+    const speakDateText = async (text: string, emotion?: string, streamId?: string): Promise<DateSpeechResult | null> => {
         const generation = dateVoiceGenerationRef.current;
+        const voiceCache = voiceCacheRef.current;
+        const cacheKey = speechCacheKey(text, emotion);
         try {
-            let ttsText = cleanTextForTtsProvider(text, apiConfig);
-            if (!ttsText || ttsText.length < 2) return null;
-            if (voiceLang) {
-                const langLabel = voiceLanguagePromptLabel(voiceLang);
-                try {
-                    const transRes = await fetch(`${apiConfig.baseUrl}/chat/completions`, {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiConfig.apiKey}` },
-                        body: JSON.stringify({
-                            model: apiConfig.model,
-                            messages: [{ role: 'system', content: `Translate the following text to ${langLabel}. Output ONLY the translation, nothing else.${preserveAudioTags ? ' Preserve all square-bracketed English audio tags and /IPA/ pronunciation instructions exactly; translate only spoken dialogue.' : ''}` }, { role: 'user', content: ttsText }],
-                            temperature: 0.3,
-                        }),
-                    });
-                    const transData = await transRes.json();
-                    const translated = transData?.choices?.[0]?.message?.content?.trim();
-                    if (translated) ttsText = translated;
-                } catch { /* use original */ }
+            const cached = voiceCacheRef.current[cacheKey];
+            if (cached) {
+                if (streamId && cached.recording) {
+                    dateAudioRef.current?.pause();
+                    await streamingVoice.replay(streamId, cached.recording);
+                }
+                return cached;
             }
-            if (streamId && apiConfig.ttsProvider === 'elevenlabs') {
+            if (!canSynthesizeSpeech(char, apiConfig)) return null;
+            const ttsText = cleanTextForTtsProvider(text, apiConfig, char);
+            if (!ttsText || ttsText.length < 2) return null;
+            if (apiConfig.ttsProvider === 'elevenlabs') {
                 if (generation !== dateVoiceGenerationRef.current) return null;
-                dateAudioRef.current?.pause();
-                const recording = await streamingVoice.speak(streamId, ttsText, char, apiConfig, { languageBoost: voiceLang || undefined, emotion });
+                if (streamId) dateAudioRef.current?.pause();
+                const options = { languageBoost: voiceLang || undefined, emotion };
+                const recording = streamId
+                    ? await streamingVoice.speak(streamId, ttsText, char, apiConfig, options)
+                    : await streamElevenLabsSpeech(ttsText, char, apiConfig, options);
+                if (generation !== dateVoiceGenerationRef.current) return null;
                 const url = URL.createObjectURL(recording.blob);
                 dateStreamUrls.current.add(url);
-                return { url, spokenText: stripTtsMarkupForDisplay(ttsText, apiConfig), recording };
+                return voiceCacheRef.current[cacheKey] = { url, spokenText: stripTtsMarkupForDisplay(ttsText, apiConfig), recording };
             }
             const url = await synthesizeSpeech(ttsText, char, apiConfig, {
                 languageBoost: voiceLang || undefined,
                 groupId: apiConfig.minimaxGroupId || undefined,
                 emotion,
             });
-            return {
+            // 合成期间已经卸载或换了角色：缓存已清空回收，这条不再存进去
+            if (voiceCache !== voiceCacheRef.current) {
+                revokeOwnedVoiceUrl(url);
+                return null;
+            }
+            return voiceCacheRef.current[cacheKey] = {
                 url,
                 spokenText: stripTtsMarkupForDisplay(ttsText, apiConfig),
             };
         } catch (err: any) {
             if (err?.name === 'AbortError') return null;
-            console.warn('Date TTS failed:', err?.message);
-            if (apiConfig.ttsProvider === 'elevenlabs') addToast(err?.message || '语音生成失败', 'error');
+            const errMsg = typeof err?.message === 'string' && err.message.trim() ? err.message.trim() : '语音生成失败';
+            console.warn('Date TTS failed:', errMsg);
+            addToast(errMsg, 'error');
             return null;
         }
     };
@@ -362,20 +484,18 @@ const DateSession: React.FC<DateSessionProps> = ({
         if (isShowingOpening) return;
         if (!isDialogueLine(galShownText)) return;
         let cancelled = false;
-        const dialogueText = extractDialogueText(galShownText, preserveAudioTags);
+        const dialogueText = speechTextForLine(galShownText);
         if (apiConfig.ttsProvider === 'elevenlabs') {
-            void translateAndSpeak(dialogueText, currentLineEmotionRef.current, 'gal').then(speech => {
-                if (speech && !cancelled) voiceCacheRef.current[dialogueText] = speech;
-            });
+            void speakDateText(dialogueText, currentLineEmotionRef.current, 'gal');
             return () => { cancelled = true; stopDateStream(); };
         }
-        const cacheKey = dialogueText;
+        const cacheKey = speechCacheKey(dialogueText, currentLineEmotionRef.current);
         const play = async () => {
             // Check cache first
             let speech: DateSpeechResult | undefined = voiceCacheRef.current[cacheKey];
             if (!speech) {
                 setGalVoiceLoading(true);
-                speech = await translateAndSpeak(dialogueText, currentLineEmotionRef.current) || undefined;
+                speech = await speakDateText(dialogueText, currentLineEmotionRef.current) || undefined;
                 if (cancelled) return;
                 setGalVoiceLoading(false);
                 if (!speech) return;
@@ -398,9 +518,8 @@ const DateSession: React.FC<DateSessionProps> = ({
         if (apiConfig.ttsProvider === 'elevenlabs') {
             if (streamingVoice.state && ['loading', 'playing'].includes(streamingVoice.state.status)) { stopDateStream(); return; }
             stopDateStream();
-            const text = extractDialogueText(galShownText, preserveAudioTags);
-            const speech = await translateAndSpeak(text, currentLineEmotionRef.current, 'gal');
-            if (speech) voiceCacheRef.current[text] = speech;
+            const text = speechTextForLine(galShownText);
+            await speakDateText(text, currentLineEmotionRef.current, 'gal');
             return;
         }
         // If playing, pause
@@ -409,12 +528,12 @@ const DateSession: React.FC<DateSessionProps> = ({
             setDateVoicePlaying(false);
             return;
         }
-        const dialogueText = extractDialogueText(galShownText, preserveAudioTags);
-        const cacheKey = dialogueText;
+        const dialogueText = speechTextForLine(galShownText);
+        const cacheKey = speechCacheKey(dialogueText, currentLineEmotionRef.current);
         let speech: DateSpeechResult | undefined = voiceCacheRef.current[cacheKey];
         if (!speech) {
             setGalVoiceLoading(true);
-            speech = await translateAndSpeak(dialogueText, currentLineEmotionRef.current) || undefined;
+            speech = await speakDateText(dialogueText, currentLineEmotionRef.current) || undefined;
             setGalVoiceLoading(false);
             if (!speech) { addToast('语音合成失败，请稍后重试', 'error'); return; }
             voiceCacheRef.current[cacheKey] = speech;
@@ -434,11 +553,10 @@ const DateSession: React.FC<DateSessionProps> = ({
         if (apiConfig.ttsProvider === 'elevenlabs') {
             if (streamingVoice.state?.id === lineKey && ['loading', 'playing'].includes(streamingVoice.state.status)) { stopDateStream(); return; }
             stopDateStream();
-            const speech = await translateAndSpeak(dialogueText, voiceEmotion, lineKey);
-            if (speech) voiceCacheRef.current[dialogueText] = speech;
+            await speakDateText(dialogueText, voiceEmotion, lineKey);
             return;
         }
-        const cached = voiceCacheRef.current[dialogueText];
+        const cached = voiceCacheRef.current[speechCacheKey(dialogueText, voiceEmotion)];
         if (cached) {
             // Already have URL (from GAL or previous novel play), just play/pause
             if (!dateAudioRef.current) dateAudioRef.current = new Audio();
@@ -454,10 +572,9 @@ const DateSession: React.FC<DateSessionProps> = ({
             return;
         }
         setNovelVoiceLoading(prev => new Set(prev).add(lineKey));
-        const speech = await translateAndSpeak(dialogueText, voiceEmotion);
+        const speech = await speakDateText(dialogueText, voiceEmotion);
         setNovelVoiceLoading(prev => { const n = new Set(prev); n.delete(lineKey); return n; });
         if (!speech) { addToast('语音合成失败，请稍后重试', 'error'); return; }
-        voiceCacheRef.current[dialogueText] = speech;
         if (!dateAudioRef.current) dateAudioRef.current = new Audio();
         dateAudioRef.current.src = speech.url;
         dateAudioRef.current.onended = () => setNovelPlayingId(null);
@@ -472,14 +589,14 @@ const DateSession: React.FC<DateSessionProps> = ({
             const message = messages[messageIndex];
             if (message.role !== 'assistant') continue;
             const { rest: body } = extractObservation(message.content || '', { lenient: observeEnabled, custom: char.dateObserve?.custom });
-            const lines = body.split('\n');
+            const lines = normalizeDateVoiceLines(body).split('\n');
             for (let lineIndex = lines.length - 1; lineIndex >= 0; lineIndex--) {
                 const parsed = extractVoiceEmotionTag(lines[lineIndex]);
                 if (isDialogueLine(parsed.rest) && extractDialogueText(parsed.rest) === originalText) {
                     return {
                         sourceKey: `${char.id}:${message.id}-${lineIndex}`,
                         originalText,
-                        speechText: extractDialogueText(parsed.rest, preserveAudioTags),
+                        speechText: speechTextForLine(parsed.rest),
                         sourceTimestamp: message.timestamp,
                         voiceEmotion: parsed.voiceEmotion || currentLineEmotionRef.current,
                     };
@@ -489,7 +606,7 @@ const DateSession: React.FC<DateSessionProps> = ({
         return {
             sourceKey: `${char.id}:live:${makeVoiceFavoriteId('date', originalText)}`,
             originalText,
-            speechText: extractDialogueText(galShownText, preserveAudioTags),
+            speechText: speechTextForLine(galShownText),
             sourceTimestamp: Date.now(),
             voiceEmotion: currentLineEmotionRef.current,
         };
@@ -531,10 +648,9 @@ const DateSession: React.FC<DateSessionProps> = ({
                 return;
             }
             const speechText = target.speechText || target.originalText;
-            let speech: DateSpeechResult | undefined = voiceCacheRef.current[speechText];
+            let speech: DateSpeechResult | undefined = voiceCacheRef.current[speechCacheKey(speechText, target.voiceEmotion)];
             if (!speech) {
-                speech = await translateAndSpeak(speechText, target.voiceEmotion) || undefined;
-                if (speech) voiceCacheRef.current[speechText] = speech;
+                speech = await speakDateText(speechText, target.voiceEmotion) || undefined;
             }
             if (!speech) throw new Error('语音合成失败，请稍后重试');
             const blob = await fetchBlobForShare(speech.url, 'audio/mpeg');
@@ -552,7 +668,7 @@ const DateSession: React.FC<DateSessionProps> = ({
             setVoiceFavoriteSaved(true);
             addToast('已收藏见面语音', 'success');
         } catch (error: any) {
-            addToast(error?.message || '收藏失败，请检查浏览器存储空间', 'error');
+            addToast(error?.message || '收藏失败，请检查存储空间', 'error');
         } finally {
             setVoiceFavoriteBusy(false);
         }
@@ -582,17 +698,7 @@ const DateSession: React.FC<DateSessionProps> = ({
 
     const dateEmotionKeys = [...REQUIRED_EMOTIONS_SET, ...(char.customDateSprites || [])];
 
-    const getSpritesForSkin = (skinId?: string): Record<string, string> => {
-        const explicitSkin = skinId && char.dateSkinSets?.find(s => s.id === skinId);
-        if (explicitSkin && Object.keys(explicitSkin.sprites || {}).length > 0) return explicitSkin.sprites;
-        if (char.activeSkinSetId && char.dateSkinSets) {
-            const activeSkin = char.dateSkinSets.find(s => s.id === char.activeSkinSetId);
-            if (activeSkin && Object.keys(activeSkin.sprites || {}).length > 0) return activeSkin.sprites;
-        }
-        return char.sprites || {};
-    };
-
-    const activeSprites = React.useMemo(() => getSpritesForSkin(), [char.activeSkinSetId, char.dateSkinSets, char.sprites]);
+    const activeSprites = React.useMemo(() => dateSpritesForSkin(char), [char.activeSkinSetId, char.dateSkinSets, char.sprites]);
 
     const pickFallbackSprite = (sprites: Record<string, string>) => {
         const key = ['normal', 'default', ...dateEmotionKeys].find(k => sprites[k]);
@@ -605,12 +711,12 @@ const DateSession: React.FC<DateSessionProps> = ({
     // 解析成 objectURL 只能发生在渲染那一刻（交给 TokenImg），否则这里永远查不到键。
     const inferSpriteKey = (src?: string, skinId?: string): string => {
         if (!src) return '';
-        const sprites = getSpritesForSkin(skinId);
+        const sprites = dateSpritesForSkin(char, skinId);
         return Object.entries(sprites).find(([, value]) => value === src)?.[0] || '';
     };
 
     const resolveSpriteByKey = (key?: string, skinId?: string) => {
-        const sprites = getSpritesForSkin(skinId);
+        const sprites = dateSpritesForSkin(char, skinId);
         if (key && sprites[key]) return { key, src: sprites[key] };
         return pickFallbackSprite(sprites);
     };
@@ -621,7 +727,8 @@ const DateSession: React.FC<DateSessionProps> = ({
         const legacyKey = inferSpriteKey(state.currentSprite, state.activeSkinSetId) || inferSpriteKey(state.currentSprite);
         if (legacyKey) return resolveSpriteByKey(legacyKey, state.activeSkinSetId);
         const fallback = resolveSpriteByKey(undefined, state.activeSkinSetId);
-        return { key: fallback.key, src: state.currentSprite || fallback.src };
+        if (!state.currentSprite || state.currentSprite === char.avatar) return fallback;
+        return { key: '', src: state.currentSprite };
     };
 
     const visibleSessionMessages = historyMessages;
@@ -631,11 +738,10 @@ const DateSession: React.FC<DateSessionProps> = ({
         if (initialState) {
             // Resume: 新快照只保存 sprite key，不再复制 base64；旧快照的 bg/currentSprite 仍兼容读取一次。
             const restoredSprite = resolveSpriteFromState(initialState);
-            setBgImage(char.dateBackground || initialState.bgImage || '');
+            setBgImage(char.dateBackground ?? initialState.bgImage ?? '');
             setCurrentSprite(restoredSprite.src);
             setCurrentSpriteKey(restoredSprite.key);
             setCurrentText(initialState.currentText || '');
-            setDisplayedText(initialState.currentText || '');
             setDialogueQueue(Array.isArray(initialState.dialogueQueue) ? initialState.dialogueQueue : []);
             setDialogueBatch(Array.isArray(initialState.dialogueBatch) ? initialState.dialogueBatch : []);
             setIsNovelMode(!!initialState.isNovelMode);
@@ -646,7 +752,7 @@ const DateSession: React.FC<DateSessionProps> = ({
             setCurrentSpriteKey(initialSprite.key);
             
             // Parse Peek Status as opening — 先剥出观测块（开了 OBSERVE 才有）
-            const startText = peekStatus || "Waiting for connection...";
+            const startText = peekStatus || WAITING_TEXT;
             const { observation: peekObs, rest: peekRest } = extractObservation(startText, { lenient: observeEnabled, custom: char.dateObserve?.custom });
             if (hasObservation(peekObs)) setObservation(peekObs);
             const items = parseDialogue(peekRest, 'normal');
@@ -665,61 +771,36 @@ const DateSession: React.FC<DateSessionProps> = ({
         }
     }, []); // Run once on mount
 
-    // Sprite & Config Sync (If user goes to settings and comes back, this helps)
+    // Preserve a resumed scene until the user actually edits its artwork.
+    const previousArtwork = useRef({ sprites: activeSprites, avatar: char.avatar });
+    useEffect(() => {
+        const previous = previousArtwork.current;
+        if (previous.sprites === activeSprites && previous.avatar === char.avatar) return;
+        previousArtwork.current = { sprites: activeSprites, avatar: char.avatar };
+        const next = resolveSpriteByKey(currentSpriteKey);
+        setCurrentSprite(next.src);
+        setCurrentSpriteKey(next.key);
+    }, [activeSprites, char.avatar, currentSpriteKey]);
+
     useEffect(() => {
         if (char.spriteConfig) setSpriteConfig(char.spriteConfig);
-        if (char.dateBackground || !initialState?.bgImage) setBgImage(char.dateBackground || '');
-        if (currentSpriteKey) {
-            const resolved = resolveSpriteByKey(currentSpriteKey);
-            if (resolved.src) setCurrentSprite(resolved.src);
-        }
-    }, [char, currentSpriteKey]);
+        setBgImage(char.dateBackground ?? initialState?.bgImage ?? '');
+    }, [char.spriteConfig, char.dateBackground, initialState?.bgImage]);
 
-    // Novel Mode Scroll
-    const readingPosition = useRef({ first: 0, last: 0, height: 0, top: 0, nearBottom: true, active: false });
-    useLayoutEffect(() => {
-        const element = novelScrollRef.current;
-        const previous = readingPosition.current;
-        if (!isNovelMode || !element) { previous.active = false; return; }
-        const first = visibleSessionMessages[0]?.id || 0;
-        const last = visibleSessionMessages.at(-1)?.id || 0;
-        if (!previous.active || !previous.last) element.scrollTop = element.scrollHeight;
-        else if (first && first < previous.first) element.scrollTop = previous.top + element.scrollHeight - previous.height;
-        else if (previous.nearBottom) element.scrollTop = element.scrollHeight;
-        readingPosition.current = { first, last, height: element.scrollHeight, top: element.scrollTop,
-            nearBottom: element.scrollHeight - element.clientHeight - element.scrollTop < 100, active: true };
-    }, [visibleSessionMessages, isNovelMode, showInputBox]);
-    const onReadingScroll = () => {
-        const element = novelScrollRef.current;
-        if (!element) return;
-        const movingUp = element.scrollTop < readingPosition.current.top;
-        readingPosition.current.top = element.scrollTop;
-        readingPosition.current.height = element.scrollHeight;
-        readingPosition.current.nearBottom = element.scrollHeight - element.clientHeight - element.scrollTop < 100;
-        if (movingUp && element.scrollTop < 80 && !historyLoading && !historyReachedEnd && !historyError)
-            void onLoadMoreHistory?.();
-    };
-
-    // Typewriter effect
-    useEffect(() => {
-        const displayText = preserveAudioTags ? stripTtsMarkupForDisplay(currentText, apiConfig) : currentText;
-        if (!currentText || isNovelMode) {
-            if (isNovelMode) setDisplayedText(displayText);
-            return;
-        }
-        setIsTextAnimating(true);
-        setDisplayedText('');
-        let i = 0;
-        const timer = setInterval(() => {
-            setDisplayedText(displayText.substring(0, i + 1));
-            i++;
-            if (i >= displayText.length) {
-                clearInterval(timer);
-                setIsTextAnimating(false);
-            }
-        }, 20);
-        return () => clearInterval(timer);
-    }, [currentText, isNovelMode, preserveAudioTags]);
+    // 输入面板浮在记录上面，末尾留出它的高度，刚发的那句才看得到；有失败说明时面板更高
+    const readingBottom = inputVisible && turnFailure ? '18rem'
+        : streamingVoice.state && streamingVoice.state.status !== 'done' ? '13rem'
+        : inputVisible ? '11rem' : undefined;
+    // Deferred message layout changes the scroll height after mounting/switching modes.
+    // Follow the end or a visible message, including after those later size changes.
+    const { scrollRef: novelScrollRef, contentRef: novelContentRef, onScroll: onReadingScroll } = useDateReadingScroll({
+        active: isNovelMode,
+        messages: visibleSessionMessages,
+        layoutKey: readingBottom,
+        onLoadOlder: () => {
+            if (!historyLoading && !historyReachedEnd && !historyError) void onLoadMoreHistory?.();
+        },
+    });
 
     // --- Logic ---
 
@@ -757,16 +838,26 @@ const DateSession: React.FC<DateSessionProps> = ({
         return '';
     }, [messages]);
     const dialogueSyncMountRef = useRef(false);
+    // 从挂起恢复：记录是挂载后才异步读回来的，读回来的还是挂起时那条就别重播（会把播放位置
+    // 拉回批次开头）；不一样说明离开期间回复到了，照常接着播。
+    // 回复可能比挂起前那次请求的「落定」先从库里读到，那一刻还在等待态、不播；落定后（resumedTurnSettled）再看一次。
+    const restoredAssistantRef = useRef(initialState ? initialState.lastAssistantContent ?? '' : undefined);
+    const [resumedTurnSettled, setResumedTurnSettled] = useState(!pendingTurn);
     useEffect(() => {
-        if (!dialogueSyncMountRef.current) { dialogueSyncMountRef.current = true; return; }
+        if (restoredAssistantRef.current !== undefined) {
+            if (!lastAssistantContent || lastAssistantContent === restoredAssistantRef.current) return;
+            restoredAssistantRef.current = undefined;
+            dialogueSyncMountRef.current = true;
+        } else if (!dialogueSyncMountRef.current) { dialogueSyncMountRef.current = true; return; }
         if (isTyping || !lastAssistantContent) return;
-        const { rest } = extractObservation(lastAssistantContent, { lenient: observeEnabled, custom: char.dateObserve?.custom });
+        const { observation: obs, rest } = extractObservation(lastAssistantContent, { lenient: observeEnabled, custom: char.dateObserve?.custom });
+        if (restoredTurn && hasObservation(obs)) setObservation(obs);
         const items = parseDialogue(rest, 'normal');
         if (items.length === 0) return;
         setDialogueBatch(items);
         processNextDialogue(items[0], items.slice(1));
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [lastAssistantContent]);
+    }, [lastAssistantContent, resumedTurnSettled]);
 
     const handleScreenClick = (e: React.MouseEvent) => {
         if (voiceFavoriteLongPressTriggered.current) {
@@ -784,8 +875,7 @@ const DateSession: React.FC<DateSessionProps> = ({
 
         // Skip animation
         if (isTextAnimating) {
-            setDisplayedText(preserveAudioTags ? stripTtsMarkupForDisplay(currentText, apiConfig) : currentText);
-            setIsTextAnimating(false);
+            dialogueTextRef.current?.finish();
             return;
         }
 
@@ -804,17 +894,18 @@ const DateSession: React.FC<DateSessionProps> = ({
         }
     };
 
-    const submitTurn = async (kind?: 'continue') => {
+    const submitTurn = async (kind?: 'continue', retrying = false) => {
         if (isTyping) return;
-        const inputText = input.trim();
+        const inputText = retrying ? '' : input.trim(); // 重试发原来那句，输入框里新写的留着
         // 本地失败输入优先，DB 时间线兜底。这样即使父组件刷新尚未落到这一帧，重试键也不会失效。
         const retryText = pendingRetryText || getPendingReplyText(messages);
         if (kind !== 'continue' && !inputText && !retryText) return;
         const text = kind === 'continue' ? MEETING_CONTINUE_DISPLAY_TEXT : (inputText || retryText);
         if (kind !== 'continue' && inputText) {
             setInput('');
-            setShowInputBox(false);
         }
+        setTurnFailure(null);
+        setShowInputBox(false);
         setIsTyping(true);
         setIsShowingOpening(false); // First user interaction - opening phase is over
 
@@ -832,19 +923,35 @@ const DateSession: React.FC<DateSessionProps> = ({
             setPendingRetryText('');
         } catch (e: any) {
             // onSendMessage 内部含 API 调用 + 回复后处理, 抛错不一定是网络。用中性文案, 不误导成"连接中断"。
-            setPendingRetryText(text);
-            setCurrentText(`(出错了: ${e?.message || '未知错误'})`);
+            // 主动停止时原话已经在记录里，编辑原话后「重试」应以最新内容为准。
+            const stopped = e instanceof MeetingStoppedError;
+            setPendingRetryText(stopped ? '' : text);
+            showTurnFailure(e);
             setShowInputBox(true);
         } finally {
             setIsTyping(false);
         }
     };
 
-    const handleSend = () => { void submitTurn(); };
-    const handleContinue = () => { void submitTurn('continue'); };
+    const handleSend = () => {
+        const hasRetry = !!(pendingRetryText || getPendingReplyText(messages));
+        void submitTurn(!input.trim() && !hasRetry ? 'continue' : undefined);
+    };
 
     const handleRerollClick = async () => {
         if (isTyping) return;
+        const ok = await requestConfirm({
+            title: '重新生成上一条回复？',
+            message: '将替换当前最后一条回复并重新生成，本次会重新发起一次 API 请求。',
+            confirmText: '重新生成',
+            variant: 'warning',
+        });
+        if (ok) await rerollLast();
+    };
+
+    const rerollLast = async () => {
+        if (isTyping) return;
+        setTurnFailure(null);
         setIsTyping(true);
         try {
             const aiContent = await onReroll();
@@ -855,15 +962,39 @@ const DateSession: React.FC<DateSessionProps> = ({
             setDialogueQueue(items);
             if (items.length > 0) processNextDialogue(items[0], items.slice(1));
         } catch(e: any) {
-            // 父级 handleReroll 只抛不提示；这里不给反馈的话，点了「重新生成」
-            // 没动静用户会以为没点上（旧版更糟：消息已被删还毫无提示）
-            addToast(`重新生成失败: ${e?.message || '未知错误'}`, 'error');
+            showTurnFailure(e, true);
         } finally {
             setIsTyping(false);
         }
     };
 
-    // Messages are persisted per turn; leaving ends this encounter. No resume snapshot.
+    // 挂起：父组件卸载时从 snapshotRef 取走这一份，回来时作为 initialState 交回。
+    if (snapshotRef) snapshotRef.current = {
+        dialogueQueue, dialogueBatch, currentText, currentSpriteKey,
+        activeSkinSetId: char.activeSkinSetId, isNovelMode, timestamp: Date.now(), peekStatus,
+        ...(observation ? { observation } : {}),
+        lastAssistantContent, showingOpening: isShowingOpening, draftInput: input,
+    };
+
+    // 挂起前发出去的那次回复还在路上：等它落定再放开输入（父组件会刷新记录，新回复由上面的同步接着播）。
+    // 画面开着时才接上的（失败之后回复又到了）走同一条路：先撤掉失败原因，以眼前这条为准，读到不一样的才播。
+    const mountedTurnRef = useRef(pendingTurn);
+    useEffect(() => {
+        if (!pendingTurn) return;
+        if (pendingTurn !== mountedTurnRef.current) {
+            restoredAssistantRef.current = lastAssistantContent;
+            setTurnFailure(null);
+            setIsTyping(true);
+            setResumedTurnSettled(false);
+        }
+        let alive = true;
+        pendingTurn.finally(() => {
+            if (!alive) return;
+            setIsTyping(false);
+            setResumedTurnSettled(true);
+        }).catch(error => { if (alive) showTurnFailure(error, restoredTurn === 'reroll'); });
+        return () => { alive = false; };
+    }, [pendingTurn]);
 
     // Message Touch Logic (Robust version for scrollable lists)
     const handleMsgTouchStart = (e: React.TouchEvent | React.MouseEvent, msg: Message) => {
@@ -925,38 +1056,44 @@ const DateSession: React.FC<DateSessionProps> = ({
 
     const handleBatchDelete = async () => {
         if (selectedMsgIds.size === 0) return;
+        const ok = await requestConfirm({
+            title: `删除选中的 ${selectedMsgIds.size} 条记录？`,
+            message: '删除后无法恢复。',
+            confirmText: '确认删除',
+            variant: 'danger',
+        });
+        if (!ok) return;
         await onDeleteMessages(Array.from(selectedMsgIds));
         exitBatchMode();
     };
 
     // Determine if we can reroll (last message is assistant)
     const canReroll = messages.length > 0 && messages[messages.length - 1].role === 'assistant';
+    /** 输入框空着、上一句还没得到回复：发送键显示为「重试」 */
+    const canRetry = !input.trim() && !isTyping && !!(pendingRetryText || getPendingReplyText(messages));
+    const showInputGuide = !inputGuideSeen && !inputVisible && !showMenu && !showSettings && !offerChoices && !isTyping;
+
+    // 立绘表一张都没有时，pickFallbackSprite 回落到头像且不带情绪键
+    // 立绘加载失败时走同一条回落；换表情或重新进入见面会重新加载
+    const spriteIsAvatarFallback = !!currentSprite && !currentSpriteKey && currentSprite === char.avatar;
+    const avatarOnly = char.dateAvatarOnly === true;
+    const showAvatar = avatarOnly || ((spriteIsAvatarFallback || spriteFailed) && !bgImage);
 
     return (
-        <div className={`h-full w-full relative bg-black overflow-hidden font-sans select-none ${decoratedReading ? 'meeting-reading' : ''}`} data-reading-preset={readingStyle.id} onPointerDownCapture={() => { if (voiceEnabled && apiConfig.ttsProvider === 'elevenlabs') streamingVoice.prime(); }} onClick={handleScreenClick}><style>{MEETING_READING_CSS}</style>
-            <div className="absolute inset-x-0 bottom-28 z-[105] pointer-events-auto">
+        <div className={`h-full w-full relative bg-black overflow-hidden font-sans select-none ${decoratedReading ? 'meeting-reading' : ''}`} data-reading-preset={readingStyle.id} data-statusbar-tone={(isNovelMode && lightReading) || showSettings ? undefined : 'light'} onPointerDownCapture={() => { if (voiceEnabled && apiConfig.ttsProvider === 'elevenlabs') streamingVoice.prime(); }} onClick={handleScreenClick}><style>{readingCss}</style>
+            <div className="sully-side-inset absolute inset-x-0 bottom-28 z-[105] pointer-events-auto">
                 <StreamingVoiceBar state={streamingVoice.state} onStop={stopDateStream} />
             </div>
             
             {/* Background Layer */}
             <div 
-                className={`absolute inset-0 bg-cover bg-center transition-all duration-1000 ${isNovelMode ? 'blur-xl opacity-30' : 'opacity-80'}`} 
-                style={{ backgroundImage: bgImageUrl ? `url(${bgImageUrl})` : 'none' }}
+                className={`absolute inset-0 bg-cover bg-center transition-opacity duration-300 motion-reduce:transition-none ${isNovelMode ? 'opacity-30' : 'opacity-80'}`}
+                style={{ backgroundImage: bgImageUrl ? `url(${JSON.stringify(bgImageUrl)})` : 'none' }}
             ></div>
 
-            {/* Menu Layer — 继续按钮单独在左；菜单 / 输入上下叠在最右列。
-                这样第二行的输入按钮贴右，不会压住阅读模式批量操作栏的中间区域。 */}
-            <div className="absolute top-0 right-0 p-4 pt-12 z-[100] flex flex-col items-end gap-2 pointer-events-auto">
+            {/* 菜单 / 输入上下叠在最右列，不压住阅读模式批量操作栏。 */}
+            <div className="absolute top-0 right-0 p-4 pt-12 pr-[max(1rem,var(--safe-right,0px))] z-[100] flex flex-col items-end gap-2 pointer-events-auto short:max-h-full short:flex-row-reverse short:items-start short:pb-[max(0.5rem,var(--safe-bottom,0px))]">
                 <div className="flex items-start gap-3">
-                    <button
-                        onClick={(e) => { e.stopPropagation(); setShowMenu(false); setShowVoiceLangPicker(false); handleContinue(); }}
-                        disabled={isTyping}
-                        className="w-10 h-10 shrink-0 rounded-full flex items-center justify-center border bg-black/30 backdrop-blur-md border-white/20 text-white shadow-lg active:scale-95 transition-all hover:bg-white/20 disabled:opacity-40"
-                        title={`本轮不主动行动，让${char.name}继续陪伴并推进见面`}
-                        aria-label="继续当前见面"
-                    >
-                        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" className="w-3.5 h-3.5"><path fillRule="evenodd" d="M4.5 5.653c0-1.427 1.529-2.33 2.779-1.643l11.54 6.347c1.295.712 1.295 2.573 0 3.286L7.28 19.99c-1.25.687-2.779-.217-2.779-1.643V5.653Z" clipRule="evenodd" /></svg>
-                    </button>
                     <div className="flex flex-col gap-2">
                         <button aria-label={showMenu ? '收起见面菜单' : '打开见面菜单'} onClick={(e) => { e.stopPropagation(); setShowMenu(prev => !prev); setShowVoiceLangPicker(false); }} className={`w-10 h-10 rounded-full flex items-center justify-center border transition-all shadow-lg active:scale-95 ${showMenu ? 'bg-white text-black border-white' : 'bg-black/30 backdrop-blur-md border-white/20 text-white hover:bg-white/20'}`}>
                             {showMenu ? (
@@ -965,19 +1102,24 @@ const DateSession: React.FC<DateSessionProps> = ({
                                 <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-5 h-5"><path strokeLinecap="round" strokeLinejoin="round" d="M6.75 12a.75.75 0 1 1-1.5 0 .75.75 0 0 1 1.5 0ZM12.75 12a.75.75 0 1 1-1.5 0 .75.75 0 0 1 1.5 0ZM18.75 12a.75.75 0 1 1-1.5 0 .75.75 0 0 1 1.5 0Z" /></svg>
                             )}
                         </button>
+                        <div className="relative">
+                        {showInputGuide && <span id={inputGuideId} role="status" className="date-input-hint">点击此处展开输入框</span>}
                         <button
-                            onClick={(e) => { e.stopPropagation(); setShowInputBox(!showInputBox); setShowMenu(false); setShowVoiceLangPicker(false); }}
-                            className={`w-10 h-10 rounded-full flex items-center justify-center border transition-all shadow-lg active:scale-95 ${showInputBox ? 'bg-primary border-primary text-white' : 'bg-black/30 backdrop-blur-md border-white/20 text-white hover:bg-white/20'}`}
-                            title={showInputBox ? '收起输入框' : '展示输入框'}
-                            aria-label={showInputBox ? '收起输入框' : '展示输入框'}
+                            disabled={isTyping}
+                            onClick={(e) => { e.stopPropagation(); if (inputVisible) { setShowInputBox(false); setChoicesOpen(false); } else setShowInputBox(true); setShowMenu(false); setShowVoiceLangPicker(false); }}
+                            className={`w-10 h-10 rounded-full flex items-center justify-center border transition-all shadow-lg active:scale-95 ${showInputGuide ? 'date-input-discovery' : ''} ${inputVisible ? 'bg-primary-fill border-primary-fill text-on-primary' : 'bg-black/30 backdrop-blur-md border-white/20 text-white hover:bg-white/20'}`}
+                            aria-describedby={showInputGuide ? inputGuideId : undefined}
+                            title={inputVisible ? '收起输入框' : '展示输入框'}
+                            aria-label={inputVisible ? '收起输入框' : '展示输入框'}
                         >
                             <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-5 h-5"><path strokeLinecap="round" strokeLinejoin="round" d="M7.5 8.25h9m-9 3H12m-9.75 1.51c0 1.6 1.123 2.994 2.707 3.227 1.129.166 2.27.293 3.423.379.35.026.67.21.865.501L12 21l2.755-4.133a1.14 1.14 0 0 1 .865-.501 48.172 48.172 0 0 0 3.423-.379c1.584-.233 2.707-1.626 2.707-3.228V6.741c0-1.602-1.123-2.995-2.707-3.228A48.394 48.394 0 0 0 12 3c-2.392 0-4.744.175-7.043.513C3.373 3.746 2.25 5.14 2.25 6.741v6.018Z" /></svg>
                         </button>
+                        </div>
                     </div>
                 </div>
 
                 {showMenu && (
-                    <div className="flex flex-col items-end gap-1.5 animate-fade-in" onClick={(e) => e.stopPropagation()}>
+                    <div className="flex flex-col items-end gap-1.5 animate-fade-in short:self-stretch short:overflow-y-auto short:overscroll-contain no-scrollbar short:[&>*]:shrink-0" onClick={(e) => e.stopPropagation()}>
                         {!isTyping && canReroll && (
                             <button onClick={() => { setShowMenu(false); setShowVoiceLangPicker(false); handleRerollClick(); }} className="h-9 px-3.5 rounded-full flex items-center gap-2 text-xs font-bold border shadow-lg active:scale-95 transition-all bg-black/40 backdrop-blur-md border-white/15 text-white hover:bg-white/20">
                                 <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-4 h-4"><path strokeLinecap="round" strokeLinejoin="round" d="M16.023 9.348h4.992v-.001M2.985 19.644v-4.992m0 0h4.992m-4.993 0 3.181 3.183a8.25 8.25 0 0 0 13.803-3.7M4.031 9.865a8.25 8.25 0 0 1 13.803-3.7l3.181 3.182m0-4.991v4.99" /></svg>
@@ -1004,15 +1146,16 @@ const DateSession: React.FC<DateSessionProps> = ({
                             语音{voiceEnabled ? (voiceLang ? ` · ${voiceLanguageLabel(voiceLang)}` : ' · 开') : ' · 关'}
                         </button>
                         {voiceEnabled && showVoiceLangPicker && (
-                            <div className="flex flex-wrap justify-end gap-1 max-w-[200px] animate-fade-in">
+                            <div className="flex flex-wrap justify-end gap-2 max-w-[240px] short:pr-1 animate-fade-in">
+                                <p className="w-full rounded-xl bg-black/50 px-3 py-2 text-xs leading-relaxed text-white/90">语种用于新回复；旧台词没有对应译文时朗读原文。已生成的语音可直接重播。</p>
                                 {VOICE_LANGUAGE_OPTIONS.map(opt => (
                                     <button key={opt.value} onClick={() => { updateCharacter(char.id, { dateVoiceLang: opt.value }); trackEvent('设置见面语音语种', { 语种: voiceLanguageAnalyticsValue(opt.value) }); setShowVoiceLangPicker(false); }}
-                                        className={`h-7 px-2.5 rounded-full text-[10px] font-bold transition-all active:scale-95 whitespace-nowrap ${voiceLang === opt.value ? 'bg-white/30 text-white shadow-md' : 'bg-black/30 backdrop-blur-md text-white/60 border border-white/10'}`}>
+                                        className={`relative before:absolute before:content-[''] h-7 px-2.5 rounded-full text-xs font-bold transition-all active:scale-95 whitespace-nowrap ${voiceLang === opt.value ? 'before:-inset-1 bg-white/30 text-white shadow-md' : 'before:-inset-[5px] bg-black/50 backdrop-blur-md text-white/90 border border-white/10'}`}>
                                         {opt.label}
                                     </button>
                                 ))}
                                 <button onClick={() => { updateCharacter(char.id, { dateVoiceEnabled: false }); setShowVoiceLangPicker(false); addToast('语音已关闭', 'info'); }}
-                                    className="h-7 px-2.5 rounded-full text-[10px] font-bold transition-all active:scale-95 whitespace-nowrap bg-red-500/50 text-white border border-red-300/40 shadow-md">
+                                    className="relative before:absolute before:-inset-[5px] before:content-[''] h-7 px-2.5 rounded-full text-xs font-bold transition-all active:scale-95 whitespace-nowrap bg-red-500/50 text-white border border-red-300/40 shadow-md">
                                     关闭语音
                                 </button>
                             </div>
@@ -1061,7 +1204,7 @@ const DateSession: React.FC<DateSessionProps> = ({
 
             {/* 观测协议 OBSERVE — 立绘模式悬浮 HUD（左上角，独立查看可放大） */}
             {observeEnabled && !isNovelMode && hasObservation(observation) && (
-                <div className="absolute top-0 left-0 p-4 pt-12 z-[90] pointer-events-none">
+                <div className="absolute top-0 left-0 p-4 pt-12 pl-[max(1rem,var(--safe-left,0px))] z-[90] pointer-events-none short-kb:hidden">
                     <div className="pointer-events-auto">
                         <ObserveHUD observation={observation!} variant="hud" charName={char.name} config={char.dateObserve} />
                     </div>
@@ -1070,15 +1213,15 @@ const DateSession: React.FC<DateSessionProps> = ({
 
             {/* Novel Mode View */}
             {isNovelMode && (
-                <div ref={novelScrollRef} onScroll={onReadingScroll} style={{ overflowAnchor: 'none', paddingBottom: streamingVoice.state && streamingVoice.state.status !== 'done' ? '13rem' : undefined }} className={`meeting-reading-page absolute inset-0 z-20 overflow-y-auto no-scrollbar pt-24 pb-32 px-8 mask-image-gradient overscroll-contain ${lightReading ? 'bg-[#faf8f5]' : 'bg-black/90 backdrop-blur-sm'}`} onClick={(e) => { e.stopPropagation(); if (showMenu) { setShowMenu(false); setShowVoiceLangPicker(false); return; } setShowInputBox(true); }}>
-                    <div className="min-h-full flex flex-col justify-end">
+                <div ref={novelScrollRef} onScroll={onReadingScroll} style={{ overflowAnchor: 'none', paddingBottom: readingBottom }} className={`meeting-reading-page absolute inset-0 z-20 overflow-y-auto no-scrollbar pt-24 pb-32 pl-[max(2rem,var(--safe-left,0px))] pr-[max(2rem,var(--safe-right,0px))] mask-image-gradient overscroll-contain ${lightReading ? 'bg-[#faf8f5]' : 'bg-black/90 backdrop-blur-sm'}`} onClick={(e) => { e.stopPropagation(); if (showMenu) { setShowMenu(false); setShowVoiceLangPicker(false); return; } setShowInputBox(true); }}>
+                    <div ref={novelContentRef} className="min-h-full flex flex-col justify-end">
                         {voiceEnabled && apiConfig.ttsProvider === 'elevenlabs' && <button className="self-center mb-4 rounded-full border border-emerald-300/40 bg-white/90 px-4 py-2 text-xs text-emerald-800" onClick={event => {
                             event.stopPropagation(); stopDateStream();
                             const chosen = messages.filter(message => message.role === 'assistant' && (!isBatchSelectMode || selectedMsgIds.has(message.id)));
                             const source = isBatchSelectMode ? chosen : chosen.slice(-1);
                             const script = source.map(message => extractObservation(message.content || '', { lenient: observeEnabled, custom: char.dateObserve?.custom }).rest)
-                                .map(body => body.replace(/^\s*\[[a-z_]+\]\s*/gim, '').replace(/\[v:[^\]]+\]/g, '')).join('\n\n');
-                            if (script.trim()) void translateAndSpeak(script, undefined, 'reading').then(speech => { if (speech) voiceCacheRef.current[script] = speech; });
+                                .map(body => buildDateReadingScript(body, voiceLang, preserveAudioTags)).join('\n\n');
+                            if (script.trim()) void speakDateText(script, undefined, 'reading');
                             else addToast('请先选择有正文的角色消息', 'info');
                         }}>{isBatchSelectMode ? '连续朗读所选内容' : '朗读最新一段'}</button>}
                         <div className="max-w-2xl mx-auto animate-fade-in space-y-6">
@@ -1103,7 +1246,7 @@ const DateSession: React.FC<DateSessionProps> = ({
                                 return (
                                     <>
                                         {observeEnabled && hasObservation(peekObs) && (
-                                            <div className="max-w-md mx-auto mb-6"><ReadingObservation reading={decoratedReading} observation={peekObs} variant="card" charName={char.name} config={char.dateObserve} /></div>
+                                            <div className="max-w-md mx-auto mb-6"><ReadingObservation reading={decoratedReading} lightSurface={!!lightReading} observation={peekObs} variant="card" charName={char.name} config={char.dateObserve} /></div>
                                         )}
                                         <div className={`meeting-prose italic text-center text-sm mb-8 px-4 ${lightReading ? 'text-stone-400' : 'text-slate-200/50'}`}>
                                             {cleanTextForDisplay(peekBody).split('\n').map((line, idx) => line.trim() && <p key={idx} className="whitespace-pre-wrap leading-relaxed tracking-wide my-2">{line}</p>)}
@@ -1120,7 +1263,7 @@ const DateSession: React.FC<DateSessionProps> = ({
                                     </button>
                                 </div>
                             )}
-                            {visibleSessionMessages.map((msg) => (
+                            {readingMessages.map(({ msg, userText, msgObs, readingLines }) => (
                                 <div
                                     key={msg.id}
                                     data-date-message-id={msg.id}
@@ -1141,19 +1284,16 @@ const DateSession: React.FC<DateSessionProps> = ({
                                     onContextMenu={(e) => { e.preventDefault(); if (!isBatchSelectMode) { setSelectedMessage(msg); setModalType('options'); } }}
                                 >
                                     {isBatchSelectMode && (
-                                        <div className={`absolute left-0 top-1/2 -translate-y-1/2 w-5 h-5 rounded-full border-2 flex items-center justify-center ${selectedMsgIds.has(msg.id) ? 'bg-primary border-primary' : 'bg-white border-stone-300'}`}>
-                                            {selectedMsgIds.has(msg.id) && <span className="text-white text-[10px]">✓</span>}
+                                        <div className={`absolute left-0 top-1/2 -translate-y-1/2 w-5 h-5 rounded-full border-2 flex items-center justify-center ${selectedMsgIds.has(msg.id) ? 'bg-primary-fill border-primary-fill' : 'bg-white border-stone-300'}`}>
+                                            {selectedMsgIds.has(msg.id) && <span className="text-on-primary text-[10px]">✓</span>}
                                         </div>
                                     )}
                                     {msg.role === 'user' ? (() => {
-                                        const sarSurface = getSARSurface(msg);
-                                        const sarRevealed = sarTruthMessageIds.has(msg.id);
-                                        const shown = sarSurface && !sarRevealed ? sarSurface : msg.content;
                                         return (
                                         <div className="flex min-w-0 items-start justify-end gap-3">
                                             <p
                                                 className={`meeting-prose min-w-0 flex-1 whitespace-pre-wrap font-serif text-[16px] text-right leading-loose tracking-wide italic pr-4 ${lightReading ? 'text-stone-400 border-r-2 border-stone-300/50' : 'text-slate-400 border-r-2 border-slate-600/50'}`}
-                                            >{cleanTextForDisplay(shown)} <span className="meeting-user-label text-[10px] uppercase font-sans not-italic ml-2 opacity-50">{userProfile.name}</span></p>
+                                            >{userText} <span className="meeting-user-label text-[10px] uppercase font-sans not-italic ml-2 opacity-50">{userProfile.name}</span></p>
                                             {!decoratedReading && char.dateReadingShowAvatars && (
                                                 <ReadingAvatar
                                                     src={userProfile.perCharAvatars?.[char.id] || userProfile.avatar}
@@ -1164,10 +1304,6 @@ const DateSession: React.FC<DateSessionProps> = ({
                                         </div>
                                         ); })() : (() => {
                                         // 观测协议：从这条回复里剥出观测块，正文上方渲染独立卡片，正文本身不显示块文本
-                                        const sarSurface = getSARSurface(msg);
-                                        const sarRevealed = sarTruthMessageIds.has(msg.id);
-                                        const shown = sarSurface && !sarRevealed ? sarSurface : msg.content;
-                                        const { observation: msgObs, rest: msgBody } = extractObservation(shown || '', { lenient: observeEnabled, custom: char.dateObserve?.custom });
                                         return (
                                         <div className="flex min-w-0 items-start gap-3">
                                             {!decoratedReading && char.dateReadingShowAvatars && (
@@ -1175,27 +1311,15 @@ const DateSession: React.FC<DateSessionProps> = ({
                                             )}
                                             <div className="min-w-0 flex-1">
                                                 {observeEnabled && hasObservation(msgObs) && (
-                                                    <ReadingObservation reading={decoratedReading} observation={msgObs} variant="card" charName={char.name} config={char.dateObserve} />
+                                                    <ReadingObservation reading={decoratedReading} lightSurface={!!lightReading} observation={msgObs} variant="card" charName={char.name} config={char.dateObserve} />
                                                 )}
-                                                {(msgBody || '').split('\n').map((line, idx) => {
-                                                const cleanLine = cleanTextForDisplay(line);
+                                                {readingLines.map(({ cleanLine, lineIsDialogue, joinsNarration, lineKey, parsedVoiceLine, dialogueText, voiceTarget }, idx) => {
                                                 if (!cleanLine) return null;
-                                                const lineIsDialogue = isDialogueLine(line);
-                                                const lineKey = `${msg.id}-${idx}`;
                                                 const isOpeningMsg = msg.metadata?.isOpening === true;
-                                                const parsedVoiceLine = extractVoiceEmotionTag(line);
-                                                const dialogueText = extractDialogueText(parsedVoiceLine.rest, preserveAudioTags);
-                                                const voiceTarget: DateVoiceFavoriteTarget = {
-                                                    sourceKey: `${char.id}:${lineKey}`,
-                                                    originalText: extractDialogueText(parsedVoiceLine.rest),
-                                                    speechText: dialogueText,
-                                                    sourceTimestamp: msg.timestamp,
-                                                    voiceEmotion: parsedVoiceLine.voiceEmotion,
-                                                };
                                                 return (
                                                     <div
                                                         key={idx}
-                                                        className="flex items-start gap-1 mb-4 last:mb-0"
+                                                        className={`flex items-start gap-1 ${joinsNarration ? 'mb-1' : 'mb-4'} last:mb-0`}
                                                         onClick={(e) => {
                                                             if (!voiceFavoriteLongPressTriggered.current) return;
                                                             e.stopPropagation();
@@ -1223,7 +1347,7 @@ const DateSession: React.FC<DateSessionProps> = ({
                                                                 onTouchEnd={endDateVoiceLongPress}
                                                                 onContextMenu={(e) => { e.preventDefault(); e.stopPropagation(); void openDateVoiceFavorite(voiceTarget); }}
                                                                 title="播放；长按可收藏"
-                                                                className={`shrink-0 mt-2 w-7 h-7 rounded-full flex items-center justify-center transition-all active:scale-90 select-none ${
+                                                                className={`relative before:absolute before:-inset-1.5 before:content-[''] shrink-0 mt-2 w-7 h-7 rounded-full flex items-center justify-center transition-all active:scale-90 select-none ${
                                                                     novelPlayingId === lineKey
                                                                         ? (lightReading ? 'bg-emerald-100 text-emerald-600' : 'bg-emerald-500/20 text-emerald-300')
                                                                         : (lightReading ? 'bg-stone-100 text-stone-400 hover:bg-stone-200' : 'bg-white/5 text-white/40 hover:bg-white/10')
@@ -1256,6 +1380,10 @@ const DateSession: React.FC<DateSessionProps> = ({
                                     )}
                                 </div>
                             ))}
+                            {choicesReady && !offerChoices && !inputVisible && !isBatchSelectMode && (
+                                <button type="button" className={`min-h-11 px-4 rounded-full border text-sm ${lightReading ? 'border-stone-300 text-stone-700' : 'border-white/30 text-white'}`}
+                                    onClick={event => { event.stopPropagation(); setChoicesOpen(true); }}>查看行动建议</button>
+                            )}
                         </div>
                     </div>
                 </div>
@@ -1265,12 +1393,17 @@ const DateSession: React.FC<DateSessionProps> = ({
             {!isNovelMode && (
                 <>
                     <div className="absolute inset-x-0 bottom-0 h-[90%] flex items-end justify-center pointer-events-none z-10 overflow-hidden">
-                        {currentSprite && <TokenImg value={currentSprite} className="max-h-full max-w-full object-contain drop-shadow-[0_10px_20px_rgba(0,0,0,0.5)] transition-all duration-300 origin-bottom" style={{ filter: showInputBox ? 'brightness(1)' : (isTextAnimating ? 'brightness(1.05)' : 'brightness(1)'), transform: `translate(${spriteConfig.x}%, ${spriteConfig.y}%) scale(${isTextAnimating ? spriteConfig.scale * 1.02 : spriteConfig.scale})` }} />}
+                        {/* 没有立绘时回落到的是方形头像，按立绘铺满半屏会变成一张巨大的头像图；改成对话框上方的圆形头像 */}
+                        {showAvatar && char.avatar && (
+                            <TokenImg value={char.avatar} hideOnError alt="" className="mb-64 w-36 h-36 short:mb-48 short:h-[calc(100%-13rem)] short:max-h-36 short:w-auto short:aspect-square short-kb:hidden rounded-full object-cover ring-4 ring-white/20 shadow-[0_10px_30px_rgba(0,0,0,0.5)]"
+                                style={{ transform: `translate(${spriteConfig.x}%, ${spriteConfig.y}%) scale(${spriteConfig.scale})` }} />
+                        )}
+                        {!avatarOnly && !spriteIsAvatarFallback && currentSprite && <TokenImg value={currentSprite} hideOnError onError={() => setSpriteFailed(true)} alt="" className="max-h-full max-w-full object-contain drop-shadow-[0_10px_20px_rgba(0,0,0,0.5)] transition-all duration-300 origin-bottom" style={{ filter: showInputBox ? 'brightness(1)' : (isTextAnimating ? 'brightness(1.05)' : 'brightness(1)'), transform: `translate(${spriteConfig.x}%, ${spriteConfig.y}%) scale(${isTextAnimating ? spriteConfig.scale * 1.02 : spriteConfig.scale})` }} />}
                     </div>
                     {!isTyping && (
                         <div className="absolute inset-x-0 bottom-8 z-30 flex justify-center">
                             <div
-                                className="w-[90%] max-w-lg bg-black/60 backdrop-blur-xl rounded-2xl border border-white/10 p-6 min-h-[140px] shadow-2xl animate-slide-up hover:bg-black/70 cursor-pointer"
+                                className="date-dialogue-surface p-6 min-h-[140px] animate-slide-up hover:bg-black/70 cursor-pointer"
                                 onTouchStart={voiceEnabled && !isTextAnimating && !isShowingOpening && isDialogueLine(galShownText) ? (e) => startDateVoiceLongPress(e, resolveCurrentDateVoiceTarget()) : undefined}
                                 onTouchMove={voiceEnabled && !isTextAnimating && !isShowingOpening && isDialogueLine(galShownText) ? endDateVoiceLongPress : undefined}
                                 onTouchEnd={voiceEnabled && !isTextAnimating && !isShowingOpening && isDialogueLine(galShownText) ? endDateVoiceLongPress : undefined}
@@ -1291,7 +1424,7 @@ const DateSession: React.FC<DateSessionProps> = ({
                                             onTouchEnd={endDateVoiceLongPress}
                                             onContextMenu={(e) => { e.preventDefault(); e.stopPropagation(); void openDateVoiceFavorite(resolveCurrentDateVoiceTarget()); }}
                                             title="播放；长按可收藏"
-                                            className={`w-6 h-6 rounded-full flex items-center justify-center transition-all active:scale-90 ${dateVoicePlaying ? 'bg-white/30 text-white/90' : 'bg-white/10 text-white/40 hover:bg-white/20'}`}
+                                            className={`relative before:absolute before:-inset-2 before:content-[''] w-6 h-6 rounded-full flex items-center justify-center transition-all active:scale-90 ${dateVoicePlaying ? 'bg-white/30 text-white/90' : 'bg-white/10 text-white/40 hover:bg-white/20'}`}
                                         >
                                             {galVoiceLoading ? (
                                                 <svg className="animate-spin h-3 w-3" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24"><circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle><path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"></path></svg>
@@ -1309,44 +1442,69 @@ const DateSession: React.FC<DateSessionProps> = ({
                                             onToggle={() => setSarVisualTruth(value => !value)} />
                                     </div>
                                 )}
-                                <p className="text-white/90 text-[16px] leading-relaxed font-light tracking-wide drop-shadow-md mt-2 whitespace-pre-wrap" data-sar-gal-text>
-                                    {galShownText === currentText ? displayedText : (preserveAudioTags ? stripTtsMarkupForDisplay(galShownText, apiConfig) : galShownText)}
-                                    {isTextAnimating && galShownText === currentText && <span className="inline-block w-2 h-4 bg-white/70 ml-1 animate-pulse align-middle"></span>}
-                                </p>
+                                <DateDialogueText ref={dialogueTextRef} text={displayTextForLine(currentText)} overrideText={galShownText === currentText ? undefined : displayTextForLine(galShownText)} onAnimatingChange={setIsTextAnimating} />
                                 {!isTextAnimating && dialogueQueue.length > 0 && <div className="absolute bottom-3 right-4 animate-bounce opacity-70"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" className="w-5 h-5 text-white"><path fillRule="evenodd" d="M12.53 16.28a.75.75 0 0 1-1.06 0l-7.5-7.5a.75.75 0 0 1 1.06-1.06L12 14.69l6.97-6.97a.75.75 0 1 1 1.06 1.06l-7.5 7.5Z" clipRule="evenodd" /></svg></div>}
-                                {!isTextAnimating && dialogueQueue.length === 0 && dialogueBatch.length > 0 && <div className="absolute bottom-3 right-4 opacity-50 text-[10px] text-white flex items-center gap-1 animate-pulse"><svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={2} stroke="currentColor" className="w-3 h-3"><path strokeLinecap="round" strokeLinejoin="round" d="M16.023 9.348h4.992v-.001M2.985 19.644v-4.992m0 0h4.992m-4.993 0 3.181 3.183a8.25 8.25 0 0 0 13.803-3.7M4.031 9.865a8.25 8.25 0 0 1 13.803-3.7l3.181 3.182m0-4.991v4.99" /></svg>Loop</div>}
+                                {!isTextAnimating && dialogueQueue.length === 0 && dialogueBatch.length > 0 && <div className="absolute bottom-3 right-4 opacity-80 text-xs text-white flex items-center gap-1 animate-pulse"><svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={2} stroke="currentColor" className="w-3 h-3"><path strokeLinecap="round" strokeLinejoin="round" d="M16.023 9.348h4.992v-.001M2.985 19.644v-4.992m0 0h4.992m-4.993 0 3.181 3.183a8.25 8.25 0 0 0 13.803-3.7M4.031 9.865a8.25 8.25 0 0 1 13.803-3.7l3.181 3.182m0-4.991v4.99" /></svg>重播</div>}
                             </div>
                         </div>
                     )}
                 </>
             )}
 
+            {offerChoices && !showSettings && !showMenu && <DateActionOverlay choices={actionChoices} light={lightReading} onSelect={chooseAction} onClose={() => setChoicesOpen(false)} />}
+
             {/* Input Layer */}
-            <div className={`absolute inset-x-0 bottom-0 z-40 flex justify-center pointer-events-none transition-all duration-300 ${isTyping || showInputBox ? 'opacity-100' : 'opacity-0'}`}>
-                {isTyping && (
-                    <div className="absolute bottom-1/2 left-1/2 -translate-x-1/2 z-50 flex flex-col items-center gap-2 pointer-events-auto">
-                        <div className="bg-black/80 backdrop-blur-md px-6 py-3 rounded-full border border-white/20 shadow-2xl animate-pulse flex items-center gap-3">
-                             <div className="flex gap-1.5"><div className="w-2 h-2 bg-white rounded-full animate-bounce"></div><div className="w-2 h-2 bg-white rounded-full animate-bounce delay-75"></div><div className="w-2 h-2 bg-white rounded-full animate-bounce delay-150"></div></div>
-                             <span className="text-xs text-white font-bold tracking-widest uppercase">Typing...</span>
-                        </div>
-                    </div>
+            <div className={`absolute flex justify-center ${expandedInput && inputVisible ? 'inset-0 z-[120] items-center bg-black/40 pointer-events-auto' : 'inset-x-0 bottom-0 z-40 pointer-events-none'} transition-opacity duration-150 ${isTyping || inputVisible ? 'opacity-100' : 'opacity-0'}`}
+                onClick={expandedInput ? (e) => { e.stopPropagation(); setExpandedInput(false); inputFieldRef.current?.focus({ preventScroll: true }); } : undefined}>
+                {isTyping && <span role="status" className="sr-only">{retryNotice}</span>}
+                {isTyping && onStopGeneration && (
+                    <button type="button" aria-label="停止生成" onClick={event => {
+                        event.stopPropagation();
+                        if (onStopGeneration()) {
+                            setShowInputBox(true);
+                            addToast('已停止生成', 'info');
+                        }
+                    }} className="absolute bottom-4 mb-[env(safe-area-inset-bottom)] z-50 pointer-events-auto flex items-center gap-3 rounded-full bg-black/80 backdrop-blur-md border border-white/20 shadow-2xl px-5 h-11 text-white text-xs font-bold whitespace-nowrap active:scale-95">
+                        {retryNotice ? <span aria-hidden="true">{retryNotice}</span> : <span className="flex gap-1 motion-safe:animate-pulse" aria-hidden="true"><i className="w-1 h-1 rounded-full bg-current" /><i className="w-1 h-1 rounded-full bg-current" /><i className="w-1 h-1 rounded-full bg-current" /></span>}
+                        <span className="w-2.5 h-2.5 rounded-sm bg-current" aria-hidden="true" />停止生成
+                    </button>
                 )}
-                {showInputBox && (
-                    <div className={`w-[90%] min-w-0 max-w-lg backdrop-blur-xl rounded-2xl p-2 flex gap-2 shadow-2xl animate-fade-in mb-8 pointer-events-auto ${lightReading ? 'bg-stone-100 border border-stone-300' : 'bg-white/10 border border-white/20'}`} onClick={(e) => e.stopPropagation()}>
-                        <textarea value={input} onChange={(e) => setInput(e.target.value)} placeholder={isTyping ? "等待回应..." : "输入对话..."} disabled={isTyping} className={`min-w-0 flex-1 bg-transparent px-3 sm:px-4 py-3 outline-none font-light resize-none h-14 overflow-y-auto overscroll-contain touch-pan-y no-scrollbar leading-tight ${lightReading ? 'text-stone-800 placeholder:text-stone-400' : 'text-white placeholder:text-white/30'}`} autoFocus />
-                        {(() => {
-                            const retryText = pendingRetryText || getPendingReplyText(messages);
-                            const canRetry = !input.trim() && !isTyping && !!retryText;
-                            return (
-                                <button
-                                    onClick={handleSend}
-                                    disabled={(!input.trim() && !canRetry) || isTyping}
-                                    className="shrink-0 px-4 sm:px-6 bg-white text-black rounded-xl font-bold text-sm hover:bg-slate-200 disabled:opacity-50 transition-colors h-14 flex items-center justify-center"
-                                >
-                                    {canRetry ? '重试' : '发送'}
-                                </button>
-                            );
-                        })()}
+                {inputVisible && (
+                    <div className={`date-dialogue-surface date-composer${lightReading ? ' date-composer--light' : ''}${expandedInput ? ' date-composer--expanded' : ''}`}
+                        role={expandedInput ? 'dialog' : undefined} aria-modal={expandedInput ? true : undefined} aria-label={expandedInput ? '展开输入框' : undefined}
+                        onClick={(e) => e.stopPropagation()} onKeyDown={(e) => {
+                            if (!expandedInput) return;
+                            if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); setExpandedInput(false); inputFieldRef.current?.focus({ preventScroll: true }); }
+                            if (e.key !== 'Tab') return;
+                            const fields = Array.from(e.currentTarget.querySelectorAll<HTMLElement>('button:not(:disabled), textarea:not(:disabled)'));
+                            const index = fields.indexOf(document.activeElement as HTMLElement);
+                            if (e.shiftKey && index <= 0) { e.preventDefault(); fields.at(-1)?.focus(); }
+                            else if (!e.shiftKey && (index < 0 || index === fields.length - 1)) { e.preventDefault(); fields[0]?.focus(); }
+                        }}>
+                        <div className="date-composer__tools">
+                            {choicesReady && !offerChoices && <button type="button" aria-label="重新选择行动建议" onClick={() => { setExpandedInput(false); setChoicesOpen(true); }}>
+                                <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M4 8a6 6 0 1 1 0 5M4 3v5h5" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" /></svg>重新选择
+                            </button>}
+                            <button type="button" className="date-composer__close" aria-label="收起输入草稿" onClick={() => { setShowInputBox(false); setChoicesOpen(false); }}>
+                                <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="m5 8 5 5 5-5" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" /></svg>
+                            </button>
+                        </div>
+                        <GenerationStatus tone={lightReading ? 'light' : 'dark'} layout="inline" className="mb-2"
+                            generation={{ running: false, label: '', failure: turnFailure?.failure ?? null, stop: () => {}, dismiss: () => setTurnFailure(null) }}
+                            onRetry={canRetry && !turnFailure?.reroll ? undefined /* 输入框旁的键此时就是「重试」 */
+                                : () => void (turnFailure?.reroll ? rerollLast() : submitTurn(undefined, true))} />
+                        <div className="date-composer__row">
+                        <textarea ref={inputFieldRef} aria-label="见面输入" value={input} onChange={(e) => setInput(e.target.value)} placeholder={isTyping ? "等待回应…" : "如果留空，则继续当前剧情"} disabled={isTyping} className="date-composer__input" autoFocus={showInputBox && !offerChoices} />
+                        <div className="date-composer__actions">
+                            <button type="button" className="date-composer__expand" aria-label={expandedInput ? '缩小输入框' : '展开输入框'} aria-expanded={expandedInput} title={expandedInput ? '缩小输入框' : '展开输入框'} onClick={() => { setExpandedInput(value => !value); inputFieldRef.current?.focus({ preventScroll: true }); }}>
+                                <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d={expandedInput ? 'M3 8h5V3M8 8 3 3m14 9h-5v5m0-5 5 5' : 'M8 3H3v5m0-5 5 5m4 9h5v-5m0 5-5-5'} stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" /></svg>
+                            </button>
+                            <button onClick={handleSend} disabled={isTyping} className="date-composer__send">
+                                {input.trim() ? '发送' : canRetry ? '重试' : '继续'}
+                            </button>
+                        </div>
+                        </div>
+
                     </div>
                 )}
             </div>
@@ -1354,8 +1512,8 @@ const DateSession: React.FC<DateSessionProps> = ({
             {/* Settings measures its visible height on mount. A translateY entrance
                 animation here would measure the offscreen position and lock it at 0. */}
             {showSettings && (
-                <div className="absolute inset-0 z-[200] bg-white">
-                    <DateSettings char={char} onBack={() => setShowSettings(false)} />
+                <div className="absolute inset-0 z-[200] bg-white text-slate-800">
+                    <DateSettings char={char} experience={experience} onExperienceChange={onExperienceChange} onBack={() => setShowSettings(false)} />
                 </div>
             )}
 
@@ -1389,9 +1547,21 @@ const DateSession: React.FC<DateSessionProps> = ({
                         setModalType('none');
                     }} className="w-full py-3 bg-slate-50 text-slate-700 font-medium rounded-2xl">复制文本</button>
                     <button onClick={() => { onEditMessage(selectedMessage!); setModalType('none'); }} className="w-full py-3 bg-slate-50 text-slate-700 font-medium rounded-2xl">编辑内容</button>
-                    <button onClick={() => { onDeleteMessage(selectedMessage!); setModalType('none'); }} className="w-full py-3 bg-red-50 text-red-500 font-medium rounded-2xl">删除记录</button>
+                    <button onClick={async () => {
+                        const target = selectedMessage;
+                        setModalType('none');
+                        if (!target) return;
+                        const ok = await requestConfirm({
+                            title: '删除此见面记录？',
+                            message: '删除后无法恢复。',
+                            confirmText: '确认删除',
+                            variant: 'danger',
+                        });
+                        if (ok) onDeleteMessage(target);
+                    }} className="w-full py-3 bg-red-50 text-red-500 font-medium rounded-2xl">删除记录</button>
                 </div>
             </Modal>
+            <div style={{ display: 'contents' }} onClick={e => e.stopPropagation()}>{confirmDialog}</div>
         </div>
     );
 };
@@ -1399,5 +1569,5 @@ const DateSession: React.FC<DateSessionProps> = ({
 export default DateSession;
 
 function ReadingObservation({reading,...props}: React.ComponentProps<typeof ObserveHUD> & {reading:boolean}) {
-    return reading ? <details className="mb-4 text-xs text-slate-500"><summary className="cursor-pointer py-2">场景信息</summary><ObserveHUD {...props}/></details> : <ObserveHUD {...props}/>;
+    return reading ? <details onClick={event => event.stopPropagation()} className="mb-4 text-xs" style={{ color: 'var(--meeting-muted, #64748b)' }}><summary className="cursor-pointer py-2">场景信息</summary><ObserveHUD {...props}/></details> : <ObserveHUD {...props}/>;
 }

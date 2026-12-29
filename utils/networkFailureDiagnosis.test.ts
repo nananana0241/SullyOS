@@ -8,12 +8,15 @@
 //      两边要查的东西完全相反，说反了比不说更糟。
 //   4. 探测有 30s 冷却：一串请求同时炸时不能对同一个域名连打探测。
 //   5. Resource Timing 只认本次请求那条记录。同一个地址被反复请求时，timeline 里躺着
-//      早先成功过的记录，误取会打出「对方其实回了 200」这种跟事实相反的结论。
+//      早先成功过的记录，误取会打出「对方实际已返回 200」这种跟事实相反的结论。
 import { describe, it, expect, beforeEach } from 'vitest';
 import {
-    NETWORK_SELF_CHECK_STEPS,
+    networkSelfCheckSteps,
+    bodyReadError,
     buildFetchFailureDetail,
+    buildFetchFailureSystemLog,
     classifyFetchFailure,
+    describeConsoleErrorArgs,
     describeReachabilityProbe,
     parseTargetUrl,
     probeOriginReachability,
@@ -22,9 +25,20 @@ import {
     resetReachabilityProbeCooldown,
     shouldProbeReachability,
     summarizeFetchRequestBody,
+    summarizeHtmlErrorBody,
 } from './networkFailureDiagnosis';
 
 const failedToFetch = () => new TypeError('Failed to fetch');
+
+it('keeps cancellation advice ahead of generic network/provider advice', () => {
+    const { log, kind } = buildFetchFailureSystemLog({ url: 'https://api.example/v1/chat/completions',
+        error: new DOMException('同行已停止：识别到新的语音输入', 'AbortError'), startedAtPerf: 0,
+        advice: { title: 'API 请求失败', action: '请检查网络并联系服务商' } });
+    expect(kind).toBe('aborted');
+    expect(log.advice?.title).toContain('请求已取消');
+    expect(log.advice?.action).not.toContain('联系服务商');
+    expect(log.detail).toContain('识别到新的语音输入');
+});
 
 describe('classifyFetchFailure', () => {
     it('Chrome / Safari / Firefox 三种说法都算「拿不到响应」', () => {
@@ -46,6 +60,16 @@ describe('classifyFetchFailure', () => {
 
     // 线上实测踩到过：AbortSignal.timeout() 抛的是 TimeoutError("signal timed out")，
     // 既不含 abort 字样也不是 TypeError，一度掉进 unknown，日志只剩「不符合已知形态」。
+    it('读正文途中调用方点了停止：浏览器抛的是 Failed to fetch 也归主动取消；没中止的、上游报的错照旧', () => {
+        const controller = new AbortController();
+        const kindOf = (error: unknown) => classifyFetchFailure({ url: 'https://a.example.com/x', error: bodyReadError(error, controller.signal), responseHeadersReceived: { status: 200, headersMs: 1 } });
+        expect(kindOf(failedToFetch())).toBe('stream-interrupted');
+        controller.abort();
+        expect(kindOf(failedToFetch())).toBe('aborted');
+        const upstream = Object.assign(new Error('overloaded'), { __sullyUpstreamStreamError: true });
+        expect(bodyReadError(upstream, controller.signal)).toBe(upstream);
+    });
+
     it('AbortSignal.timeout 的 TimeoutError 归到 timeout，不是 aborted、更不是 unknown', () => {
         const err = new Error('signal timed out');
         err.name = 'TimeoutError';
@@ -169,11 +193,11 @@ describe('buildFetchFailureDetail', () => {
         expect(text).toContain('末条 role=assistant');
         expect(text).toContain('额外参数: top_p');
         expect(text).toContain('同一个 POST 已成功返回 HTTP 200');
-        expect(text).toContain('当前请求/响应特有的失败');
+        expect(text).toContain('此失败为当前请求/响应所特有');
         expect(text).toContain('剧情上下文或请求体更大');
         expect(text).toContain('末条 assistant 预填充或额外参数');
-        expect(text).not.toContain('DNS 解析不到');
-        expect(text).not.toContain('代理把这个域名的连接掐了');
+        expect(text).not.toContain('DNS 无法解析');
+        expect(text).not.toContain('代理断开了该域名的连接');
     });
 
     it('普通聊天和记忆请求不会套用剧情专属诊断', () => {
@@ -211,7 +235,7 @@ describe('buildFetchFailureDetail', () => {
             pageProtocol: 'https:',
         }, { startedAt: 0, perf: { getEntriesByName: () => [] } });
         expect(text).toContain('混合内容');
-        expect(text).not.toContain('DNS 解析不到');
+        expect(text).not.toContain('DNS 无法解析');
     });
 
     // 复刻线上那条真实日志：/api/health 被 10s 超时掐断。旧版把它归到 unknown，
@@ -231,7 +255,7 @@ describe('buildFetchFailureDetail', () => {
         expect(text).toContain('请求超时');
         expect(text).toContain('不能仅凭耗时确定失败阶段');
         expect(text).not.toContain('不符合已知');
-        expect(text).not.toContain('看下面的错误原文');
+        expect(text).not.toContain('请查看下方的错误原文');
     });
 
     it('Resource Timing 里有状态码时，直接点破「不是网络不通」', () => {
@@ -253,7 +277,7 @@ describe('buildFetchFailureDetail', () => {
 
     // 整条日志级别的守卫：早先那次成功的记录不能反过来推翻本次「挂了 10s、一个字节没收到」
     // 的判断。两句结论同时出现在一条日志里，用户只会更懵。
-    it('挂 10s 的失败不能被历史记录改口成「对方其实回了 200」', () => {
+    it('挂 10s 的失败不能被历史记录改口成「对方实际已返回 200」', () => {
         const text = buildFetchFailureDetail({
             url: 'https://sullyos-amsg.example.workers.dev/client-state',
             method: 'PUT',
@@ -269,7 +293,7 @@ describe('buildFetchFailureDetail', () => {
             },
         });
         expect(text).toContain('不能仅凭耗时确定失败阶段');
-        expect(text).not.toContain('对方其实回了');
+        expect(text).not.toContain('对方实际已返回');
         expect(text).not.toContain('responseStatus=200');
     });
 });
@@ -315,7 +339,7 @@ describe('readResourceTimingHint', () => {
     it('没有记录时不武断认定连接未建立', () => {
         expect(readResourceTimingHint('https://a.example.com/x', {
             startedAt: 1000, perf: { getEntriesByName: () => [] },
-        })).toContain('没有这条请求的记录');
+        })).toContain('未找到此请求的记录');
     });
 
     it('同一 URL 请求过多次时，取本次这条', () => {
@@ -334,7 +358,7 @@ describe('readResourceTimingHint', () => {
 
     // 线上翻车实录：/client-state 被反复 PUT，timeline 里躺着早先成功那次的 200。本次连接
     // 压根没建立、什么都没往 timeline 里写，旧版取「最后一条」就把那条陈旧的 200 当成了本次
-    // 的响应，打出「对方其实回了 HTTP 200，是响应被 CORS 拦掉的」——跟同一条日志里「挂了
+    // 的响应，打出「对方实际已返回 HTTP 200，是响应被 CORS 拦掉的」——跟同一条日志里「挂了
     // 10.1s 一个字节没收到」「no-cors 也连不上」直接打架，把人往查 CORS 的方向带。
     it('不能把早先成功那次的记录当成本次失败的证据', () => {
         const hint = readResourceTimingHint('https://sullyos-amsg.example.workers.dev/client-state', {
@@ -345,7 +369,7 @@ describe('readResourceTimingHint', () => {
                 ],
             },
         });
-        expect(hint).toContain('没有这条请求的记录');
+        expect(hint).toContain('未找到此请求的记录');
         expect(hint).not.toContain('200');
         expect(hint).not.toContain('CORS');
     });
@@ -452,9 +476,9 @@ describe('describeReachabilityProbe', () => {
         expect(text).toContain('原 POST');
         expect(text).toContain('CORS');
         expect(text).toContain('可能计费');
-        expect(text).toContain('不要连续重发');
+        expect(text).toContain('请勿连续重发');
         expect(text).not.toContain('问题出在响应本身');
-        expect(text).not.toContain('梯子的分流规则');
+        expect(text).not.toContain('网络代理工具的分流规则');
     });
 
     it('GET 音频下载失败不能被说成 POST 生成失败', () => {
@@ -467,13 +491,13 @@ describe('describeReachabilityProbe', () => {
 
     it('没通 → 指向线路，不能再提 CORS 把人带偏', () => {
         const text = describeReachabilityProbe('unreachable', 'proxy.friedsully.com');
-        expect(text).toContain('连不上');
-        expect(text).toContain('梯子');
+        expect(text).toContain('无法连接');
+        expect(text).toContain('网络代理工具');
         expect(text).not.toContain('域名当前可达');
     });
 
     it('冷却期内要说清「已经查过了，看上一条」，不能一声不吭让人以为漏了', () => {
-        expect(describeReachabilityProbe('cooldown', 'proxy.friedsully.com')).toContain('之前那一条日志');
+        expect(describeReachabilityProbe('cooldown', 'proxy.friedsully.com')).toContain('此前的一条日志');
     });
 
     it('skipped 不产出文案（不往日志里塞废话）', () => {
@@ -487,7 +511,127 @@ describe('parseTargetUrl / 自查清单', () => {
     });
 
     it('自查清单第一步就是「换节点 / 关梯子直连」', () => {
-        expect(NETWORK_SELF_CHECK_STEPS.length).toBeGreaterThanOrEqual(4);
-        expect(NETWORK_SELF_CHECK_STEPS[0]).toContain('梯子');
+        expect(networkSelfCheckSteps().length).toBeGreaterThanOrEqual(4);
+        expect(networkSelfCheckSteps()[0]).toContain('网络代理工具');
+    });
+
+    it('安装包的清单去掉扩展、标签页、换浏览器几步，换成换网络；网页版照旧', () => {
+        expect(networkSelfCheckSteps().join('\n')).toMatch(/浏览器扩展[\s\S]*新标签页[\s\S]*更换浏览器/);
+        expect(networkSelfCheckSteps().join('\n')).not.toContain('其他 Wi-Fi');
+        expect(networkSelfCheckSteps(true).join('\n')).not.toMatch(/浏览器|标签页|无痕/);
+        expect(networkSelfCheckSteps(true).join('\n')).toContain('更换手机热点或其他 Wi-Fi 后重试');
+    });
+});
+
+describe('describeConsoleErrorArgs', () => {
+    it('对象参数里的报错展开成类型 + 原文，其余字段不外露', () => {
+        const error = new TypeError('Failed to fetch dynamically imported module');
+        const { message, stacks } = describeConsoleErrorArgs([
+            '[ActiveMsg] 处理 inbox message 反复抛错，这条跳过',
+            { messageId: 'msg-聊天原文', attempts: 3, error },
+        ]);
+        expect(message).toBe('[ActiveMsg] 处理 inbox message 反复抛错，这条跳过 TypeError: Failed to fetch dynamically imported module');
+        expect(message).not.toContain('msg-聊天原文');
+        expect(stacks).toBe(error.stack);
+    });
+
+    it('按形状认 DOMException 这类不一定是 Error 实例的报错', () => {
+        const domLike = { name: 'QuotaExceededError', message: 'The quota has been exceeded.' };
+        expect(describeConsoleErrorArgs(['写入失败', { error: domLike }]).message)
+            .toBe('写入失败 QuotaExceededError: The quota has been exceeded.');
+    });
+
+    it('直接传 Error 与不含报错的对象保持原样', () => {
+        expect(describeConsoleErrorArgs(['x', new Error('boom'), { a: 1 }]).message).toBe('x boom [object Object]');
+    });
+
+    it('React ErrorBoundary 的 componentStack 进入 stacks，不在 message 里留下 [object Object]', () => {
+        const err = new Error('Minified React error');
+        const info = { componentStack: '\n    at BrokenView\n    at AppErrorBoundary' };
+        const res = describeConsoleErrorArgs(['App Crash:', err, info]);
+        expect(res.message).toBe('App Crash: Minified React error');
+        expect(res.message).not.toContain('[object Object]');
+        expect(res.stacks).toContain('at BrokenView');
+    });
+
+    it('提取 DOM Event / MediaError / PostgrestError 与嵌套字符串报错，同时不泄漏包装对象的私有字段', () => {
+        expect(describeConsoleErrorArgs(['[Music] 音频播放失败', { code: 2, message: 'MEDIA_ERR_NETWORK' }]).message)
+            .toContain('音频网络读取失败');
+        expect(describeConsoleErrorArgs(['[Supabase]', { code: '42501', message: 'permission denied' }]).message)
+            .toBe('[Supabase] permission denied [42501]');
+        const wrappedStr = describeConsoleErrorArgs(['同步失败', { secretText: '私密对话', error: 'token expired' }]);
+        expect(wrappedStr.message).toBe('同步失败 token expired');
+        expect(wrappedStr.message).not.toContain('私密对话');
+
+        // Object.create(null) 不会抛 TypeError，且含 name+message 的普通业务实体不会被误当成 Error 展开外泄
+        const nullProto = Object.create(null);
+        nullProto.secret = '不能外泄';
+        expect(() => describeConsoleErrorArgs(['null-proto', nullProto])).not.toThrow();
+        expect(describeConsoleErrorArgs(['null-proto', nullProto]).message).toBe('null-proto [object Object]');
+
+        const businessWrapper = describeConsoleErrorArgs(['保存草稿失败', { draft: { name: 'Sully', message: '私密聊天正文' } }]);
+        expect(businessWrapper.message).toBe('保存草稿失败 [object Object]');
+        expect(businessWrapper.message).not.toContain('私密聊天正文');
+    });
+});
+
+describe('summarizeHtmlErrorBody', () => {
+    it('剥离内联 CSS/JS 噪声，保留网关标题与 Cloudflare Ray ID', () => {
+        const cfHtml = `<!DOCTYPE html><html><head><title>api.example.com | 502: Bad gateway</title><style>body{margin:0;background:#fff;font-family:sans-serif}</style></head><body><h1>Bad gateway</h1><span>Cloudflare Ray ID: <strong>8a1b2c3d4e5f6789</strong></span></body></html>`;
+        const summary = summarizeHtmlErrorBody(cfHtml);
+        expect(summary.headline).toContain('502: Bad gateway');
+        expect(summary.headline).toContain('Ray 8a1b2c3d4e5f6789');
+        expect(summary.detailSummary).not.toContain('font-family');
+    });
+});
+
+// 安装包里没有浏览器、扩展和无痕窗口，传了 isPackagedApp 的诊断文案不能再提这些。
+describe('安装包的诊断文案', () => {
+    const BROWSER_ONLY = /浏览器|扩展|无痕/;
+    const base = {
+        url: 'https://proxy.friedsully.com/api/health',
+        error: failedToFetch(),
+        online: true,
+        pageOrigin: 'https://sullyos.example.com',
+        pageProtocol: 'https:',
+    };
+    const appDetail = (ctx: Partial<Parameters<typeof buildFetchFailureDetail>[0]>) => buildFetchFailureDetail(
+        { ...base, ...ctx },
+        { startedAt: 0, perf: { getEntriesByName: () => [] }, isPackagedApp: true },
+    );
+
+    it('blocked / offline / mixed-content / 切后台 四种初判都不提浏览器', () => {
+        const texts = [
+            appDetail({ durationMs: 43 }),
+            appDetail({ online: false }),
+            appDetail({ url: 'http://a.example.com/x' }),
+            appDetail({ durationMs: 43, backgroundedDuringRequest: true, visibilityAtStart: 'visible', visibilityAtEnd: 'hidden' }),
+        ];
+        for (const text of texts) {
+            expect(text).toContain('初判:');
+            expect(text).toContain('联网状态:');
+            expect(text).not.toMatch(BROWSER_ONLY);
+        }
+        expect(texts[1]).toContain('系统报告当前离线');
+        expect(texts[3]).toContain('系统很可能直接挂起');
+    });
+
+    it('耗时线索、Resource Timing、连通性复检都不提浏览器和扩展', () => {
+        expect(readStallHint(43, 'blocked', true)).toContain('43ms');
+        expect(readStallHint(43, 'blocked', true)).not.toMatch(BROWSER_ONLY);
+        expect(readResourceTimingHint('https://a.example.com/x', {
+            startedAt: 0, perf: { getEntriesByName: () => [] }, isPackagedApp: true,
+        })).not.toMatch(BROWSER_ONLY);
+        for (const verdict of ['reachable', 'unreachable', 'timeout', 'cooldown'] as const) {
+            expect(describeReachabilityProbe(verdict, 'proxy.friedsully.com', 'POST', true)).not.toMatch(BROWSER_ONLY);
+        }
+        expect(describeReachabilityProbe('unreachable', 'proxy.friedsully.com', 'GET', true)).toContain('网络代理工具的分流规则');
+    });
+
+    it('不传参数时网页版文案照旧', () => {
+        expect(buildFetchFailureDetail({ ...base, durationMs: 43 }, { startedAt: 0, perf: { getEntriesByName: () => [] } }))
+            .toContain('被浏览器扩展（广告拦截/隐私盾/脚本管理器）屏蔽');
+        expect(readStallHint(43, 'blocked')).toContain('扩展拦截');
+        expect(describeReachabilityProbe('unreachable', 'a.example.com')).toContain('浏览器扩展（广告拦截/隐私盾）');
     });
 });

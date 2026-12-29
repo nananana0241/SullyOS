@@ -10,6 +10,7 @@ import { SARNpcChibi, SARPortrait } from './SARNpcArt';
 import { SARArtifactSeal, SARMemoryObject } from './SARArtifactArt';
 import { FishArt } from './FishArt';
 import { DinoIcon } from './dinosaur/DinoIcon';
+import { useFrameGesture } from '../../hooks/useFrameGesture';
 import './SARFamiliarityEffects.css';
 import './sar-artifacts.css';
 
@@ -69,7 +70,7 @@ function readPhoto(props: SARFamiliarityEffectsProps): PhotoDraft {
 function PhotoStudio(props: SARFamiliarityEffectsProps) {
     const { draft, onDraftChange, characters, onEditUserChibi, replay } = props;
     const [selected, setSelected] = useState('user'), [adding, setAdding] = useState(false), [flash, setFlash] = useState(false), [back, setBack] = useState(false);
-    const stage = useRef<HTMLDivElement>(null), latest = useRef(props), drag = useRef<{ id: string; x: number; y: number; startX: number; startY: number; width: number; height: number } | null>(null);
+    const stage = useRef<HTMLDivElement>(null), latest = useRef(props);
     latest.current = props;
     const photo = readPhoto(props), confirmed = replay || draft.confirmed === true, current = photo.actors.find(actor => actor.id === selected);
     const backdrop = BACKGROUNDS.find(item => item.id === photo.background)!;
@@ -81,18 +82,15 @@ function PhotoStudio(props: SARFamiliarityEffectsProps) {
         currentProps.onDraftChange(next);
     };
     const moveActor = (id: string, patch: Partial<PhotoActor>) => update(value => ({ ...value, actors: value.actors.map(actor => actor.id === id ? { ...actor, ...patch } : actor) }));
+    const drag = useFrameGesture(stage, (id, x, y) => {
+        if (id === 'background') update(value => ({ ...value, panX: clamp(x, -24, 24), panY: clamp(y, -24, 24) }));
+        else moveActor(id, { x: clamp(x, 6, 94), y: clamp(y, 25, 98) });
+    });
     const pointerDown = (event: React.PointerEvent, id: string) => {
-        if (confirmed || !stage.current) return;
-        event.preventDefault(); event.stopPropagation(); setSelected(id);
-        const bounds = stage.current.getBoundingClientRect(), actor = photo.actors.find(item => item.id === id);
-        drag.current = { id, x: id === 'background' ? photo.panX : actor!.x, y: id === 'background' ? photo.panY : actor!.y, startX: event.clientX, startY: event.clientY, width: bounds.width, height: bounds.height };
-        event.currentTarget.setPointerCapture(event.pointerId);
-    };
-    const pointerMove = (event: React.PointerEvent) => {
-        const start = drag.current; if (!start) return;
-        const x = start.x + (event.clientX - start.startX) / start.width * 100, y = start.y + (event.clientY - start.startY) / start.height * 100;
-        if (start.id === 'background') update(value => ({ ...value, panX: clamp(x, -24, 24), panY: clamp(y, -24, 24) }));
-        else moveActor(start.id, { x: clamp(x, 6, 94), y: clamp(y, 25, 98) });
+        if (confirmed) return;
+        setSelected(id);
+        const actor = photo.actors.find(item => item.id === id);
+        drag.start(event, id, actor || { x: photo.panX, y: photo.panY });
     };
     const confirm = () => {
         const date = new Date().toLocaleDateString('zh-CN'), value = readPhoto(latest.current);
@@ -104,12 +102,12 @@ function PhotoStudio(props: SARFamiliarityEffectsProps) {
     return <div className={`srf-fx-photo ${confirmed ? 'is-confirmed' : ''}`}>
         <div className={`srf-fx-polaroid sar-artifact-photo ${back ? 'is-back' : ''}`}><span className="sar-photo-corner is-left" aria-hidden="true"/><span className="sar-photo-corner is-right" aria-hidden="true"/>
             <div className={`srf-fx-photo-stage ${flash ? 'is-flashing' : ''} ${back ? 'show-back' : ''}`} ref={stage} aria-label="合照构图，横向为 X，纵向为 Y">
-                <div className={`srf-fx-photo-background ${selected === 'background' ? 'is-selected' : ''}`} style={{ cursor: confirmed ? 'default' : 'grab' }} onPointerDown={event => pointerDown(event, 'background')} onPointerMove={pointerMove} onPointerUp={() => { drag.current = null; }} onPointerCancel={() => { drag.current = null; }}>
+                <div className={`srf-fx-photo-background ${selected === 'background' ? 'is-selected' : ''}`} style={{ cursor: confirmed ? 'default' : 'grab' }} onPointerDown={event => pointerDown(event, 'background')} {...drag.handlers}>
                     <img src={roomArt} alt="SAR 活动室合照背景" draggable={false} style={{ objectPosition: backdrop.position, transform: `translate(${photo.panX}%,${photo.panY}%) scale(${photo.zoom})` }} />
                 </div>
                 {photo.actors.map(actor => <button key={actor.id} type="button" className={`srf-fx-photo-actor ${selected === actor.id && !confirmed ? 'is-selected' : ''}`} data-actor={actor.id} aria-label={`调整${actor.name}的位置`} disabled={confirmed}
                     style={{ left: `${actor.x}%`, top: `${actor.y}%`, width: `${25 * actor.scale}%`, zIndex: Math.round(actor.y) + (selected === actor.id ? 2 : 0) }}
-                    onClick={() => setSelected(actor.id)} onPointerDown={event => pointerDown(event, actor.id)} onPointerMove={pointerMove} onPointerUp={() => { drag.current = null; }} onPointerCancel={() => { drag.current = null; }}
+                    onClick={() => setSelected(actor.id)} onPointerDown={event => pointerDown(event, actor.id)} {...drag.handlers}
                     onKeyDown={event => { if (confirmed || !['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(event.key)) return; event.preventDefault(); const step = event.shiftKey ? 5 : 1; moveActor(actor.id, { x: clamp(actor.x + (event.key === 'ArrowLeft' ? -step : event.key === 'ArrowRight' ? step : 0), 6, 94), y: clamp(actor.y + (event.key === 'ArrowUp' ? -step : event.key === 'ArrowDown' ? step : 0), 25, 98) }); }}>
                     <Person actor={actor} />
                 </button>)}
@@ -123,7 +121,7 @@ function PhotoStudio(props: SARFamiliarityEffectsProps) {
             <div className="srf-fx-photo-adjust"><label><span>调整</span><select aria-label="选择要调整的人物或背景" value={selected} onChange={event => setSelected(event.target.value)}><option value="background">背景</option>{photo.actors.map(actor => <option key={actor.id} value={actor.id}>{actor.name}</option>)}</select></label><label><span>大小</span><input type="range" aria-label={selected === 'background' ? '背景大小' : '人物大小'} min={selected === 'background' ? 1 : .55} max={selected === 'background' ? 1.8 : 1.7} step=".05" value={selected === 'background' ? photo.zoom : current?.scale || 1} onChange={event => selected === 'background' ? update(value => ({ ...value, zoom: Number(event.target.value) })) : moveActor(selected, { scale: Number(event.target.value) })} /></label>
                 {selected.startsWith('char:') && <button type="button" aria-label="移出合照" onClick={() => { update(value => ({ ...value, actors: value.actors.filter(actor => actor.id !== selected) })); setSelected('user'); }}><Trash size={17} /></button>}
             </div>
-            <p className="srf-fx-hint">拖动人物或背景调整位置，选中人物后也可以用方向键微调。</p>
+            <p className="srf-fx-hint">拖动人物或背景调整位置，选中人物后也可使用方向键微调。</p>
             </details><div className="srf-fx-photo-actions"><button type="button" disabled={!available.length || photo.actors.length >= 10} aria-expanded={adding} onClick={() => setAdding(value => !value)}><Plus size={15} />朋友入镜</button>{onEditUserChibi && !replay && <button type="button" onClick={onEditUserChibi}><User size={15} />我的形象</button>}<button type="button" className="srf-fx-primary" onClick={confirm}><Camera size={17} />拍好了</button></div>
             {adding && <div className="srf-fx-photo-friends" aria-label="选择入镜的朋友">{available.map(actor => <button type="button" key={actor.id} onClick={() => { const id = `char:${actor.id}`; update(value => ({ ...value, actors: [...value.actors, { id, name: actor.name, chibi: actor.chibi, x: 20 + (value.actors.length % 5) * 14, y: 64, scale: .85 }] })); setSelected(id); setAdding(false); }}><TokenImg value={actor.chibi} alt="" /><span>{actor.name}</span></button>)}</div>}
         </div>}

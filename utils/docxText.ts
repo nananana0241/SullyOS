@@ -1,6 +1,6 @@
 // .docx 正文抽取：docx 本质是个 zip，正文在 word/document.xml 里。跟
 // features/collaboration/files.ts 的 extractDocxText 同一个实现，抽到这里给
-// StudyApp（导入课件/考前冲刺课件）复用，避免两边各写一份、改一处漏一处。
+// StudyApp（导入课件）复用，避免两边各写一份、改一处漏一处。
 import JSZip from 'jszip';
 
 export const isDocxFile = (file: Pick<File, 'name'>): boolean => /\.docx$/i.test(file.name);

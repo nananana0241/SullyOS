@@ -9,6 +9,8 @@ export type {
   CloudCleanupPlan, CloudCleanupOperation, CloudOwner, CloudOwnerState,
 } from '@rei-standard/amsg-client';
 
+import { describeD1LimitCode } from './amsgD1Limits';
+
 export const CLOUD_DATA_FEATURE = 'cloud-data-management';
 export const CLOUD_RESOURCE_LABELS: Record<CloudResourceType, string> = {
   task: '任务', state: '上下文与状态', credential: 'API 凭据', outbox: '消息与结果', subscription: '推送订阅',
@@ -18,10 +20,58 @@ export class CloudDataError extends Error {
   constructor(public code: string, message: string) { super(message); this.name = 'CloudDataError'; }
 }
 
+function formatCloudErrorMessage(error: unknown): string {
+  if (!error || typeof error !== 'object') return '云端没有返回有效结果，请重试。';
+  const err = error as Record<string, unknown>;
+  const base = typeof err.message === 'string' && err.message.trim()
+    ? err.message.trim()
+    : (typeof err.code === 'string' && err.code.trim() ? err.code.trim() : '云端没有返回有效结果，请重试。');
+  const details = err.details && typeof err.details === 'object' && !Array.isArray(err.details)
+    ? (err.details as Record<string, unknown>)
+    : null;
+  const detailParts: string[] = [];
+  if (details) {
+    if (Array.isArray(details.missingFields) && details.missingFields.length > 0) {
+      detailParts.push(`缺少字段: ${details.missingFields.join(', ')}`);
+    }
+    if (Array.isArray(details.invalidFields) && details.invalidFields.length > 0) {
+      detailParts.push(`无效字段: ${details.invalidFields.join(', ')}`);
+    }
+    for (const [k, v] of Object.entries(details)) {
+      if (k === 'missingFields' || k === 'invalidFields' || v == null || v === '') continue;
+      if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
+        detailParts.push(`${k}: ${v}`);
+      }
+    }
+  }
+  const cause = err.cause && typeof err.cause === 'object' && !Array.isArray(err.cause)
+    ? (err.cause as Record<string, unknown>)
+    : null;
+  const causeCode = typeof cause?.code === 'string' ? cause.code.trim() : '';
+  const causeName = typeof cause?.name === 'string' ? cause.name.trim() : '';
+  const causeMessage = typeof cause?.message === 'string' ? cause.message.trim() : '';
+  const causeHead = causeCode
+    ? (causeMessage.startsWith(causeCode) ? '' : causeCode)
+    : (causeName && causeName !== 'Error' ? causeName : '');
+  const limitText = describeD1LimitCode(causeCode);
+  const causeText = limitText
+    ? `${limitText}（${causeCode}）`
+    : [causeHead, causeMessage].filter(Boolean).join(': ');
+
+  let out = detailParts.length > 0 ? `${base}（${detailParts.join('；')}）` : base;
+  if (causeText && !out.includes(causeText)) {
+    out = `${out}：${causeText}`;
+  }
+  return out;
+}
+
 async function unwrap<T>(response: Promise<CloudDataResponse<T>>): Promise<T> {
   const result = await response;
   if (!result?.success || result.data == null) {
-    throw new CloudDataError(result?.error?.code ?? 'CLOUD_DATA_FAILED', result?.error?.message ?? '云端没有返回有效结果，请重试。');
+    throw new CloudDataError(
+      result?.error?.code ?? 'CLOUD_DATA_FAILED',
+      formatCloudErrorMessage(result?.error),
+    );
   }
   return result.data;
 }
@@ -34,7 +84,7 @@ export async function createCloudDataSession(client: ReiClient, connection: { wo
   const capabilities = await client.getCapabilities();
   if (!capabilities) throw new CloudDataError('CLOUD_DATA_UNKNOWN', '暂时无法确认云端管理能力，请检查连接后重试。');
   if (!capabilities.features?.includes(CLOUD_DATA_FEATURE)) {
-    throw new CloudDataError('CLOUD_DATA_UNSUPPORTED', '这台 Worker 尚不支持完整云端管理。请先在主动消息 2.0 配置里更新 Worker，再重新打开。');
+    throw new CloudDataError('CLOUD_DATA_UNSUPPORTED', '该 Worker 尚不支持完整云端管理。请先在主动消息 2.0 配置中更新 Worker，再重新打开。');
   }
   return {
     workerUrl: connection.workerUrl,
@@ -62,7 +112,7 @@ export async function createCloudDataSession(client: ReiClient, connection: { wo
     getOwner: (owner: CloudOwner) => unwrap(client.getCloudDataOwner(owner)),
     restoreOwner: async (owner: CloudOwner) => {
       const state = await unwrap(client.restoreCloudDataOwner(owner));
-      if (!state.complete || state.gaps.length || state.retired) throw new CloudDataError('RESTORE_UNCONFIRMED', '云端还未确认恢复，请重试。');
+      if (!state.complete || state.gaps.length || state.retired) throw new CloudDataError('RESTORE_UNCONFIRMED', '云端尚未确认恢复，请重试。');
       await callbacks.onRestored?.(state);
       return state;
     },
@@ -79,7 +129,11 @@ export async function readCloudPageSummary(session: Pick<CloudDataSession, 'summ
 /** 名字来自云端；本地只能补充识别，不能把“本机没有”改写为“已删除”。 */
 export function cloudResourceIdentity(resource: CloudResource, characters: ReadonlyArray<{ id: string; name: string }>) {
   const owner = resource.owner;
-  if (!owner) return { name: resource.kind === 'global-state' || resource.kind === 'global-subscription' ? '全局共享' : '归属未知', detail: resource.id, local: false };
+  if (!owner) {
+    const name = resource.kind === 'global-state' || resource.kind === 'global-subscription' ? '全局共享'
+      : resource.kind === 'chat-blob' ? '聊天图片' : '归属未知';
+    return { name, detail: resource.id, local: false };
+  }
   const local = owner.type === 'character' ? characters.find(char => char.id === owner.id) : undefined;
   return {
     name: owner.label || local?.name || (owner.type === 'character' ? '未命名角色' : owner.type === 'global' ? '全局共享' : owner.type),
@@ -98,6 +152,6 @@ export function describeCloudOperation(operation: CloudCleanupOperation) {
   const failed = operation.counts.reduce((sum, row) => sum + row.failed, 0);
   const complete = operation.status === 'completed' && remaining === 0 && failed === 0 && operation.errors.length === 0;
   const label = complete ? '清理完成' : operation.status === 'pending' ? '等待云端处理'
-    : operation.status === 'running' ? '云端清理中' : '尚未清理干净';
+    : operation.status === 'running' ? '云端清理中' : '未能全部清理';
   return { complete, label, deleted, remaining, failed };
 }

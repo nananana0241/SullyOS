@@ -14,8 +14,10 @@ import type { CharacterProfile } from '../../types';
 import { DB } from '../db';
 import {
     getMemoryPalaceHighWaterMark,
+    hasRunnableMemoryPalaceLlm,
     mergePalaceFragmentsIntoMemories,
     processNewMessages,
+    resolveMemoryPalaceLlm,
 } from './pipeline';
 import { incrementDigestRound, runCognitiveDigestion } from './digestion';
 
@@ -26,7 +28,7 @@ export interface CallPalacePostFlowInput {
     memoryPalaceConfig?: { embedding?: any; lightLLM?: any } | null;
     apiConfig: { baseUrl?: string; apiKey?: string; model?: string };
     userName?: string;
-    updateCharacter: (id: string, patch: Partial<CharacterProfile>) => void;
+    updateCharacter: (id: string, patch: Partial<CharacterProfile>) => void | Promise<void>;
     onStatus?: (text: string) => void;
 }
 
@@ -35,11 +37,8 @@ export async function runCallMemoryPalacePostFlow(input: CallPalacePostFlowInput
     if (!liveBefore?.memoryPalaceEnabled) return;
 
     const mpEmb = input.memoryPalaceConfig?.embedding;
-    const mpLLMConfigured = input.memoryPalaceConfig?.lightLLM;
-    const mpLLM = mpLLMConfigured?.baseUrl
-        ? mpLLMConfigured
-        : { baseUrl: input.apiConfig.baseUrl, apiKey: input.apiConfig.apiKey, model: input.apiConfig.model };
-    if (!mpEmb?.baseUrl || !mpEmb?.apiKey || !mpLLM.baseUrl) return;
+    const mpLLM = resolveMemoryPalaceLlm(input.memoryPalaceConfig?.lightLLM, input.apiConfig);
+    if (!mpEmb?.baseUrl || !mpEmb?.apiKey || !hasRunnableMemoryPalaceLlm(mpLLM)) return;
 
     const recentMsgs = await DB.getRecentMessagesByCharId(input.char.id, 50);
     const pipelineResult = await processNewMessages(
@@ -70,7 +69,7 @@ export async function runCallMemoryPalacePostFlow(input: CallPalacePostFlowInput
             const hwm = getMemoryPalaceHighWaterMark(input.char.id);
             const curHide = ((liveAfter as any).hideBeforeMessageId as number) || 0;
             if (hwm > curHide) (patch as any).hideBeforeMessageId = hwm;
-            if (Object.keys(patch).length > 0) input.updateCharacter(input.char.id, patch);
+            if (Object.keys(patch).length > 0) await input.updateCharacter(input.char.id, patch);
         } catch (e: any) {
             console.warn(`📚 [CallApp AutoArchive] 失败（不影响 palace）: ${e?.message || e}`);
         }

@@ -1,11 +1,16 @@
 /**
  * 彼方虚拟邮局 · 客户端 API
  *
- * 对接【所有用户共用】的后端（默认 https://noir2.cc.cd/po）。
+ * 对接【所有用户共用】的 bifang 后端。
  * 匿名：本地一个随机 deviceId，无登录无 PII。
  */
 
-const DEFAULT_BASE = 'https://noir2.cc.cd/po';
+import { BIFANG_BASE, migratePostOfficeBase } from './bifangConfig';
+import { formatUnknownError } from '../errorSelfCheck';
+import { summarizeHtmlErrorBody } from '../networkFailureDiagnosis';
+import { packageHas } from '../iosPackage';
+
+const DEFAULT_BASE = BIFANG_BASE;
 const BASE_KEY = 'vr_po_base';
 const DEVICE_KEY = 'vr_po_device';
 
@@ -15,7 +20,7 @@ export const MAX_LETTER_CHARS = 400;
 const clipContent = (s: string): string => [...(s || '')].slice(0, MAX_LETTER_CHARS).join('');
 
 export const getPostOfficeBase = (): string => {
-    try { return (localStorage.getItem(BASE_KEY) || DEFAULT_BASE).replace(/\/+$/, ''); }
+    try { return migratePostOfficeBase(localStorage.getItem(BASE_KEY) || DEFAULT_BASE); }
     catch { return DEFAULT_BASE; }
 };
 export const setPostOfficeBase = (url: string) => {
@@ -62,6 +67,8 @@ export interface RemoteLetterStat { id: string; likes: number; dislikes: number;
 export interface RemoteAdminLetter { id: string; pen: string; content: string; lang?: string; created_at: number; reply_count: number; likes: number; dislikes: number; views: number; }
 
 async function call<T>(path: string, opts: RequestInit & { query?: Record<string, string> } = {}): Promise<T> {
+    // iOS 安装包不带漂流瓶（docs/ios-package.md）：所有邮局请求在这里拦下，导入的身份与信件原样留在本机。
+    if (!packageHas('postOffice')) throw new Error('此版本不提供彼方邮局');
     const base = getPostOfficeBase();
     const qs = opts.query ? '?' + new URLSearchParams(opts.query).toString() : '';
     const res = await fetch(`${base}${path}${qs}`, {
@@ -69,9 +76,14 @@ async function call<T>(path: string, opts: RequestInit & { query?: Record<string
         headers: { ...(opts.body ? { 'Content-Type': 'application/json' } : {}), ...(opts.headers as Record<string, string> || {}) },
         body: opts.body,
     });
-    const data = await res.json().catch(() => ({}));
+    const rawText = await res.text().catch(() => '');
+    let data: any = {};
+    try { data = rawText ? JSON.parse(rawText) : {}; } catch { /* non-json */ }
     if (!res.ok || (data && data.ok === false)) {
-        throw new Error((data && data.error) || `HTTP ${res.status}`);
+        const msg = formatUnknownError(data?.error ?? data, '')
+            || (/^\s*<(?:!doctype|html|head|body)\b/i.test(rawText) ? summarizeHtmlErrorBody(rawText).headline : rawText.trim().slice(0, 160))
+            || `HTTP ${res.status}`;
+        throw new Error(msg);
     }
     return data as T;
 }
@@ -146,17 +158,6 @@ export const PostOffice = {
     },
 };
 
-// ── 备份用：把邮局的本机配置随「设置 → 导出/导入备份」一起带走 ──────────
-// 带的是【身份 deviceId】（决定"我寄出的信"的归属）和【后端地址】；
-// admin token 是后端管理凭证，故意不写进可被分享的备份里，避免泄露。
-export function exportPostOfficeLocal(): Record<string, string> | undefined {
-    try {
-        const out: Record<string, string> = {};
-        const dev = localStorage.getItem(DEVICE_KEY); if (dev) out[DEVICE_KEY] = dev;
-        const base = localStorage.getItem(BASE_KEY); if (base) out[BASE_KEY] = base;
-        return Object.keys(out).length ? out : undefined;
-    } catch { return undefined; }
-}
 export function importPostOfficeLocal(data: Record<string, string> | null | undefined): void {
     if (!data || typeof data !== 'object') return;
     try {

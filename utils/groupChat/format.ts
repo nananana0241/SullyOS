@@ -9,7 +9,7 @@ import { isBlobRef } from '../blobRef';
 export function messageLogText(m: Message, stickerName?: (url: string) => string): string {
     const rawText = typeof m.content === 'string' ? m.content : '';
     if (m.type === 'image') return '[图片]';
-    if (m.type === 'emoji') return `[表情包: ${stickerName ? stickerName(rawText.trim()) : '表情'}]`;
+    if (m.type === 'emoji') return `[表情包: ${m.metadata?.stickerName || (stickerName ? stickerName(rawText.trim()) : '表情')}]`;
     if (m.type === 'transfer') {
         if (m.metadata?.packetReceipt) return m.metadata.packetReceipt === 'claimed' ? '[领取红包]' : '[退回红包]';
         if (m.metadata?.packet) return `[发红包: ${m.metadata.totalAmount}]`;
@@ -19,5 +19,6 @@ export function messageLogText(m: Message, stickerName?: (url: string) => string
     // 内联进 prompt 同样是纯噪声。跟 groupChat/prompts.ts 的同款兜底保持一个口径。
     const trimmed = rawText.trim();
     if (/^(data:|https?:\/\/)/i.test(trimmed) || isBlobRef(trimmed)) return '[媒体]';
-    return rawText;
+    // 双语消息只取原文侧，和私聊历史 cleanApiMessages 同一口径。
+    return rawText.replace(/\s*%%BILINGUAL%%[\s\S]*$/i, '');
 }

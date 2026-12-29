@@ -1,4 +1,4 @@
-import React, { useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { ImageSquare } from '@phosphor-icons/react';
 import {
   isAvatarTouchGesture,
@@ -6,6 +6,7 @@ import {
   type AvatarTouchHit,
 } from '../../utils/avatarTouch';
 import { useBlobRefUrl } from '../../utils/blobRef';
+import { RolePlacementTouchLock } from '../call/RolePlacement';
 
 interface StaticCompanionPortraitProps {
   value?: string;
@@ -29,6 +30,9 @@ const StaticCompanionPortrait: React.FC<StaticCompanionPortraitProps> = ({
   testId = 'companion-static-portrait-stage',
 }) => {
   const imageUrl = useBlobRefUrl(value);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => setFailed(false), [imageUrl]);
+  const callTouchLock = React.useContext(RolePlacementTouchLock);
   const pointerRef = useRef<{
     id: number;
     x: number;
@@ -41,18 +45,22 @@ const StaticCompanionPortrait: React.FC<StaticCompanionPortraitProps> = ({
   const offsetX = spriteConfig?.x || 0;
   const offsetY = spriteConfig?.y || 0;
 
-  if (!imageUrl) return (
+  if (!imageUrl || failed) return (
     <div className="absolute inset-0 flex items-center justify-center px-8 text-center text-xs text-white/55">
-      <div><ImageSquare size={30} className="mx-auto mb-2" />请导入 PNG / GIF，或选择已有的见面立绘</div>
+      <div><ImageSquare size={30} className="mx-auto mb-2" />{failed ? '图片无法加载' : '请导入 PNG / GIF，或选择已有的见面立绘'}</div>
     </div>
   );
 
   return (
-    <div className="pointer-events-none absolute inset-0 flex items-end justify-center overflow-hidden px-[4%] pb-[2%]" data-testid={testId}>
+    <div className={`pointer-events-none absolute inset-0 flex items-end justify-center ${callTouchLock ? '' : 'overflow-hidden'} px-[4%] pb-[2%]`} data-testid={testId}>
       <img
         src={imageUrl}
         alt={`${characterName}的${surfaceLabel}`}
         draggable={false}
+        onError={() => {
+          console.warn('[陪伴形象] 图片加载失败');
+          setFailed(true);
+        }}
         className={`pointer-events-auto max-h-[96%] max-w-full select-none object-contain drop-shadow-[0_18px_35px_rgba(0,0,0,.38)] ${touchEnabled ? 'cursor-pointer' : 'cursor-default'}`}
         style={{
           transform: `translate(${offsetX}%, ${offsetY}%) scale(${scale})`,
@@ -81,13 +89,17 @@ const StaticCompanionPortrait: React.FC<StaticCompanionPortraitProps> = ({
         onPointerUp={event => {
           const pointer = pointerRef.current;
           pointerRef.current = null;
-          if (!onAvatarTouch || !pointer || pointer.id !== event.pointerId) return;
+          if (!onAvatarTouch || !pointer || pointer.id !== event.pointerId || (event.pointerType === 'touch' && callTouchLock?.current)) return;
           const durationMs = Date.now() - pointer.startedAt;
           if (!isAvatarTouchGesture(pointer.maxDistance, durationMs, true)) return;
           const rect = event.currentTarget.getBoundingClientRect();
-          const stageRect = event.currentTarget.parentElement?.getBoundingClientRect() || rect;
-          const portraitX = Math.max(0, Math.min(1, (event.clientX - rect.left) / Math.max(1, rect.width)));
-          const portraitY = Math.max(0, Math.min(1, (event.clientY - rect.top) / Math.max(1, rect.height)));
+          const stageRect = (callTouchLock ? event.currentTarget.closest('[data-call-touch-surface]') ?? event.currentTarget.closest('.call-placement-host') : event.currentTarget.parentElement)?.getBoundingClientRect() || rect;
+          const portraitX = Math.max(0, Math.min(1, callTouchLock
+            ? event.nativeEvent.offsetX / Math.max(1, event.currentTarget.clientWidth)
+            : (event.clientX - rect.left) / Math.max(1, rect.width)));
+          const portraitY = Math.max(0, Math.min(1, callTouchLock
+            ? event.nativeEvent.offsetY / Math.max(1, event.currentTarget.clientHeight)
+            : (event.clientY - rect.top) / Math.max(1, rect.height)));
           const normalizedX = Math.max(0, Math.min(1, (event.clientX - stageRect.left) / Math.max(1, stageRect.width)));
           const normalizedY = Math.max(0, Math.min(1, (event.clientY - stageRect.top) / Math.max(1, stageRect.height)));
           const target = resolveAvatarTouchTarget([], portraitY, portraitX);

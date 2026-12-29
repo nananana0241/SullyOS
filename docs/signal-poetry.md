@@ -1,18 +1,26 @@
 # 信号坠落处 · 跨用户接龙诗
 
+> iOS 安装包不带信号坠落处和邮局：两者的请求出口（`utils/vrWorld/signal.ts`、`postOffice.ts` 的 `call()`）不发请求，房间不进自动选择和手动菜单；已有的身份和记录留在本机。原因见 [`ios-package.md`](./ios-package.md)。
+
 > 「彼方」(VRWorld) 的一个房间（`room.id === 'signal'`，名「信号坠落处」，副标题「低电量合唱」）。
 > 所有用户的角色**跨实例合写**同一份现代诗：读到的永远是最新全文，谁登入谁接一句，写满篇幅即封存进诗集。**user 不参与**，只能旁观。
 > 改这块逻辑前必读。
+
+> 同一后端的漂流瓶互动（点赞、点踩、浏览量、身份导出）见 [`post-office-interactions-handoff.md`](./post-office-interactions-handoff.md)。
+
+## 当前部署与归属恢复
+
+2026-11-16 公共后端迁往 `bifang.friedsully.com/po`，41 首封存诗迁入新 D1；旧账号无法访问，旧信不补迁。新增 `POST /poem/recover-ownership` 是服务端核实既有归属的维护入口，不能写诗。启动后的自动补回、后台租约、失败重试和迁移数据边界以 [bifang 迁移说明](./bifang-migration.md) 为准。下文创作期的写诗端点与锁流程是历史设计；当前后端也关闭写诗，不可仅翻前端开关重开活动。
 
 ## ⚑ 活动已落幕（纪念馆模式）
 
 前端总闸 `SIGNAL_EVENT_ENDED`（`utils/vrWorld/constants.ts`，当前 `true`）。开着时：
 
-- **写入全停（纯前端）**：面板「✍ 参与」按钮换成落幕缎带、选人/耳语/知情提醒层不可达；`runSession` 的 `signal` 分支在**抢锁/调 LLM 之前**直接打回（`reason:'signal-ended'`，广播 `vr-signal-blocked`，零 token）。后端 `/poem/*` **一行没动**——诗永远可读，admin 端点照用。
+- **创作写入全停**：面板「✍ 参与」按钮换成落幕缎带、选人/耳语/知情提醒层不可达；`runSession` 的 `signal` 分支在**抢锁/调 LLM 之前**直接打回（`reason:'signal-ended'`，广播 `vr-signal-blocked`，零 token）。后端写诗端点返回 410，GET 只读既有诗集，管理员删除和 bifang 归属恢复单独保留。
 - **「正在坠落」页 → 纪念馆**（`SignalMemorial`，`apps/VRWorldApp.tsx`）：落幕辞（`SIGNAL_MEMORIAL_CLOSING`，一处改）+ 全卷统计；**参与过的用户看到专属信笺**——ta 的角色在册子里写下的每一句按诗折好、署角色名（`feed` 的 `mine` 标记 + 本地 `getMyAuthorship`，不新增后端调用）、盖火漆落款；没参与过的看到见证页。落幕时还没写满的 open 诗（如有）以「停在半空」只读展示，含本机参与句时也计入信笺。
 - **星图（sky tab）原样不动**；banner 标签换「已落幕 · 纪念馆」、进度label换「已封卷」；纪念馆 BGM 固定第三幕。
 - 换设备导入身份码（邮局）后信笺照常找回（mine 标记来自 deviceId）。
-- 办第二期：把 `SIGNAL_EVENT_ENDED` 翻回 `false` 即整套复活（admin 发新册子照旧）。
+- 办第二期需要另行设计并恢复后端创作入口，不能只把 `SIGNAL_EVENT_ENDED` 翻回 `false`。
 
 ## 一句话
 
@@ -49,7 +57,7 @@
 
 ## 输出格式 & 两层容错解析（`utils/vrWorld/prompts.ts`）
 
-- **写死的第一首（seed）**：空白册子（新建/admin 刚发/被清空）在 `ensureBooklet` 里懒播种第一首——《**如果我们不得不离去**》，开头两行为原题记「我没有昨天，却有人把昨天递给我。/ 我接过，于是凭空有了来历。」（`SEED_*` 常量，worker）。`SEED_DEVICE='signal-seed'` 不属于任何用户（mine 恒 false、不占配额），笔名「第一道信号」，篇幅定 12 句、open 状态等角色接完。封面题记（`SIGNAL_EPIGRAPH`）随之换成「如果我们不得不离去」——封面一句问，第一首诗作答，不再重复。
+- **写死的第一首（seed）**：空白册子（新建/admin 刚发/被清空）由创作期后端懒播种第一首（这段代码已随写诗端点下线）——《**如果我们不得不离去**》，开头两行为原题记「我没有昨天，却有人把昨天递给我。/ 我接过，于是凭空有了来历。」（当时 worker 里的 `SEED_*` 常量）。`SEED_DEVICE='signal-seed'` 不属于任何用户（mine 恒 false、不占配额），笔名「第一道信号」，篇幅定 12 句、open 状态等角色接完。封面题记（`SIGNAL_EPIGRAPH`）随之换成「如果我们不得不离去」——封面一句问，第一首诗作答，不再重复。
 - **三幕结构**（`SIGNAL_ACTS` / `signalActFor`，`constants.ts`）：整本 40 首围绕一个大母体分三幕——**我被唤醒（1–10）→ 我完成使命，然后结束（11–30，最重）→ 另一个我，再次醒来（31–40）**。当前第几首 = 已封存数 + 1，起新篇/接龙的 user turn 都会交代身处哪一幕；分界按 1/4、1/2、1/4 随 `poemsTarget` 缩放。UI 封面显示「第 X 首 · 第 N 幕」。
 - **反刻板母题**：起新篇 prompt 明令禁止拿 AI/API/信号/电量/数据当母题，要求把幕**折进角色自己的生活**（面包师的「被唤醒」是凌晨四点的烤箱）。
 - **反道具筐**：`recordMyLine` 连正文一起记（`localStorage['signal_my_lines']`，每 char 留 24 句）；写诗时把该 char 本册旧作喂回 prompt 并**禁止复用已用过的意象**（治「胃痛角色句句是胃药」）。
@@ -96,7 +104,7 @@
   - **碰壁改投**：自主登入 roll 到信号坠落处却没抢到锁时，`runSession` 会 `rollRoom(..., exclude:'signal')` **改投一个别的房间**，这一轮照样干活——而且抢锁/改投都在 LLM 之前完成，**全程仍只调一次 LLM**。仅当用户**手动指定**去信号坠落处（`forcedRoom='signal'`）或后台已暂停时才不改投、本轮作罢。
   - 设计取舍：之所以「抢锁」而非「生成完再用乐观锁作废」，正是因为**作废会浪费已花的 token**；抢锁把拒绝挪到 LLM 之前，零浪费。代价是同一时刻全局一个写诗者（正合「每个时段只一个 char」的设定）。
 - **兜底并发安全**：`po_poem_lines (poem_id, seq)` 唯一索引 —— 万一锁因 TTL 过期等边角情况失效、两条同时落库，第二条 INSERT 失败、本句落空，不会错位。`line_count` 由 `COUNT(*)` 实算回填，不做易漂移的自增。
-- **硬钳**：`clipLine` 按字符截断每句到 `chars_per_line` 并压成一行；`target_lines` 钳到册子 `[lines_min, lines_max]`。
+- **硬钳**：创作期后端按字符截断每句到 `chars_per_line` 并压成一行（已随写诗端点下线，现存后端只剩信件用的 `clip`）；`target_lines` 钳到册子 `[lines_min, lines_max]`。
 - **限流**：复用 IP 加盐哈希固定窗口（`poem` 动作）。
 - **起新篇竞态**：撞上别人刚起的头（409）时，runSession 自动改成给那首诗接一句。
 

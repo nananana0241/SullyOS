@@ -15,7 +15,12 @@ import type {APIConfig,CharacterProfile,UserProfile} from '../../types';
 import type {HomeEditor} from './editor.js';
 import type {HomeRecord} from './types';
 import {homeRecords,makeHomeRecord,editHomeRecord} from '../../utils/homeRecords';
+import {describeGenerationError} from '../../utils/generationRuns';
+import {bindLlmRetryNotice} from '../../utils/llmRetryNotice';
+import {useLlmRetryNotice} from '../../hooks/useLlmRetryNotice';
+import {logShownInPlace} from '../../utils/requestFailure';
 import {generateHomeReply} from '../../utils/homeConversation';
+import {runHomeSocialRound} from '../../utils/homeSocialRound';
 import './homeLife.css';
 import {isScheduleFeatureOn} from '../../utils/scheduleFeature';
 import HomeScheduleTip from './HomeScheduleTip';
@@ -33,15 +38,18 @@ export default function HomeLifePanel({editor,character,user,api,conversationCon
  },[character?.id,panel]);
  useEffect(()=>()=>onBusyChange?.(false),[onBusyChange]);
  const [draft,setDraft]=useState(''),[busy,setBusy]=useState(false),[error,setError]=useState(''),[filter,setFilter]=useState('all'),[limit,setLimit]=useState(40),[revision,refresh]=useState(0);
+ const retryNotice=useLlmRetryNotice('home:'+character?.id);
  useEffect(()=>{onBusyChange?.(busy);},[busy,onBusyChange]);
- const [editing,setEditing]=useState<string>(),[editText,setEditText]=useState(''),[removed,setRemoved]=useState<{record:HomeRecord;index:number}>();
+ const [editing,setEditing]=useState<string>(),[editText,setEditText]=useState(''),[removed,setRemoved]=useState<{record:HomeRecord;index:number}>(),[confirmingRetryId,setConfirmingRetryId]=useState<string|null>(null);
+ useEffect(()=>{setConfirmingRetryId(null);},[panel,character?.id]);
  const controller=useRef<AbortController>(),alive=useRef(true),list=useRef<HTMLDivElement>(null),sheet=useRef<HTMLElement>(null);
  const automaticRequest=useRef(false);
  const conversationEnd=useRef<((seconds?:number)=>void)>();
  const [replyStage,setReplyStage]=useState('准备上下文');
+ const panelRef=useRef(panel);panelRef.current=panel;
  const [retry,setRetry]=useState<{userId:string;replyId?:string}>();
  useEffect(()=>{alive.current=true;return()=>{alive.current=false;controller.current?.abort(new DOMException('已离开家园或家园界面重新加载','AbortError'));conversationEnd.current?.();};},[]);
- useEffect(()=>{const stop=()=>{if((!active||document.hidden)&&automaticRequest.current)controller.current?.abort(new DOMException('已离开家园，停止自动开口','AbortError'));};stop();document.addEventListener('visibilitychange',stop);return()=>document.removeEventListener('visibilitychange',stop);},[active]);
+ useEffect(()=>{const stop=()=>{if((!active||document.hidden)&&(automaticRequest.current||editor.isSocialReplyBusy?.()))controller.current?.abort(new DOMException('已离开家园，停止自动开口','AbortError'));};stop();document.addEventListener('visibilitychange',stop);return()=>document.removeEventListener('visibilitychange',stop);},[active]);
  useEffect(()=>{if(!panel)return;refresh(n=>n+1);const timer=setInterval(()=>refresh(n=>n+1),1500);return()=>clearInterval(timer);},[panel]);
  useEffect(()=>{if(panel&&panel!=='interact'&&!(presentation==='homely'&&panel==='chat'))sheet.current?.querySelector<HTMLButtonElement>('button')?.focus();},[panel,presentation]);
  const home=editor.getState?.(),records=homeRecords(home),scene=editor.getHomeScene();
@@ -68,23 +76,29 @@ export default function HomeLifePanel({editor,character,user,api,conversationCon
   if(controller.current||!character||!user||!api)return;
   const all=current(),input=all.find(e=>e.id===userId),old=replyId?all.find(e=>e.id===replyId):undefined;
   if(!input)return;
-  const snapshot=editor.getHomeScene();
+  const snapshot=editor.getResidentScene?.(character.id)??editor.getHomeScene();
   if(!replyId&&!snapshot.present){setError('到角色所在的房间，再当面聊聊吧');return;}
-  const abort=new AbortController();automaticRequest.current=input.automatic===true;controller.current=abort;setBusy(true);setError('');setRetry(undefined);
+  setConfirmingRetryId(null);
+  const abort=new AbortController();bindLlmRetryNotice(abort.signal,'home:'+character.id);automaticRequest.current=input.automatic===true;controller.current=abort;setBusy(true);setError('');setRetry(undefined);
   conversationEnd.current?.();const endConversation=replyId?undefined:editor.beginHomeConversation?.();conversationEnd.current=endConversation;let speakingSeconds=0;
   let timeout:ReturnType<typeof setTimeout>|undefined;
-  const onStage=(stage:string)=>{if(abort.signal.aborted)return;setReplyStage(stage);clearTimeout(timeout);timeout=setTimeout(()=>abort.abort(new DOMException(stage+'等待超过 120 秒，可重试','TimeoutError')),120000);};
+  const onStage=(stage:string)=>{if(abort.signal.aborted)return;setReplyStage(stage);clearTimeout(timeout);timeout=setTimeout(()=>abort.abort(new DOMException(stage+'超过 120 秒。请重试。','TimeoutError')),120000);};
   onStage('准备上下文');
   let resolveOrigin!:(origin:SecretNoteOrigin|undefined)=>void;
   const secretOrigin=new Promise<SecretNoteOrigin|undefined>(resolve=>{resolveOrigin=resolve;});
   let savedReply=false;
   const replyRecord=old||makeHomeRecord({kind:'message',source:'model',actor:'character',text:'',roomId:input.roomId,roomName:input.roomName,replyTo:userId});
   try{
+   if(!replyId&&(snapshot.participants?.filter(p=>p.id!=='user').length||0)>1){
+    endConversation?.(0);conversationEnd.current=undefined;editor.setSocialReplyBusy(true);
+    await runHomeSocialRound({editor,owner:character,user,api,inputId:userId,signal:abort.signal,context:{...conversationContext,musicSnapshot:loadMusicPlaybackSnapshot()},onStage,commit:update});
+    savedReply=true;resolveOrigin(undefined);return;
+   }
    const history=all.slice(0,all.findIndex(e=>e.id===userId)+1);
    const result=await awaitHomeStage(abort.signal,()=>generateHomeReply({secretOrigin,onStage,context:{...conversationContext,musicSnapshot:loadMusicPlaybackSnapshot()},char:{...character,home3D:editor.getState?.()??character.home3D},initiative:input.initiative,automatic:input.automatic,user,api,scene:replyId?{...snapshot,present:true,actions:[],roomId:input.roomId,roomName:input.roomName}:snapshot,records:history,regenerating:!!replyId,signal:abort.signal}));
    if(abort.signal.aborted||!alive.current)return;
    const latest=current();
-   if(latest.find(e=>e.id===userId)?.text!==input.text||replyId&&latest.find(e=>e.id===replyId)?.text!==old?.text)throw Error('这段记录已修改，本次回复未覆盖它');
+   if(latest.find(e=>e.id===userId)?.text!==input.text||replyId&&latest.find(e=>e.id===replyId)?.text!==old?.text)throw Error('该记录已修改，本次回复未覆盖');
    const committedReply={...replyRecord,text:result.text};
    if(replyId)update(latest.map(e=>e.id===replyId?{...e,text:result.text,editedAt:Date.now()}:e));
    else{
@@ -93,13 +107,27 @@ export default function HomeLifePanel({editor,character,user,api,conversationCon
     const now=editor.getHomeScene();
     if(actionIds.length&&(!now.present||now.roomId!==snapshot.roomId||now.manualRevision!==snapshot.manualRevision)){actionLog.info('动作未执行：现场已变化',{present:now.present,sameRoom:now.roomId===snapshot.roomId,sameRevision:now.manualRevision===snapshot.manualRevision});setError('回复已收到，但等待期间现场发生变化，本次动作未执行');}
     if(now.present&&now.roomId===snapshot.roomId)editor.showHomeBubble?.(character.id,result.text);
-    if(!actionIds.length&&now.present&&now.roomId===snapshot.roomId&&now.manualRevision===snapshot.manualRevision){speakingSeconds=Math.min(12,Math.max(3,result.text.length/6));editor.playHomeResponse?.('model',userId);}
-    if(actionIds.length&&now.present&&now.roomId===snapshot.roomId&&now.manualRevision===snapshot.manualRevision){if(editor.performHomeActions){void editor.performHomeActions(actionIds,userId).then(outcome=>{actionLog.info('动作计划结束',{outcome});if(alive.current&&outcome==='unavailable')setError('回复已收到，动作计划有一步无法执行，已停在该步骤');}).catch(()=>{if(alive.current)setError('动作计划未能完成');});}else{const outcome=editor.performHomeAction(actionIds[0],'model',userId);if(outcome==='unavailable')setError('回复已收到，不过现在的空间没能执行这个动作');}}
+    if(!actionIds.length&&now.present&&now.roomId===snapshot.roomId&&now.manualRevision===snapshot.manualRevision){
+     speakingSeconds=Math.min(12,Math.max(3,result.text.length/6));editor.playHomeResponse?.('model',userId);
+    }
+    if(actionIds.length&&now.present&&now.roomId===snapshot.roomId&&now.manualRevision===snapshot.manualRevision){
+     if(editor.performHomeActions){
+      void editor.performHomeActions(actionIds,userId).then(outcome=>{
+       actionLog.info('动作计划结束',{outcome});
+       if(!alive.current||outcome==='completed')return;
+       setError(outcome==='cancelled'?'刚才的动作已中断，请在角色所在的房间再试。':'动作停在了无法执行的一步。请确认目标位置和进出通道空着，并把手动操控切回自己。');
+      }).catch(()=>{if(alive.current)setError('动作计划未能完成');});
+     }else if(editor.performHomeAction(actionIds[0],'model',userId)==='unavailable')setError('回复已收到，不过现在的空间没能执行这个动作');
+    }
    }
    savedReply=true;
    void waitForHomeSecretOrigin(character.id,[input,committedReply],abort.signal).then(resolveOrigin);
-  }catch(e){if(alive.current){setError(abort.signal.aborted?(abort.signal.reason?.message||'回复已停止，可重试'):e instanceof Error?e.message:'暂时没收到回复');setRetry({userId,replyId});if(input.initiative)onPanel('chat');}}
-  finally{if(!savedReply)resolveOrigin(undefined);endConversation?.(abort.signal.aborted?0:speakingSeconds);clearTimeout(timeout);if(controller.current===abort)controller.current=undefined;if(alive.current){setBusy(false);refresh(n=>n+1);}}
+  }catch(e){if(alive.current){const reason=abort.signal.aborted?abort.signal.reason:e,stopped=reason?.name==='AbortError',failure=stopped?null:describeGenerationError(reason);
+   if(!stopped)logShownInPlace('[Home3D] 当面回复失败',reason);
+   setError(failure?failure.title+'。'+failure.action:reason?.message||'已停止回复');setRetry({userId,replyId});
+   // 收起聊天时打开它显示原因；角色自己开口失败不打断用户
+   if(!stopped&&!input.automatic&&!panelRef.current)onPanel('chat');}}
+  finally{editor.setSocialReplyBusy?.(false);if(!savedReply)resolveOrigin(undefined);endConversation?.(abort.signal.aborted?0:speakingSeconds);clearTimeout(timeout);if(controller.current===abort)controller.current=undefined;if(alive.current){setBusy(false);refresh(n=>n+1);}}
  };
  const handledInitiative=useRef<string>();
  useEffect(()=>{if(!initiative||handledInitiative.current===initiative.id)return;handledInitiative.current=initiative.id;
@@ -115,8 +143,8 @@ export default function HomeLifePanel({editor,character,user,api,conversationCon
  const remove=(record:HomeRecord)=>{controller.current?.abort(new DOMException('家园记录已修改，取消旧回复','AbortError'));const all=current();setRemoved({record,index:all.findIndex(e=>e.id===record.id)});update(all.filter(e=>e.id!==record.id));};
  const restore=()=>{if(!removed)return;const all=current();all.splice(Math.min(removed.index,all.length),0,removed.record);update(all);setRemoved(undefined);};
  const sourceName={user:'手动',local:'自主',model:'模型'};
- const title=panel==='mood'?`${character?.name||'TA'}的心情`:panel==='chat'?`和${character?.name||'TA'}聊聊`:panel==='journal'?'家里的日常':'我的家';
- if(!panel||panel==='interact')return null;
+ const title=panel==='mood'?`${character?.name||'TA'}的心情`:panel==='chat'?(editor.getPresentResidents?.().filter(p=>p.id!=='user').length>1?'大家聊聊':`和${character?.name||'TA'}聊聊`):panel==='journal'?'家里的日常':'我的家';
+ if(!panel||panel==='interact'||panel==='visits')return null;
  const docked=presentation==='homely'&&panel==='chat';
  return <div className={`home-life-overlay ${docked?'homely-chat':''}`} onPointerDown={e=>{if(!docked&&e.target===e.currentTarget)onPanel(null);}}>
   <section ref={sheet} className={`home-life-sheet home-life-${panel}`} aria-label={title} role="dialog" aria-modal={docked?undefined:true} onKeyDown={e=>{if(e.key==='Escape'){e.stopPropagation();onPanel(null);}if(e.key==='Tab'&&!docked){const items=[...e.currentTarget.querySelectorAll<HTMLElement>('button:not(:disabled),textarea:not(:disabled),input:not(:disabled),summary')].filter(el=>el.getClientRects().length);const first=items[0],last=items.at(-1);if(e.shiftKey&&document.activeElement===first){e.preventDefault();last?.focus();}else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first?.focus();}}}}>
@@ -127,6 +155,7 @@ export default function HomeLifePanel({editor,character,user,api,conversationCon
    </div>:panel==='more'?<div className="home-menu-grid island-menu-grid">
     {[
      {label:'宠物',tone:'mint',note:'照顾伙伴、装扮与小记',Icon:PawPrint,run:()=>{onPanel(null);trackHomeFeature('pets');editor.openPets();}},
+     ...(presentation==='home'?[{label:'邀请与串门',tone:'sky',note:'一起住、约个时间来玩',Icon:Users,run:()=>onPanel('visits')}]:[]),
      {label:'布置房间',tone:'butter',note:'家具与装修',Icon:PaintBrush,run:()=>{onPanel(null);trackHomeFeature('edit');editor.openPanel('decorate');}},
      ...(onFigures?[{label:'手办柜',tone:'rose',note:'双方形象',Icon:House,run:()=>{onPanel(null);onFigures();}}]:[]),
      ...(onDefinition?[{label:'家园设定',tone:'sky',note:'我们的共同空间',Icon:BookOpen,run:()=>{onPanel(null);onDefinition();}}]:[]),
@@ -144,17 +173,20 @@ export default function HomeLifePanel({editor,character,user,api,conversationCon
      {panel==='journal'&&records.length>limit&&<button className="home-load-more" onClick={()=>setLimit(n=>n+40)}>更早的日常</button>}
      {!entries.length&&<div className="home-life-empty"><ChatCircle size={36}/><p>{panel==='chat'?'聊点什么，让这里有你们的声音。':'一起做过的事，会慢慢留在这里。'}</p></div>}
      {entries.map(e=><article key={e.id} className={`home-record home-record-${e.kind} home-record-${e.actor}`}>
-      <div className="home-record-meta"><span>{e.kind!=='message'&&<span className="home-event-mark" aria-label="行动">◇ </span>}{e.actor==='user'?user?.name||'你':character?.name||'TA'}{panel==='journal'?` · ${sourceName[e.source]}`:''}{e.editedAt?' · 已编辑':''}</span><time>{new Date(e.at).toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'})} · {e.roomName}</time></div>
+      <div className="home-record-meta"><span>{e.kind!=='message'&&<span className="home-event-mark" aria-label="行动">◇ </span>}{e.actorName||(e.actor==='user'?user?.name||'你':character?.name||'TA')}{panel==='journal'?` · ${sourceName[e.source]}`:''}{e.editedAt?' · 已编辑':''}</span><time>{new Date(e.at).toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'})} · {e.roomName}</time></div>
       {editing===e.id?<form onSubmit={event=>{event.preventDefault();if(!editText.trim())return;controller.current?.abort(new DOMException('家园记录已修改，取消旧回复','AbortError'));update(editHomeRecord(current(),e.id,editText));setEditing(undefined);}}><textarea aria-label="编辑记录" value={editText} maxLength={8000} onChange={event=>setEditText(event.target.value)}/><div className="home-record-edit-actions"><button type="button" onClick={()=>setEditing(undefined)}>取消</button><button type="submit"><Check/>保存</button></div></form>:<p>{e.text}</p>}
-      <details className="home-record-menu"><summary aria-label="记录操作"><DotsThree size={22}/></summary><div>
-       <button disabled={busy} onClick={()=>{setEditing(e.id);setEditText(e.text);}}><PencilSimple/>编辑</button>
-       <button disabled={busy} onClick={()=>remove(e)}><Trash/>删除</button>
-       {e.kind==='message'&&e.actor==='character'&&e.replyTo&&records.some(r=>r.id===e.replyTo)&&<button disabled={busy||!api} title="重写回复，不重放动作" onClick={()=>void reply(e.replyTo!,e.id)}><ArrowCounterClockwise/>重新回复</button>}
+      <details className="home-record-menu" onToggle={event=>{if(!event.currentTarget.open&&confirmingRetryId===e.id)setConfirmingRetryId(null);}}><summary aria-label="记录操作"><DotsThree size={22}/></summary><div>
+       <button disabled={busy} onClick={()=>{setConfirmingRetryId(null);setEditing(e.id);setEditText(e.text);}}><PencilSimple/>编辑</button>
+       <button disabled={busy} onClick={()=>{setConfirmingRetryId(null);remove(e);}}><Trash/>删除</button>
+       {e.kind==='message'&&e.actor==='character'&&(!e.actorId||e.actorId===character?.id)&&e.replyTo&&records.some(r=>r.id===e.replyTo)&&(confirmingRetryId===e.id?<>
+        <button disabled={busy||!api} onClick={()=>{setConfirmingRetryId(null);void reply(e.replyTo!,e.id);}} style={{color:'#c2410c',fontWeight:600}}><ArrowCounterClockwise/>确认重写</button>
+        <button type="button" onClick={()=>setConfirmingRetryId(null)}><X/>取消</button>
+       </>:<button disabled={busy||!api} title="重写回复，不重放动作" onClick={()=>setConfirmingRetryId(e.id)}><ArrowCounterClockwise/>重新回复</button>)}
        {e.kind==='message'&&e.actor==='user'&&!records.some(r=>r.replyTo===e.id)&&<button disabled={busy||!api||!scene.present} onClick={()=>void reply(e.id)}><ArrowCounterClockwise/>补回回复</button>}
       </div></details>
      </article>)}
      
-     {busy&&<p className="home-typing" role="status">{character?.name} · {replyStage}<span>…</span><button onClick={()=>controller.current?.abort(new DOMException('用户点击停止家园回复','AbortError'))}>停止</button></p>}
+     {busy&&<p className="home-typing" role="status">{editor.isSocialReplyBusy?.()?'':character?.name+' · '}{retryNotice||replyStage}<span>…</span><button onClick={()=>controller.current?.abort(new DOMException('已停止回复','AbortError'))}>停止</button></p>}
     </div>
     {removed&&<div className="home-life-notice">已移除一条记录<button onClick={restore}>撤销</button></div>}
     {error&&<div role="alert" className="home-life-notice">{error}{retry&&<button disabled={busy} onClick={()=>void reply(retry.userId,retry.replyId)}>重试</button>}</div>}

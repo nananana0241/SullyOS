@@ -1,3 +1,7 @@
+import {isSeasonalSocial,poseSeasonalSocial,seasonalExpression} from './seasonalSocial';
+import {loadHalloweenProps} from './halloweenProps';
+import {christmasMotions,isChristmasMotion} from './christmasMotions';
+import {isFaceSocial} from './faceSocialContact';
 import {actionExpression} from './actionExpression';
 import * as T from 'three';
 import type {ChibiVisitor} from './visitor';
@@ -6,14 +10,19 @@ import {contactSolver} from './socialContact';
 import {furniturePalm} from './furnitureMotion';
 import {createSocialProp} from './socialProps';
 import {isIntimacy,isPrincessCarry,poseIntimacy} from './intimacyMotion';
+import {prepareCarryFrame,carryCaptureWeight} from './princessCarry';
 import {splitMotionHeading} from './motionHeading';
 export {motionCategories} from './selectedMotions';
 export type SocialAction=string;
-export const socialActions=Object.fromEntries(selectedMotions.map(e=>[e.id,{...e,duration:e.duration+1.2}]));
+export const socialActions=Object.fromEntries([...selectedMotions,...christmasMotions].map(e=>[e.id,{...e,duration:e.duration+1.2}]));
 export interface SocialResident {id:string;visitor:ChibiVisitor}
+// A photo can freeze a live gesture. Temporarily return to its first frame
+// before staging another pose so a held prop or lifted hem cannot appear twice.
+const liveChristmas=new WeakMap<object,()=>()=>void>();
+export function pauseChristmasForPhoto(visitor:ChibiVisitor){return visitor.rig&&liveChristmas.get(visitor.rig)?.();}
 const yAxis=new T.Vector3(0,1,0),smooth=T.MathUtils.smootherstep;
 /** Both roles share a clock and capture transform. Observers stay independent. */
-export function createSocialScene(residents:SocialResident[],options:{facingTarget?:T.Vector3;pinned?:{id:string;pose:any};onComplete?:()=>void;canPlace?:(paths:T.Vector3[][])=>boolean;canPerform?:(paths:T.Vector3[][])=>boolean;origins?:T.Vector3[];findPath?:(from:T.Vector3,to:T.Vector3)=>T.Vector3[]|null}={}){
+export function createSocialScene(residents:SocialResident[],options:{canInteract?:(action:string,a:string,b?:string)=>boolean;facingTarget?:T.Vector3;pinned?:{id:string;pose:any};onComplete?:()=>void;canPlace?:(paths:T.Vector3[][])=>boolean;canPerform?:(paths:T.Vector3[][])=>boolean;origins?:T.Vector3[];findPath?:(from:T.Vector3,to:T.Vector3)=>T.Vector3[]|null}={}){
  if(new Set(residents.map(r=>r.id)).size!==residents.length)throw Error('Duplicate resident ID');
  if(residents.some(r=>!!r.visitor.rig!==!!residents[0]?.visitor.rig))throw Error('A home must use one body type');
  const states=new Map(residents.map(r=>[r.id,{...r,solver:contactSolver(r.visitor),home:r.visitor.root.position.clone(),rotation:r.visitor.root.quaternion.clone()}]));
@@ -23,6 +32,7 @@ export function createSocialScene(residents:SocialResident[],options:{facingTarg
  const pinnedPosition=pinnedState?.home.clone(),pinnedRotation=pinnedState?.rotation.clone();
  const holdPinned=()=>{if(pinnedState&&pinned){pinnedState.visitor.root.position.copy(pinnedPosition!);pinnedState.visitor.root.quaternion.copy(pinnedRotation!);pinnedState.visitor.animate(0,'idle','seated',pinned.pose);}};
  let prop:ReturnType<typeof createSocialProp>=null;
+ let christmasPose:ReturnType<typeof import('./christmasMotionPose').createChristmasPose>|undefined;
  const finish=()=>{for(const r of states.values())r.visitor.finishPose();};
  function locations(s:Session,time:number){
   const points=s.clip.actors.map(a=>{const f=T.MathUtils.clamp((pinned?0:time)/a.duration,0,1)*(a.times.length-1),i=Math.floor(f),j=Math.min(i+1,a.times.length-1);return new T.Vector3().fromArray(a.positions,i*3).lerp(new T.Vector3().fromArray(a.positions,j*3),f-i).sub(s.sourceOrigin).setY(0).multiplyScalar(s.scale).applyQuaternion(s.rotation).add(s.origin);});
@@ -80,6 +90,7 @@ export function createSocialScene(residents:SocialResident[],options:{facingTarg
   if(!session){for(const r of states.values())if(r.id!==pinned?.id)r.visitor.animate(0,'idle');holdPinned();finish();return;}
   const s=session;
   if(s.time<s.approach){
+   christmasPose?.sample(0);
    s.ids.forEach((id,i)=>{if(id===pinned?.id){holdPinned();return;}const v=states.get(id)!.visitor,path=s.paths[i],lengths=path.slice(1).map((p,j)=>p.distanceTo(path[j])),total=lengths.reduce((a,b)=>a+b,0);let distance=total*s.time/s.approach,index=0;while(index<lengths.length-1&&distance>lengths[index])distance-=lengths[index++];const from=path[index],to=path[index+1]??from;
     v.root.position.copy(from).lerp(to,lengths[index]?distance/lengths[index]:0);
     if(total>.01){const q=new T.Quaternion().setFromAxisAngle(yAxis,Math.atan2(to.x-from.x,to.z-from.z));v.root.quaternion.copy(s.turns[i]).slerp(q,smooth(s.time,0,.2));v.animate(s.time,'walk');}else v.animate(s.time,'idle');
@@ -91,6 +102,7 @@ export function createSocialScene(residents:SocialResident[],options:{facingTarg
   both.forEach((r,i)=>{
    if(r.id===pinned?.id){holdPinned();if(!isIntimacy(s.action))r.visitor.applySelectedFrame(frames[i],weight,pinned.pose);r.visitor.root.updateWorldMatrix(true,true);return;}
    r.visitor.root.position.copy(points[i]);const path=s.paths[i],last=path.at(-1)!,previous=path.at(-2)??last,turn=last.distanceTo(previous)>.001?new T.Quaternion().setFromAxisAngle(yAxis,Math.atan2(last.x-previous.x,last.z-previous.z)):s.turns[i];r.visitor.root.quaternion.copy(turn).slerp(s.rotation,smooth(actionTime,0,.6));
+   if(christmasPose){christmasPose.sample(sourceTime);return;}
    if(r.visitor.rig&&['cmu-22_07','cmu-22_05','cmu-22_04','cmu-22_09'].includes(s.action))for(const n of ['hips','spine','chest','neck','head']){
     const q=frames[i].rotations[n],e=new T.Euler().setFromQuaternion(q,'YXZ'),limit=n==='head'?.08:n==='neck'?.06:n==='hips'?.04:.05;
     e.x=T.MathUtils.clamp(e.x,-limit,limit);e.z=T.MathUtils.clamp(e.z,-limit,limit);q.setFromEuler(e);
@@ -102,10 +114,23 @@ export function createSocialScene(residents:SocialResident[],options:{facingTarg
     const bend=T.MathUtils.clamp((difference-.15)*2.5,0,.78);
     if(bend){for(const side of ['L','R'])for(const [joint,angle] of [['thigh',-bend],['shin',bend*2],['foot',-bend]] as const)frames[i].rotations[`${side}_${joint}`].multiply(new T.Quaternion().setFromAxisAngle(new T.Vector3(1,0,0),angle));frames[i].position.y-=1-Math.cos(bend);}
    }
-   if(isIntimacy(s.action)){
+   if(isIntimacy(s.action)||isSeasonalSocial(s.action)){
     const other=points[1-i],toward=new T.Quaternion().setFromAxisAngle(yAxis,Math.atan2(other.x-points[i].x,other.z-points[i].z));
     r.visitor.root.quaternion.copy(turn).slerp(toward,smooth(actionTime,0,.6));
-    r.visitor.animate(sourceTime,'idle');
+    if(s.clip.source==='meshy-text-to-motion'){
+     if(isPrincessCarry(s.action))prepareCarryFrame(frames[i],sourceTime);
+     if(isFaceSocial(s.action)){
+      // Human torso bends place the oversized chibi head inside its partner.
+      // Compress the captured angles smoothly, retaining their changing rhythm.
+      for(const n of ['hips','spine','chest','neck','head']){
+       const q=frames[i].rotations[n],e=new T.Euler().setFromQuaternion(q,'YXZ');
+       const limit=n==='hips'?.12:n==='spine'||n==='neck'?.08:.16;
+       e.x=limit*Math.tanh(e.x/.4);e.y=.18*Math.tanh(e.y/.4);e.z=.16*Math.tanh(e.z/.4);q.setFromEuler(e);
+      }
+     }
+     r.visitor.applySelectedFrame(frames[i],weight*(isPrincessCarry(s.action)?carryCaptureWeight(sourceTime):1));
+    }
+    else r.visitor.animate(sourceTime,'idle');
    }else{
     const {heading,lean}=splitMotionHeading(frames[i].rotations.hips);
     // The sampled pelvis already contains this actor's capture heading. Put it
@@ -124,6 +149,7 @@ export function createSocialScene(residents:SocialResident[],options:{facingTarg
    }
    r.visitor.root.updateWorldMatrix(true,true);
   });
+  if(christmasPose)return;
   // The head has very different proportions from the source human. Separate
   // the actual posed head centres before solving hands, including height gaps.
   if(!pinned&&both.length===2&&both[0].visitor.rig&&!isIntimacy(s.action)){
@@ -131,17 +157,28 @@ export function createSocialScene(residents:SocialResident[],options:{facingTarg
    const needed=Math.sqrt(Math.max(0,.74**2-vertical**2)),gap=delta.length();
    if(gap<needed){if(gap<.001)delta.copy(points[1]).sub(points[0]);delta.normalize().multiplyScalar((needed-gap)/2);both[0].visitor.root.position.sub(delta);both[1].visitor.root.position.add(delta);both.forEach(r=>r.visitor.root.updateWorldMatrix(true,true));}
   }
-  if(isIntimacy(s.action)&&both[0].visitor.rig)poseIntimacy(s.action,both,sourceTime,pinned?s.ids.indexOf(pinned.id):undefined);else contacts(both,frames,weight);prop?.update(sourceTime,s.clip.duration,weight);for(const r of both)r.visitor.setActionExpression(actionTime<s.clip.duration? actionExpression(s.action,socialActions[s.action].category,socialActions[s.action].label):'neutral',sourceTime);finish();
+  if(isSeasonalSocial(s.action))poseSeasonalSocial(s.action,both,sourceTime);else if(isIntimacy(s.action)&&both[0].visitor.rig)poseIntimacy(s.action,both,sourceTime,pinned?s.ids.indexOf(pinned.id):undefined);else contacts(both,frames,weight);prop?.update(sourceTime,s.clip.duration,weight);for(const [i,r] of both.entries())r.visitor.setActionExpression(isSeasonalSocial(s.action)?seasonalExpression(s.action,sourceTime,i):actionTime<s.clip.duration? actionExpression(s.action,socialActions[s.action].category,socialActions[s.action].label):'neutral',sourceTime);finish();
  }
- const restore=()=>{prop?.dispose();prop=null;session=null;draw();};
+ const restore=()=>{
+  if(christmasPose&&session){
+   liveChristmas.delete(states.get(session.ids[0])!.visitor.rig!);
+   christmasPose.dispose();christmasPose=undefined;
+  }
+  prop?.dispose();prop=null;session=null;draw();
+ };
  return {
   get active(){return !!session;},
   async start(action:SocialAction,a:string,b?:string){
-   const entry=socialActions[action];if(!entry)throw Error('这个动作没有被选中');
+   const checkRelation=()=>{if(options.canInteract&&!options.canInteract(action,a,b))throw Error('这两位未设置浪漫关系，不能执行亲密动作');};checkRelation();
+   const entry=socialActions[action];if(!entry)throw Error('不支持该动作');
    if(!states.has(a)||entry.participants===2&&(!b||!states.has(b)||a===b))throw Error('请选择两位不同的居民');
-   if(isPrincessCarry(action)&&!states.get(a)!.visitor.rig)throw Error('公主抱需要二号素体');
+   if(isChristmasMotion(action)&&(pinned||!states.get(a)!.visitor.rig))throw Error('圣诞动作需要站立的修长体型');
+   if(isSeasonalSocial(action)&&pinned)throw Error('这段互动需要两个人先站起来');
+   if(isPrincessCarry(action)&&!states.get(a)!.visitor.rig)throw Error('公主抱需要修长体型');
    const token=++generation;restore();loading=true;
-   try{const sourceClip=await loadSelectedMotion(action);if(token!==generation)return false;
+   try{
+    const christmas=isChristmasMotion(action)?await import('./christmasMotionPose'):undefined;
+    const [sourceClip,propModels]=await Promise.all([christmas?christmas.christmasClip(action):loadSelectedMotion(action),loadHalloweenProps(action)]);if(token!==generation)return false;checkRelation();
     // This capture stores the seated recipient first and the crouching comforter second.
     // Keep semantic participant IDs (initiator, recipient) stable; only map the tracks.
     const clip=action==='cmu-22_03'?{...sourceClip,actors:[sourceClip.actors[1],sourceClip.actors[0]]}:sourceClip;
@@ -162,13 +199,24 @@ export function createSocialScene(residents:SocialResident[],options:{facingTarg
      if(options.canPlace&&!options.canPlace(moving(paths)))return false;
      const motion=both.map(()=>[] as T.Vector3[]);
      for(let t=0;t<=clip.duration+.001;t+=.1)locations(candidate,Math.min(t,clip.duration)).forEach((p,i)=>motion[i].push(p));
+     if(isFaceSocial(action))for(const path of motion){const bases=[...path];for(const p of bases)for(const [x,z] of [[.24,0],[-.24,0],[0,.24],[0,-.24]])path.push(p.clone().add(new T.Vector3(x,0,z)));}
      const perform=options.canPerform||options.canPlace;
      if(perform&&!perform(moving(motion)))return false;
      // Temporary furniture overlap must not leave the residents standing in it.
      return !options.canPlace||options.canPlace(moving(locations(candidate,clip.duration).map(p=>[p])));};
     let valid=fits();if(!valid&&pinned&&action!=='cmu-22_09'&&action!=='home-hug'){const base=rotation.clone();for(const angle of [.35,-.35,.7,-.7,1.1,-1.1,Math.PI]){candidate.rotation=base.clone().multiply(new T.Quaternion().setFromAxisAngle(yAxis,angle));if(fits()){valid=true;break;}}}if(!valid&&!pinned)for(const alternative of options.origins??[]){candidate.origin=alternative.clone();if(fits()){valid=true;break;}}
     if(!valid)throw Error(action==='cmu-22_09'?'坐着的人身后没有可站立的位置，请先给椅背后留出空地':'这段动作需要更大的空地，先移动居民或挪开家具');
-    session=candidate;prop=createSocialProp(action,both);draw();return true;
+    if(christmas){
+     const pose=christmas.createChristmasPose(both[0],action);
+     christmasPose=pose;
+     liveChristmas.set(both[0].rig!,()=>{
+      const time=candidate.time-candidate.approach-.6;
+      pose.sample(0);
+      return ()=>{if(christmasPose===pose)pose.sample(time);};
+     });
+    }
+    else prop=createSocialProp(action,both,propModels);
+    session=candidate;draw();return true;
    }finally{if(token===generation)loading=false;}
   },
   advance(seconds:number){if(!Number.isFinite(seconds)||seconds<0)return;if(session){session.time=Math.min(session.time+seconds,socialActions[session.action].duration+session.approach);draw();if(session.time>=socialActions[session.action].duration+session.approach){restore();options.onComplete?.();}}},

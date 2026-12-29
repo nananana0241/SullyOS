@@ -14,18 +14,105 @@ import { appendDevDebugApiLog, makeDebugLogger } from './devDebug';
 import { getApiCallAmbientContext, recordApiCall, type ApiCallMeta } from './apiCallLog';
 import { resolveBlobRefsInRequestBody } from './apiBlobRefs';
 import { waitForPalaceRequest } from './memoryPalace/maintenanceMode';
-import { isClaudeMessagesUrl, parseClaudeSseToCompletion, ClaudeSseAssembler } from './claudeProtocolAdapter';
+import { fetchLlm } from './anthropicApi';
+import { isAnthropicEndpoint, readLlmResponseText, statusInOkBody, type LlmRequestInit, type LlmResponseInfo } from './llmEndpoint';
+import { normalizeAssistantCompletion, readAssistantMessage, splitInlineThinking } from './assistantThinking';
+import { summarizeHtmlErrorBody } from './networkFailureDiagnosis';
+import { createOutputLimitError, isEmptyCompletionAtOutputLimit, isOutputLimitError, readFinishReason, readRequestMaxTokens } from './outputLimit';
+import { hasProviderConsent } from './providerConsent';
+import { annotateFailure, explainFailure, isNotRetryable, isShownInPlace, type RetryTicket, type RetryTicketInit, type ShownInPlaceInit } from './requestFailure';
+import { LLM_RETRY_LIMIT, llmRetryDelay, type LlmFailure } from './llmRetry';
+import { announceLlmRetry } from './llmRetryNotice';
+import { sleep } from './abortSignal';
 
 const log = makeDebugLogger('api', 'SafeAPI');
 
 export function isChatCompletionUrl(url: string): boolean {
-    return url.includes('/chat/completions') || isClaudeMessagesUrl(url);
+    return url.includes('/chat/completions') || isAnthropicEndpoint(url);
 }
 
-/** Parse a fetch Response as JSON safely (text-first, then JSON.parse) */
-export async function safeResponseJson(response: Response, useClaudeSse = false): Promise<any> {
-    const text = await response.text();
-    return parseRawBodyText(text, response.status, response.headers.get('content-type'), useClaudeSse);
+/**
+ * 调用方对输出上限的两种声明，默认都不声明：达到输出上限且没有正文时抛 OutputLimitError（通用文案），
+ * 见 utils/outputLimit.ts。
+ * - allowEmptyAtOutputLimit：这次请求的空正文是正常结果（比如模型可以选择不说话），照旧返回。
+ * - fixedOutputLimit：这次的上限写死在代码里、用户在设置里调不了，抛的错误换成短版文案
+ *   （outputLimitMessageFixed，不让用户去调「私聊最大生成 Token」），错误上带 fixedLimit。
+ */
+export interface OutputLimitOptions {
+    allowEmptyAtOutputLimit?: boolean;
+    fixedOutputLimit?: boolean;
+}
+
+/** safeFetchJson 的请求参数：在 LlmRequestInit 上可以多挂上面两种声明。 */
+export type SafeFetchInit = LlmRequestInit & ShownInPlaceInit & {
+    __sullyAllowEmptyOutput?: boolean;
+    __sullyFixedOutputLimit?: boolean;
+    /** Keep an archive request's deadline active until the entire response body has arrived. */
+    __sullyTimeoutIncludesBody?: boolean;
+    /**
+     * 对话请求失败后最多自动再发几次，不传按 utils/llmRetry.ts。只给三种情况用：测试连接（传 0，要看这一次的真实结果）；
+     * 失败有现成替代、等重试反而更糟的（传 0）；调用方自己会改请求体再发的（那几个状态码传 0，先改再发，不原样白等）。
+     */
+    __sullyAutoRetries?: number | ((status: number) => number);
+    /** 与用户正等着的请求共用一个 signal 的后台请求（情绪评估）：等重试时不在界面上显示。 */
+    __sullyQuietRetry?: boolean;
+};
+
+/**
+ * 达到输出上限、正文为空、也没有 tool_calls 时抛带标记的错误。
+ * 空正文但结束原因不是上限（stop 等）不在这里管，行为照旧交给调用方。
+ */
+function assertOutputNotCutOff(data: any, maxTokens: number | undefined, options?: OutputLimitOptions): void {
+    if (options?.allowEmptyAtOutputLimit || !isEmptyCompletionAtOutputLimit(data)) return;
+    throw createOutputLimitError({ finishReason: readFinishReason(data), maxTokens, fixed: options?.fixedOutputLimit });
+}
+
+async function readResponseBody(response: Response, info?: LlmResponseInfo, onChunk?: () => void): Promise<any> {
+    const text = onChunk && response.body?.getReader
+        ? await readTextByChunk(response.body, onChunk)
+        : await readLlmResponseText(response, info);
+    return parseRawBodyText(text, response.status, response.headers.get('content-type'));
+}
+
+/** 拿到响应之后的失败：状态码和原因带给调用方。没拿到响应的（断网、超时）由拦截器直接写在错误上。 */
+function annotateReadFailure(error: unknown, response: Response): void {
+    const httpStatus = response.ok ? undefined : response.status;
+    annotateFailure(error, { httpStatus, advice: explainFailure(response, error, httpStatus) });
+}
+
+async function readTextByChunk(body: ReadableStream<Uint8Array>, onChunk: () => void): Promise<string> {
+    const reader = body.getReader();
+    const decoder = new TextDecoder();
+    let text = '';
+    for (;;) {
+        const { done, value } = await reader.read();
+        if (done) return text + decoder.decode();
+        onChunk();
+        text += decoder.decode(value, { stream: true });
+    }
+}
+
+/**
+ * Parse a fetch Response as JSON safely (text-first, then JSON.parse).
+ * 对话响应达到输出上限且没有正文时抛 OutputLimitError（options 可声明空正文可接受）。
+ */
+export async function safeResponseJson(response: Response, info?: LlmResponseInfo, options?: OutputLimitOptions & {
+    /** 仅在流式正文或思考有实质增量时通知，不传递内容。 */
+    onStreamProgress?: () => void;
+}): Promise<any> {
+    const progress = options?.onStreamProgress;
+    const notify = (delta: string) => { if (delta.trim()) progress?.(); };
+    let data: any;
+    try {
+        data = progress && response.ok
+            ? await readBodyWithStreaming(response, { onDelta: notify, onReasoningDelta: notify }, info)
+            : await readResponseBody(response, info);
+    } catch (e) {
+        annotateReadFailure(e, response);
+        throw e;
+    }
+    assertOutputNotCutOff(data, undefined, options);
+    return data;
 }
 
 /** 判断响应是否是 SSE；兼容 OpenRouter 在首个 data 事件前发送的 ": OPENROUTER PROCESSING" 注释。 */
@@ -45,16 +132,24 @@ export function isSseResponseText(text: string, contentType?: string | null): bo
     return contentType?.toLowerCase().includes('text/event-stream') === true;
 }
 
+/**
+ * 解析不了的响应体怎么写进错误消息。错误会进日志和「查看报错」，2xx 的响应体可能就是模型写的正文，只写它长什么样；
+ * 其余状态码的是网关或服务商给的说明，照原样带上开头，排查靠它。
+ */
+const describeUnparsedBody = (text: string, status: number): string => {
+    const flat = text.replace(/\s+/g, ' ').trim();
+    if (status < 200 || status >= 300) return flat.slice(0, 160);
+    return `共 ${flat.length} 字，以${/^[{["]/.test(flat) ? `「${flat[0]}」` : '文字'}开头`;
+};
+
 /** safeResponseJson 的纯文本内核：HTML/空响应/SSE/JSON 判定与解析（流式路径复用） */
-function parseRawBodyText(text: string, status: number, contentType?: string | null, useClaudeSse = false): any {
+function parseRawBodyText(text: string, status: number, contentType?: string | null): any {
     // Detect HTML / XML responses
     const trimmed = text.trimStart();
     if (trimmed.startsWith('<')) {
-        // Extract useful info from HTML error pages
-        const titleMatch = trimmed.match(/<title>(.*?)<\/title>/i);
-        const hint = titleMatch ? titleMatch[1] : trimmed.slice(0, 120);
+        const { headline } = summarizeHtmlErrorBody(trimmed);
         throw new Error(
-            `API返回了HTML而非JSON (HTTP ${status}): ${hint}`
+            `API返回了HTML而非JSON (HTTP ${status}): ${headline}`
         );
     }
 
@@ -65,26 +160,77 @@ function parseRawBodyText(text: string, status: number, contentType?: string | n
 
     // SSE / 流式响应（有些 OpenAI 兼容代理无视 stream:false 强行流式返回）：
     // 注释/心跳行（以 ":" 开头）由 SseAssembler 忽略，data 事件照常拼成完整 content。
-    // Claude 原生协议的 SSE 事件类型完全不同（event: content_block_delta 等），
-    // 走专门的 parseClaudeSseToCompletion，汇总成同一套兼容结构。
     if (isSseResponseText(text, contentType)) {
-        const assembled = useClaudeSse ? parseClaudeSseToCompletion(text) : parseSseToCompletion(text);
+        const assembled = parseSseToCompletion(text);
         if (assembled) return assembled;
-        const preview = text.slice(0, 200);
+        const events = text
+            .split(/\r?\n/)
+            .map(line => line.trim())
+            .filter(line => line.length > 0 && !line.startsWith(':'));
         throw new Error(
-            `API流式响应未返回有效数据 (HTTP ${status}): ${preview}`
+            events.length > 0
+                ? `API流式响应未返回有效数据 (HTTP ${status}): ${events.length} 行事件，${describeUnparsedBody(events.join(' ').replace(/^data:\s*/, ''), status)}`
+                : `API流式响应未返回有效数据 (HTTP ${status})：仅收到连接心跳或空流`
         );
     }
 
     try {
-        return JSON.parse(text);
+        return normalizeAssistantCompletion(JSON.parse(text));
     } catch (e) {
-        // Show a snippet of what we got for debugging
-        const preview = text.slice(0, 200);
+        if (/^(?:import\s|export\s|\(function\b|!function\b|var\s+[A-Za-z_$]|const\s+[A-Za-z_$]|\/\*!)/.test(trimmed)) {
+            throw new Error(
+                `API返回了无效JSON (HTTP ${status})：收到的是前端脚本代码，请检查 API 地址是否填成了网页地址`
+            );
+        }
         throw new Error(
-            `API返回了无效JSON (HTTP ${status}): ${preview}`
+            `API返回了无效JSON (HTTP ${status}): ${describeUnparsedBody(trimmed, status)}`
         );
     }
+}
+
+export interface SseStreamErrorInfo {
+    message: string;
+    status?: number;
+    rawError?: any;
+    /** 报错之前是否已经输出过正文、思考或工具调用。 */
+    hadOutput?: boolean;
+}
+
+function hasMeaningfulSseError(val: unknown, depth = 0): boolean {
+    if (val == null || val === false || val === '' || val === 0) return false;
+    if (typeof val === 'string') return val.trim().length > 0;
+    if (typeof val === 'object') {
+        if (depth > 3) return false;
+        if (Array.isArray(val)) return val.some((item) => hasMeaningfulSseError(item, depth + 1));
+        const rec = val as Record<string, unknown>;
+        const entries = Object.entries(rec);
+        if (entries.length === 0) return false;
+        if ((rec.code === 0 || rec.code === '0') && !hasMeaningfulSseError(rec.message, depth + 1) && !hasMeaningfulSseError(rec.msg, depth + 1) && !hasMeaningfulSseError(rec.detail, depth + 1) && !hasMeaningfulSseError(rec.error, depth + 1)) {
+            return false;
+        }
+        return entries.some(([k, v]) => {
+            if ((k === 'code' || k === 'status') && (v === 0 || v === '0' || v === 200 || v === '200')) return false;
+            return hasMeaningfulSseError(v, depth + 1);
+        });
+    }
+    return true;
+}
+
+/**
+ * 扫描原始 SSE 文本中是否包含上游在 `200 OK` 流内下发的错误帧（如 `data: {"error": ...}` 或 `event: error`）。
+ * 只要流未产生正常的 `finish_reason` 结束信号且确有明确错误帧，即判定为流内接口失败，用于升级流重包与拦截器诊断归因。
+ */
+export function extractSseStreamError(raw: string): SseStreamErrorInfo | null {
+    const asm = new SseAssembler();
+    for (const line of raw.split(/\r?\n/)) asm.feedLine(line);
+    return !asm.hasNormalFinish ? asm.streamErrorInfo : null;
+}
+
+/** 200 的整包 JSON 里装着报错、没有正文，又写明了状态码：按那个状态码算失败，和云端一致。没写状态码的返回 null，照旧交给调用方。 */
+export function readOkBodyError(data: any): SseStreamErrorInfo | null {
+    if (!data || typeof data !== 'object' || data.choices?.length) return null;
+    const status = statusInOkBody(data);
+    return status ? { message: formatApiErrorPayload(data, status), status, rawError: data.error ?? data, hadOutput: false } : null;
 }
 
 /**
@@ -118,6 +264,8 @@ interface SseFeedDelta {
 }
 
 class SseAssembler {
+    private anthropicContent: any[] | undefined;
+    private anthropicThinking: any[] | undefined;
     content = '';
     private role = 'assistant';
     private finishReason: string | null = null;
@@ -130,58 +278,99 @@ class SseAssembler {
     // 思考通道: DeepSeek/Gemini 系走 delta.reasoning_content, OpenRouter 走 delta.reasoning,
     // 部分 Claude 官转(CC 渠道)走 delta.thinking 或分块 content(数组里 type:'thinking')。
     // 丢掉它 = 开思考链的角色"不出思维链"(后处理从 message.reasoning_content 抽取),
-    // 且 extractContent / extractAssistantText 的 reasoning 兜底全部失效(思考模型把全部
+    // 且 extractAssistantText 的 reasoning 兜底失效(思考模型把全部
     // 输出塞进 reasoning 时表现为空回复→重试→巨慢)。2026-07 全局流式上线后被放大成必现。
     private reasoning = '';
-    // 取证探针: 记录本条流里 delta 出现过的字段名。渠道的思考字段形状五花八门,
-    // 与其一轮一轮猜, 不如把名单打出来(finish() 附带 + 控制台一行)一次看清。
     private deltaKeys = new Set<string>();
+    private nextEventIsError = false;
+    private streamError: SseStreamErrorInfo | null = null;
+
+    get streamErrorInfo(): SseStreamErrorInfo | null {
+        return this.streamError;
+    }
+
+    get hasNormalFinish(): boolean {
+        return Boolean(this.finishReason);
+    }
+
+    private get hasOutput(): boolean {
+        return !!(this.content || this.reasoning || this.toolCalls.length);
+    }
 
     /** 喂一行 SSE 文本，分别返回正文与思考增量（没有则为空串）。 */
     feedLine(line: string): SseFeedDelta {
+        const trimmedLine = line.trim();
+        if (!trimmedLine) {
+            this.nextEventIsError = false;
+            return { content: '', reasoning: '', done: false };
+        }
+        if (trimmedLine.startsWith('event:')) {
+            this.nextEventIsError = trimmedLine.slice(6).trim().toLowerCase() === 'error';
+            return { content: '', reasoning: '', done: false };
+        }
         if (!line.startsWith('data:')) return { content: '', reasoning: '', done: false };
+        const isErrorEvent = this.nextEventIsError;
+        this.nextEventIsError = false;
         const payload = line.slice(5).trim();
         if (!payload) return { content: '', reasoning: '', done: false };
         if (payload === '[DONE]') return { content: '', reasoning: '', done: true };
         let chunk: any;
-        try { chunk = JSON.parse(payload); } catch { return { content: '', reasoning: '', done: false }; }
-        return this.feedChunk(chunk);
+        try {
+            chunk = JSON.parse(payload);
+        } catch {
+            if (isErrorEvent) {
+                this.streamError = { message: payload.slice(0, 240), hadOutput: this.hasOutput };
+                return { content: '', reasoning: '', done: true };
+            }
+            return { content: '', reasoning: '', done: false };
+        }
+        return this.feedChunk(chunk, isErrorEvent);
     }
 
-    feedChunk(chunk: any): SseFeedDelta {
+    feedChunk(chunk: any, isErrorEvent = false): SseFeedDelta {
+        const choice = chunk?.choices?.[0];
+        // OpenRouter / OneAPI / LiteLLM / DeepSeek 等中转常在 HTTP 200 流内下发 `{"error": ...}` 或 `event: error`；
+        // 注意排除部分网关在正常 chunk 上附带的 `"error": ""` / `"error": {}` / `"error": {"code": 0}` 占位字段。
+        if (isErrorEvent || chunk?.type === 'error' || hasMeaningfulSseError(chunk?.error) || hasMeaningfulSseError(choice?.error)) {
+            const rawErr = chunk?.error ?? choice?.error ?? chunk;
+            const rawStatus = Number(
+                (rawErr && typeof rawErr === 'object' ? (rawErr.status ?? rawErr.http_status ?? rawErr.code) : undefined)
+                ?? chunk?.status,
+            );
+            const inferredStatus = Number.isInteger(rawStatus) && rawStatus >= 400 && rawStatus <= 599
+                ? rawStatus
+                : undefined;
+            const message = formatApiErrorPayload(
+                typeof rawErr === 'object' && rawErr !== null && rawErr !== chunk && !('error' in rawErr) ? { error: rawErr } : rawErr,
+                inferredStatus || 502,
+            );
+            this.streamError = {
+                message,
+                ...(inferredStatus ? { status: inferredStatus } : {}),
+                rawError: rawErr,
+                hadOutput: this.hasOutput,
+            };
+            return { content: '', reasoning: '', done: true };
+        }
+        if (!choice && !chunk?.usage) return { content: '', reasoning: '', done: false };
         this.gotAnyChunk = true;
         if (!this.firstChunk) this.firstChunk = chunk;
         // OpenAI 流式 usage 在最后一个 chunk（include_usage=true 时），也可能出现在中途；
         // 始终取最后一个非空的 usage，兼容各家代理。
         if (chunk.usage) this.usage = chunk.usage;
-        const choice = chunk.choices?.[0];
         if (!choice) return { content: '', reasoning: '', done: false };
         let delta = '';
         let reasoningDelta = '';
         // delta 路径（OpenAI 流式常见）
         if (choice.delta) {
+            if (Array.isArray(choice.delta.anthropic_content)) this.anthropicContent = choice.delta.anthropic_content;
+            if (Array.isArray(choice.delta.anthropic_thinking)) this.anthropicThinking = choice.delta.anthropic_thinking;
             for (const k of Object.keys(choice.delta)) this.deltaKeys.add(k);
-            if (typeof choice.delta.content === 'string') {
-                delta = choice.delta.content;
-                this.content += delta;
-            }
-            // Anthropic 透传形态: delta.content 是分块数组 [{type:'text',text}|{type:'thinking',thinking}]
-            else if (Array.isArray(choice.delta.content)) {
-                for (const block of choice.delta.content) {
-                    if (block?.type === 'text' && typeof block.text === 'string') {
-                        delta += block.text;
-                        this.content += block.text;
-                    } else if (block?.type === 'thinking' && typeof block.thinking === 'string') {
-                        this.reasoning += block.thinking;
-                        reasoningDelta += block.thinking;
-                    }
-                }
-            }
-            const dr = choice.delta.reasoning_content ?? choice.delta.reasoning ?? choice.delta.thinking;
-            if (typeof dr === 'string') {
-                this.reasoning += dr;
-                reasoningDelta += dr;
-            }
+            const parts = readAssistantMessage(choice.delta);
+            delta = parts.content;
+            reasoningDelta = parts.reasoning;
+            this.content += delta;
+            this.reasoning += reasoningDelta;
             if (choice.delta.role) this.role = choice.delta.role;
             if (Array.isArray(choice.delta.tool_calls)) {
                 for (const frag of choice.delta.tool_calls) {
@@ -196,15 +385,11 @@ class SseAssembler {
         }
         // message 路径（一次性 SSE，不常见但兼容）
         else if (choice.message) {
-            if (typeof choice.message.content === 'string') {
-                delta = choice.message.content;
-                this.content += delta;
-            }
-            const mr = choice.message.reasoning_content ?? choice.message.reasoning ?? choice.message.thinking;
-            if (typeof mr === 'string') {
-                this.reasoning += mr;
-                reasoningDelta += mr;
-            }
+            const parts = readAssistantMessage(choice.message);
+            delta = parts.content;
+            reasoningDelta = parts.reasoning;
+            this.content += delta;
+            this.reasoning += reasoningDelta;
             if (choice.message.role) this.role = choice.message.role;
             if (Array.isArray(choice.message.tool_calls)) this.toolCalls.push(...choice.message.tool_calls);
         }
@@ -217,6 +402,14 @@ class SseAssembler {
     }
 
     finish(): any | null {
+        // 流内明确收到上游错误且未产出完整正常结束（无 finish_reason）：直接抛出带标记的 API 错误，防止截断半截文本或空回复被误当成功入库
+        if (this.streamError && !this.finishReason) {
+            const statusPart = this.streamError.status ? ` ${this.streamError.status}` : '';
+            throw Object.assign(
+                new Error(`API Error${statusPart}: ${this.streamError.message}`),
+                { __sullyUpstreamStreamError: true, httpStatus: this.streamError.status, __sullyHadOutput: this.streamError.hadOutput },
+            );
+        }
         if (!this.gotAnyChunk) return null;
         // 取证探针: 思考没抓到时把渠道实际用的 delta 字段名单打出来, 下一轮排查直接看名单。
         // (开思考的请求思考却为空 = 大概率又是没见过的字段形状)
@@ -224,7 +417,7 @@ class SseAssembler {
             console.log(`🔎 [SSE] 本条流的 delta 字段: ${[...this.deltaKeys].join(', ')}${this.content ? '' : ' (且正文为空!)'}`);
         }
         // 合成兼容结构
-        return {
+        return normalizeAssistantCompletion({
             id: this.firstChunk?.id || 'sse-assembled',
             object: 'chat.completion',
             created: this.firstChunk?.created || Math.floor(Date.now() / 1000),
@@ -235,6 +428,8 @@ class SseAssembler {
                     role: this.role,
                     content: this.content,
                     ...(this.reasoning ? { reasoning_content: this.reasoning } : {}),
+                    ...(this.anthropicThinking ? { anthropic_thinking: this.anthropicThinking } : {}),
+                    ...(this.anthropicContent ? { anthropic_content: this.anthropicContent } : {}),
                     ...(this.toolCalls.length ? {
                         tool_calls: this.toolCalls.filter(Boolean).map((tc, i) => ({ ...tc, id: tc.id || `call_sse_${i}` })),
                     } : {}),
@@ -242,16 +437,20 @@ class SseAssembler {
                 finish_reason: this.finishReason,
             }],
             usage: this.usage || this.firstChunk?.usage,
-        };
+        });
     }
 }
 
-/** safeFetchJson 的可选流式钩子（只在响应确实是 SSE 流时触发） */
+/** 流式正文这么久没有新数据才算卡死。不低于这个数：有些模型思考时一个字节都不发，调用点的超时是按「多久有响应」定的，直接拿来用会误杀。 */
+const STREAM_STALL_MS = 180_000;
+
+/** safeFetchJson 的可选观测钩子；正文增量仅在响应确实是 SSE 流时触发。 */
 export interface StreamHooks {
+    /** Transport response only, not proof that any model text has arrived. */
+    onResponseHeaders?: (info: { status: number; streaming: boolean }) => void;
     /**
      * 每收到一段正文增量时回调。fullText 是**本次尝试**累计的完整正文——
-     * safeFetchJson 内部重试会重新开一条流，fullText 从空串重新累计，
-     * 调用方每次都应基于 fullText 全量重算（天然处理重试重置）。
+     * 自动重试只发生在一个字都没出的时候，所以同一次调用里不会先后收到两条流的内容。
      */
     onDelta?: (delta: string, fullText: string) => void;
     /** 每收到一段原生 reasoning 增量时回调；渠道不发送 reasoning 时不会触发。 */
@@ -268,14 +467,19 @@ export interface StreamHooks {
 async function readBodyWithStreaming(
     response: Response,
     hooks: StreamHooks,
+    info?: LlmResponseInfo,
     timing?: { firstDeltaMs?: number },
     startedAt?: number,
-    useClaudeSse = false,
+    onChunk?: () => void,
 ): Promise<any> {
-    if (!response.body?.getReader) return safeResponseJson(response, useClaudeSse);
+    if (!response.body?.getReader) return readResponseBody(response, info, onChunk);
+    if (info) {
+        info.status = response.status;
+        info.bodyRead = false;
+    }
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
-    const asm: SseAssembler | ClaudeSseAssembler = useClaudeSse ? new ClaudeSseAssembler() : new SseAssembler();
+    const asm = new SseAssembler();
     let raw = '';           // 全量原始文本（退化路径 / SSE 解析失败时兜底）
     let pending = '';       // SSE 模式下未消费完的半行缓冲
     let mode: 'undecided' | 'sse' | 'raw' = 'undecided';
@@ -309,6 +513,7 @@ async function readBodyWithStreaming(
     while (true) {
         const { done, value } = await reader.read();
         if (done) break;
+        onChunk?.();
         const textChunk = decoder.decode(value, { stream: true });
         raw += textChunk;
         if (mode === 'undecided') {
@@ -332,10 +537,13 @@ async function readBodyWithStreaming(
             // A few OpenAI-compatible Claude proxies send [DONE]/finish_reason but
             // keep the HTTP socket alive. The completion is already whole; waiting
             // for reader.done would leave the Qixi loader spinning forever.
-            try { await reader.cancel(); } catch { /* completion is already assembled */ }
+            // The API log may still be consuming a clone. Its branch can keep
+            // cancel() pending even though this reader has received the end.
+            void reader.cancel().catch(() => {});
             break;
         }
     }
+    if (info) info.bodyRead = true;
     const tail = decoder.decode();
     if (tail) {
         raw += tail;
@@ -346,25 +554,146 @@ async function readBodyWithStreaming(
         if (pending.trim()) emit(asm.feedLine(pending.trim()));
         const assembled = asm.finish();
         if (assembled) return assembled;
-        // 一个 chunk 都没解析出来 → 按原始文本兜底（保留原 preview 报错行为）
+        // 一个 chunk 都没解析出来 → 按原始文本兜底
     }
-    return parseRawBodyText(raw, response.status, contentType, useClaudeSse);
+    return parseRawBodyText(raw, response.status, contentType);
 }
 
 /**
- * Fetch with automatic retry for transient errors on non-billable endpoints.
- * Chat completions never retry automatically: a timeout/network error does not
- * prove the upstream generation stopped, so retrying can charge the user twice.
- * Other endpoints retry on: 429, 500, 502, 503, 504 and network failures.
- * Returns the parsed JSON data directly.
+ * 把非 2xx 响应体里的错误详情提取成可读字符串：
+ * - 避免 `data.error` 是无 `.message` 的对象时拼出 `[object Object]`；
+ * - 保留 `error.code` / `error.type` / `error.param` / `error.details`；
+ * - 兼容 FastAPI / vLLM / 自建中转常见的顶层 `detail` / `message` / `msg`。
+ */
+export function formatApiErrorPayload(data: any, status: number): string {
+    if (data == null) return `HTTP ${status}`;
+    if (typeof data === 'string') return data.trim() || `HTTP ${status}`;
+    if (typeof data !== 'object') return String(data) || `HTTP ${status}`;
+
+    // 兼容 Google Gemini / Vertex 等返回顶层 JSON 数组 `[{"error": {...}}]` 的接口
+    if (Array.isArray(data)) {
+        const parts = data
+            .slice(0, 3)
+            .map(item => formatApiErrorPayload(item, status))
+            .filter(text => Boolean(text) && text !== `HTTP ${status}`);
+        return parts.join('; ') || `HTTP ${status}`;
+    }
+
+    const stringifyExtra = (val: unknown): string => {
+        if (val == null || val === '') return '';
+        if (typeof val === 'string') return val.trim().slice(0, 300);
+        if (typeof val === 'number' || typeof val === 'boolean') return String(val);
+        if (Array.isArray(val)) {
+            const items = val
+                .slice(0, 4)
+                .map((item: any) => {
+                    if (item && typeof item === 'object') {
+                        const msg = typeof item.msg === 'string' ? item.msg.trim()
+                            : typeof item.message === 'string' ? item.message.trim() : '';
+                        const loc = Array.isArray(item.loc) ? item.loc.map(String).join('.') : '';
+                        if (msg) return loc ? `${loc}: ${msg}` : msg;
+                    }
+                    return typeof item === 'string' ? item.trim() : '';
+                })
+                .filter(Boolean);
+            if (items.length > 0) return items.join('; ').slice(0, 300);
+        }
+        try {
+            return JSON.stringify(val).slice(0, 300);
+        } catch {
+            return '';
+        }
+    };
+
+    const err = data.error;
+    if (typeof err === 'string' && err.trim()) {
+        const extra = typeof data.detail === 'string' && data.detail.trim() ? ` (${data.detail.trim().slice(0, 200)})` : '';
+        return `${err.trim()}${extra}`;
+    }
+    if (Array.isArray(err)) {
+        const formattedArr = formatApiErrorPayload(err, status);
+        if (formattedArr && formattedArr !== `HTTP ${status}`) return formattedArr;
+    }
+    if (err && typeof err === 'object' && !Array.isArray(err)) {
+        const message = typeof err.message === 'string' && err.message.trim()
+            ? err.message.trim()
+            : (typeof err.msg === 'string' ? err.msg.trim() : '');
+        const code = typeof err.code === 'string' || typeof err.code === 'number' ? String(err.code).trim() : '';
+        const type = typeof err.type === 'string' ? err.type.trim() : '';
+        const statusStr = typeof err.status === 'string' ? err.status.trim() : '';
+        const param = typeof err.param === 'string' && err.param.trim() ? `param=${err.param.trim()}` : '';
+        const details = stringifyExtra(err.details ?? err.detail ?? err.data ?? err.error_description ?? err.reason);
+
+        const tags = [code, type !== code ? type : '', statusStr && statusStr !== code && statusStr !== type ? statusStr : '', param]
+            .filter((t) => t && !message.includes(t));
+        const tagSuffix = tags.length > 0 ? ` [${tags.join(', ')}]` : '';
+        const detailSuffix = details && !message.includes(details) ? ` (${details})` : '';
+
+        if (message) {
+            return `${message}${tagSuffix}${detailSuffix}`;
+        }
+        const fallbackStructured = `${tags.join(', ')}${detailSuffix}`.trim();
+        if (fallbackStructured) return fallbackStructured;
+        return stringifyExtra(err) || `HTTP ${status}`;
+    }
+
+    if (Array.isArray(data.errors) && data.errors.length > 0) {
+        const errItems = data.errors
+            .slice(0, 3)
+            .map((item: any) => typeof item === 'string' ? item.trim() : (typeof item?.message === 'string' ? item.message.trim() : ''))
+            .filter(Boolean);
+        if (errItems.length > 0) return errItems.join('; ');
+    }
+
+    const baseRespMsg = typeof data?.base_resp?.status_msg === 'string' ? data.base_resp.status_msg.trim() : '';
+    const topMessage = typeof data.message === 'string' ? data.message.trim()
+        : typeof data.msg === 'string' ? data.msg.trim()
+            : baseRespMsg;
+    const topDetail = stringifyExtra(data.detail ?? data.details);
+    const topCode = typeof data.code === 'string' || typeof data.code === 'number'
+        ? String(data.code).trim()
+        : (typeof data?.base_resp?.status_code === 'number' && data.base_resp.status_code !== 0 ? String(data.base_resp.status_code) : '');
+    if (topMessage) {
+        const codePart = topCode && !topMessage.includes(topCode) ? ` [${topCode}]` : '';
+        const detailPart = topDetail && !topMessage.includes(topDetail) ? ` (${topDetail})` : '';
+        return `${topMessage}${codePart}${detailPart}`;
+    }
+    if (topDetail) {
+        return topCode && !topDetail.includes(topCode) ? `${topDetail} [${topCode}]` : topDetail;
+    }
+
+    return `HTTP ${status}`;
+}
+
+/**
+ * 把一次对话请求的失败归成 utils/llmRetry.ts 认的样子。没拿到响应的（断网、超时、停止）、读到一半断开的、
+ * 出过内容的都返回 null，一律不再发。failureBody 是非 2xx 响应的原文。
+ */
+function readChatFailure(error: any, elapsedMs: number, response: Response | undefined, failureBody: string | undefined): Omit<LlmFailure, 'retried'> | null {
+    if (response && !response.ok && failureBody !== undefined && !isNotRetryable(response)) {
+        return { status: response.status, elapsedMs, body: failureBody, retryAfter: response.headers.get('retry-after') };
+    }
+    if (error?.__sullyUpstreamStreamError && error.httpStatus && error.__sullyHadOutput === false) {
+        return { status: error.httpStatus, elapsedMs, body: String(error.message) };
+    }
+    return null;
+}
+
+/**
+ * Fetch with automatic retry, returning the parsed JSON data directly.
+ * 对话请求只在服务商还没开始生成时自动再发（utils/llmRetry.ts，docs/api-call-log.md「自动重试」），maxRetries 对它无效；
+ * 其他端点按 maxRetries 重试 429、500、502、503、504 和断网。
  *
  * `timeoutMs`：每次尝试的硬超时。如果调用方没在 options.signal 里自带 AbortController，
  * 这里会给每次 attempt 起一个内部 AbortController，超时就 abort，避免提供方 stall
  * 住整个页面（用户误以为卡死，只能重新打开网页）。0 / 未传 = 不超时。
+ * 等到响应头为止；自己开了流式的请求，读正文期间改按「多久没有新数据」计时（不低于 STREAM_STALL_MS）。
+ *
+ * 失败时错误上带 httpStatus 和 advice（utils/requestFailure.ts），界面用 describeGenerationError 换成说明。
  */
 export async function safeFetchJson(
     url: string,
-    options: RequestInit,
+    options: SafeFetchInit,
     maxRetries: number = 2,
     timeoutMs: number = 0,
     /** 可选：补充「哪个 App / 哪个角色 / 用途」到 API 调用记录（设置 → API 调用记录）。 */
@@ -375,10 +704,9 @@ export async function safeFetchJson(
     const retryableStatuses = new Set([429, 500, 502, 503, 504]);
     let lastError: Error | null = null;
     const urlStr = String(url);
-    const automaticRetryLimit = isChatCompletionUrl(urlStr)
-        ? 0
-        : Math.max(0, Math.floor(Number(maxRetries) || 0));
-    let lastStatus: number | undefined;
+    const isChat = isChatCompletionUrl(urlStr);
+    // 只管非对话端点；对话请求在下面的 catch 里另按 llmRetryDelay 判断
+    const automaticRetryLimit = isChat ? 0 : Math.max(0, Math.floor(Number(maxRetries) || 0));
 
     // 显式 meta 挂到 RequestInit 给全局 fetch 兜底；同时快照环境标签，避免长响应期间
     // 用户切 App 后被错标。safeFetchJson 与全局拦截器以 requestId 原子去重。
@@ -393,34 +721,59 @@ export async function safeFetchJson(
         ? metaOptions
         : { ...metaOptions, body: resolvedBody as BodyInit };
 
-    for (let attempt = 0; attempt <= automaticRetryLimit; attempt++) {
+    for (let attempt = 0; attempt <= (isChat ? LLM_RETRY_LIMIT : automaticRetryLimit); attempt++) {
         if (meta?.appName === '记忆宫殿') await waitForPalaceRequest(options.signal ?? undefined);
         // 全局 fetch 拦截器和这里的“已解析响应兜底”共享 ID。前者覆盖裸 fetch，
         // 后者不依赖 Response.clone()，避免部分 iOS/WebView 克隆流不结束时漏记。
         const requestId = `api-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
         // 每次 attempt 建一个独立的 AbortController（仅用于 timeout）
         // 调用方自己的 options.signal 仍然有效，两者任一触发就 abort
-        let attemptOptions = { ...sendOptions, __sullyApiCallId: requestId } as RequestInit;
+        let settleTicket!: (willRetry: boolean) => void;
+        const ticket: RetryTicket = { willRetry: new Promise(resolve => { settleTicket = resolve; }) };
+        let attemptOptions = { ...sendOptions, __sullyApiCallId: requestId, ...(isChat ? { __sullyRetryTicket: ticket, __sullyRetryHandled: true } : {}) } as RetryTicketInit;
         let timeoutHandle: any = null;
-        if (timeoutMs > 0) {
-            const ac = new AbortController();
-            timeoutHandle = setTimeout(() => ac.abort(new Error(`timeout ${timeoutMs}ms`)), timeoutMs);
-            if (options.signal) {
+        const callerSignal = options.signal;
+        let forwardAbort: (() => void) | undefined;
+        let onBodyChunk: (() => void) | undefined;
+        const ac = timeoutMs > 0 ? new AbortController() : undefined;
+        if (ac) {
+            const timeoutReason = options.__sullyTimeoutIncludesBody ? '归档提取请求超时，请检查连接后重试' : `timeout ${timeoutMs}ms`;
+            timeoutHandle = setTimeout(() => ac.abort(Object.assign(new Error(timeoutReason), { name: 'TimeoutError' })), timeoutMs);
+            if (callerSignal) {
                 // 串联外部 signal：外部 abort 也触发内部
-                if (options.signal.aborted) {
+                if (callerSignal.aborted) {
                     clearTimeout(timeoutHandle);
-                    throw new Error('aborted');
+                    throw callerSignal.reason ?? new DOMException('aborted', 'AbortError');
                 }
-                options.signal.addEventListener('abort', () => ac.abort(), { once: true });
+                forwardAbort = () => ac.abort(callerSignal.reason);
+                callerSignal.addEventListener('abort', forwardAbort, { once: true });
             }
-            attemptOptions = { ...attemptOptions, signal: ac.signal };
+            // signal 换掉之后拦截器认不出是哪一轮生成，改成显式标记
+            attemptOptions = { ...attemptOptions, signal: ac.signal, ...(isShownInPlace(options) ? { __sullyShownInPlace: true } : {}) } as RequestInit;
         }
         const attemptStartedAt = Date.now();
+        let response: Response | undefined;
+        let failedAfterMs = 0;
+        let failureBody: string | undefined;
         try {
-            const response = await fetch(url, attemptOptions);
-            if (timeoutHandle) clearTimeout(timeoutHandle);
-            lastStatus = response.status;
+            response = await fetchLlm(url, attemptOptions);
+            if (ac && !options.__sullyTimeoutIncludesBody) {
+                clearTimeout(timeoutHandle);
+                // 调用方自己开的流式：响应头一到就停表的话，正文中途卡死会一直等下去。改按「多久没有新数据」计时，还在出字就不停。
+                if (response.ok && response.headers.get('content-type')?.toLowerCase().includes('text/event-stream')) {
+                    const stallMs = Math.max(timeoutMs, STREAM_STALL_MS);
+                    onBodyChunk = () => {
+                        clearTimeout(timeoutHandle);
+                        timeoutHandle = setTimeout(() => ac.abort(Object.assign(new Error(`timeout ${stallMs}ms without data`), { name: 'TimeoutError' })), stallMs);
+                    };
+                    onBodyChunk();
+                }
+            }
+            failedAfterMs = Date.now() - (ticket.startedAt ?? attemptStartedAt);
             const headersMs = Date.now() - attemptStartedAt;
+            try { streamHooks?.onResponseHeaders?.({ status: response.status,
+                streaming: response.headers.get('content-type')?.toLowerCase().includes('text/event-stream') === true }); }
+            catch { /* Observation must not interrupt the request. */ }
 
             if (!response.ok) {
                 // For retryable status codes, retry before giving up
@@ -431,18 +784,21 @@ export async function safeFetchJson(
                     continue;
                 }
                 // Non-retryable or last attempt: parse body for error details
-                const data = await safeResponseJson(response);
+                failureBody = await readLlmResponseText(response, options.__sullyResponseInfo);
+                const data = parseRawBodyText(failureBody, response.status, response.headers.get('content-type'));
                 // If we somehow got valid JSON with error info, wrap it
-                const errMsg = data?.error?.message || data?.error || `HTTP ${response.status}`;
+                const errMsg = formatApiErrorPayload(data, response.status);
                 throw new Error(`API Error ${response.status}: ${errMsg}`);
             }
 
-            const useClaudeSse = isClaudeMessagesUrl(urlStr);
             const timing: { firstDeltaMs?: number } = {};
             const data = streamHooks
-                ? await readBodyWithStreaming(response, streamHooks, timing, attemptStartedAt, useClaudeSse)
-                : await safeResponseJson(response, useClaudeSse);
-            if (isChatCompletionUrl(urlStr)) {
+                ? await readBodyWithStreaming(response, streamHooks, options.__sullyResponseInfo, timing, attemptStartedAt, onBodyChunk)
+                : await readResponseBody(response, options.__sullyResponseInfo, onBodyChunk);
+            const okError = isChat ? readOkBodyError(data) : null;
+            if (okError) throw Object.assign(new Error(`API Error ${okError.status}: ${okError.message}`),
+                { __sullyUpstreamStreamError: true, httpStatus: okError.status, __sullyHadOutput: false });
+            if (isChat) {
                 // TTFT 拆分埋点：headers = 首包响应头到达（≈排队+prefill 起点），
                 // firstDelta = 第一段正文增量（≈真正的 TTFT，仅流式路径有），
                 // total = 整包收完。定位「API 慢 20s」到底慢在 prefill 还是生成。
@@ -471,16 +827,22 @@ export async function safeFetchJson(
                     durationMs: totalMs,
                 });
             }
+            // 非流式、整包 SSE、真流式三条路都在这里收口，只判断一次。调用记录在上面已经记下
+            // （recordApiCall 自己会认出这类响应），catch 里不再重复记。
+            assertOutputNotCutOff(data, readRequestMaxTokens(options.body),
+                { allowEmptyAtOutputLimit: options.__sullyAllowEmptyOutput, fixedOutputLimit: options.__sullyFixedOutputLimit });
             return data;
         } catch (e: any) {
             if (timeoutHandle) clearTimeout(timeoutHandle);
             lastError = e;
+            if (response && !isOutputLimitError(e)) annotateReadFailure(e, response);
 
             // AbortError（含 timeout）：是否重试看上层策略，先按可重试处理（网络层面）
             const isAbort = e?.name === 'AbortError' || /aborted|timeout/i.test(e?.message || '');
 
-            // Network errors (fetch itself failed) are retryable
-            if ((e?.name === 'TypeError' || isAbort) && attempt < automaticRetryLimit) {
+            // Network errors (fetch itself failed) or retryable in-stream status codes on non-chat endpoints
+            const upstreamStreamStatus = e?.__sullyUpstreamStreamError ? Number(e?.httpStatus) : NaN;
+            if ((e?.name === 'TypeError' || isAbort || retryableStatuses.has(upstreamStreamStatus)) && attempt < automaticRetryLimit) {
                 const delay = Math.pow(2, attempt) * 1000;
                 log.warn(isAbort ? 'Timeout/Abort retry' : 'Network error retry', { attempt: attempt + 1, maxRetries: automaticRetryLimit, delay, message: e?.message });
                 await new Promise(r => setTimeout(r, delay));
@@ -495,17 +857,52 @@ export async function safeFetchJson(
                 continue;
             }
 
-            if (isChatCompletionUrl(urlStr)) {
+            // iOS 包：这家服务商还没同意（被拒绝，或确认卡没答复时调用方先超时了），请求没有发出去，不算一次失败的调用
+            if (isChat && !isOutputLimitError(e) && hasProviderConsent(urlStr)) {
+                const failDurationMs = Date.now() - attemptStartedAt;
+                const failStatus = Number(e?.httpStatus) || (e?.__sullyUpstreamStreamError ? 502 : response?.status);
                 appendDevDebugApiLog({
                     url: urlStr,
                     method: options.method,
-                    status: lastStatus,
+                    status: failStatus,
                     requestBody: options.body,
                     error: e,
-                    durationMs: Date.now() - attemptStartedAt,
+                    durationMs: failDurationMs,
+                });
+                recordApiCall({
+                    requestId,
+                    url: urlStr,
+                    body: attemptOptions.body,
+                    status: failStatus,
+                    ok: false,
+                    meta: logMeta,
+                    durationMs: failDurationMs,
                 });
             }
-            throw e;
+            if (!isChat) throw e;
+            if (response?.ok) failedAfterMs = Date.now() - (ticket.startedAt ?? attemptStartedAt);
+            const failure = readChatFailure(e, failedAfterMs, response, failureBody);
+            annotateFailure(e, { sends: attempt + 1, notStarted: !!failure && llmRetryDelay({ ...failure, retried: 0 }) !== null });
+            const limit = options.__sullyAutoRetries;
+            const delay = failure && attempt < ((typeof limit === 'function' ? limit(failure.status) : limit) ?? LLM_RETRY_LIMIT)
+                ? llmRetryDelay({ ...failure, retried: attempt }) : null;
+            if (delay === null) throw e;
+            log.warn('Chat retry', { status: e?.httpStatus, attempt: attempt + 1, delay });
+            const endNotice = announceLlmRetry(options.__sullyQuietRetry ? undefined : callerSignal, attempt + 1);
+            try {
+                await sleep(delay, callerSignal);
+            } catch (interrupted: any) {
+                // 撞上调用方自己的总时限：不会再发了，这次就是最后一次失败，照真实原因报
+                if (interrupted?.name === 'TimeoutError') throw e;
+                // 点了停止：不再发，也不算失败
+                settleTicket(true);
+                throw interrupted;
+            } finally { endNotice(); }
+            settleTicket(true);
+        } finally {
+            settleTicket(false);
+            if (timeoutHandle) clearTimeout(timeoutHandle);
+            if (forwardAbort) callerSignal?.removeEventListener('abort', forwardAbort);
         }
     }
 
@@ -516,35 +913,12 @@ export async function safeFetchJson(
  * Safely extract the AI content string from an OpenAI-compatible response.
  * Returns '' instead of crashing when the structure is unexpected.
  *
- * Handles thinking models (DeepSeek-R1, GLM-4.5, QwQ, Qwen3, ...):
- *  - Falls back to `reasoning_content` when `content` is missing/empty
- *  - Strips hidden <think>...</think> chain-of-thought blocks
+ * Excludes labelled reasoning and inline thinking blocks. A reasoning-only
+ * response is an empty answer, never a substitute for user-visible content.
  */
 export function extractContent(data: any): string {
     const msg = data?.choices?.[0]?.message;
-    const contentToText = (value: unknown): string => {
-        if (typeof value === 'string') return value;
-        if (Array.isArray(value)) {
-            return value.map(part => {
-                if (typeof part === 'string') return part;
-                if (!part || typeof part !== 'object') return '';
-                const record = part as Record<string, unknown>;
-                return contentToText(record.text ?? record.content ?? record.value);
-            }).filter(Boolean).join('');
-        }
-        if (value && typeof value === 'object') {
-            const record = value as Record<string, unknown>;
-            return contentToText(record.text ?? record.content ?? record.value);
-        }
-        return '';
-    };
-
-    let text = contentToText(msg?.content);
-    if (!text.trim()) text = contentToText(msg?.reasoning_content);
-    // Strip hidden chain-of-thought blocks: <think> / <thinking> / <thought>
-    text = text.replace(/<(think|thinking|thought)>[\s\S]*?<\/\1>/gi, '');
-    text = text.replace(/<(?:think|thinking|thought)>[\s\S]*$/gi, '');
-    return text.trim();
+    return splitInlineThinking(readAssistantMessage(msg).content).content.trim();
 }
 
 /**
@@ -793,6 +1167,9 @@ export function extractJson(raw: string, options: { allowTruncated?: boolean; si
         } catch {}
     }
 
-    if (!options.silent) console.error('[extractJson] All attempts failed. Raw:', raw.slice(0, 300));
+    // 不把模型回复原文打进面向所有用户外发的全局 console.error，避免数千字对话内容污染状态栏导出日志
+    if (!options.silent) {
+        log.warn('[extractJson] All attempts failed', { rawLength: raw.length });
+    }
     return null;
 }

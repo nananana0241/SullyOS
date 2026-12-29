@@ -1,7 +1,11 @@
-import { resolveDialogueApi } from '../characterApi';
+import { resolveAuxiliaryApi } from '../apiSlots';
+import { resolveCharTimeZone } from '../timezone';
+import { resolveAppDialogueApi } from '../characterApi';
+import { withReasoningEffort } from '../reasoningEffort';
 import { acquireCharacterModule, consumeCharacterModule, characterModuleAllowance, characterModuleCount } from './sarCharacterCommerce';
 import { rollSARActivity, sarActivityPool } from './activityChoices';
-import type { VRSARActivity } from '../../types';
+import { AppID, type VRSARActivity } from '../../types';
+import { isAppDisabled } from '../disabledApps';
 import { newSARPurchaseId } from './sarCommerce';
 import { applyKanataTitle, extractKanataTitle } from './kanataTitle';
 import { loadCharacterContextMessages } from '../chatContextRange';
@@ -22,21 +26,25 @@ import { loadCharacterContextMessages } from '../chatContextRange';
  */
 
 import {
-    CharacterProfile, UserProfile, GroupProfile, RealtimeConfig, APIConfig,
+    CharacterProfile, UserProfile, GroupProfile, RealtimeConfig, APIConfig, DialogueApiConfig,
     VRWorldNovel, VRCardMeta, VRRoomId, VRMusicRoomState, CharPlaylistSong, CharMusicReview,
-    VRGuestbookState, VRGuestbookMessage, VRLetter, VRScript, SignalPoem,
+    VRGuestbookState, VRGuestbookMessage, VRLetter, VRScript, VRWorldCharState, SignalPoem,
 } from '../../types';
 import { DB } from '../db';
 import { buildChatRequestPayload } from '../chatRequestPayload';
-import { safeFetchJson } from '../safeApi';
+import { safeFetchJson, extractContent } from '../safeApi';
+import type { GenerationTurn } from '../generationRuns';
+import { isOutputLimitReason, readFinishReason } from '../outputLimit';
 import { processNewMessagesWithAutoArchive } from '../memoryPalace/autoArchive';
 import { loadMusicCfgStandalone } from '../../context/MusicContext';
 import { getCharLyricSnippet } from '../charLyricCache';
-import { getRoom, VR_DEFAULT_INTERVAL_MIN, rollPoemLines, signalActFor, SIGNAL_EVENT_ENDED } from './constants';
+import { getRoom, vrRoomInPackage, VR_DEFAULT_INTERVAL_MIN, rollPoemLines, signalActFor, SIGNAL_EVENT_ENDED } from './constants';
 import { getVRApi, logVRApiCall } from './vrApi';
 import { PostOffice } from './postOffice';
 import { Signal, SignalState, recordMyLine, getMyRecentLines, takeSignalWhisper } from './signal';
 import { getReadingWindow, getBookmark, buildAnnotation } from './novel';
+import { annotationExcerpt } from './libraryAnnotations';
+import { annotationSource, libraryReadingText, readingPreview } from './libraryCard';
 import { novelReadingMode, readableNovels } from './library';
 import {
     buildVRSystemAddendum, buildLibraryRoomTurn, parseVROutput,
@@ -45,7 +53,7 @@ import {
     buildGymRoomTurn, parseGymOutput,
     buildPostOfficeRoomTurn, parsePostOfficeOutput,
     buildPostOfficeReadTurn, parsePostOfficeReadOutput,
-    buildTheaterRoomTurn, parseScriptOutput,
+    buildTheaterRoomTurn, parseScriptOutput, isStageableScript,
     buildSignalRoomTurn, parseSignalOutput,
 } from './prompts';
 import {
@@ -73,7 +81,7 @@ import { prepareGardenVisit,parseGardenVisit,applyGardenVisit,gardenVisitAvailab
 /** 记忆管线所需配置的最小形状（避免从 OSContext 反向 import 造成循环依赖）。 */
 interface MemoryConfigLike {
     embedding?: { baseUrl?: string; apiKey?: string; model?: string; dimensions?: number };
-    lightLLM?: { baseUrl?: string; apiKey?: string; model?: string };
+    lightLLM?: Partial<DialogueApiConfig> | null;
 }
 
 export interface VRSessionDeps {
@@ -96,6 +104,8 @@ export interface VRSessionDeps {
     forcedLetterId?: string;
     /** 用户亲手点的（「让 ta 现在去逛一次」这类），不受自动登入的最小间隔闸限制。 */
     manual?: boolean;
+    /** 用户在等的这一轮：能停，失败由发起处显示。自动活动不传，失败只留日志。 */
+    gen?: GenerationTurn;
 }
 
 export interface VRSessionResult {
@@ -103,6 +113,9 @@ export interface VRSessionResult {
     room?: VRRoomId;
     reason?: string;
     activity?: string;
+    detail?: string;
+    /** 请求或保存抛出的原始错误 */
+    error?: unknown;
 }
 
 const genId = (p: string) => `${p}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
@@ -247,11 +260,12 @@ export function rollRoom(
     const manual = options.manual ?? !!prefer;
     // 信号坠落处【不进随机池】——它是用户自发参与的特殊活动，只在用户点「参与→指定角色」
     // 时以 forcedRoom='signal' 进入，角色不会自己随机逛过去。
-    if (manual && prefer === 'signal') return 'signal';
+    if (manual && prefer === 'signal') return vrRoomInPackage('signal') ? 'signal' : null;
     // 用户手动点“听歌房”时必须尊重选择。即使当前没有歌，听歌房提示词也支持
     // 角色戴着耳机放空；不能因为没有歌单就悄悄随机跳去剧院等其他房间。
     if (manual && prefer === 'music') return 'music';
-    const pool: VRRoomId[] = ['guestbook', 'gym', 'postoffice', 'theater'];
+    // 手动指定邮局在 iOS 包里也落空（不在池里 → 返回 null），不随机换成别的房间。
+    const pool = (['guestbook', 'gym', 'postoffice', 'theater'] as VRRoomId[]).filter(vrRoomInPackage);
     const sarAvailable = options.sarAvailable ?? sarActivityPool(char,false,manual).length > 0;
     if (sarAvailable) pool.push('sar');
     if (readableNovels(novels, char).length > 0) pool.push('library');
@@ -272,11 +286,17 @@ export async function runVRSession(deps: VRSessionDeps): Promise<VRSessionResult
     return runVRSessionUnlocked(deps);
 }
 async function runVRSessionUnlocked(deps: VRSessionDeps): Promise<VRSessionResult> {
-    const { char, characters, apiConfig, userProfile, groups, realtimeConfig, memoryPalaceConfig, updateUserProfile, forcedRoom, forcedSARActivity, forcedLetterId, manual } = deps;
+    const { char, characters, apiConfig, userProfile, groups, realtimeConfig, memoryPalaceConfig, updateUserProfile, forcedRoom, forcedSARActivity, forcedLetterId, manual, gen } = deps;
     if (!char.vrState?.enabled) return { ok: false, reason: 'not-enabled' };
     if (!manual && !allowsAutomaticVR(char.vrState)) return { ok: false, reason: 'manual-only' };
-    const updateCharacter = (id: string, patch: Partial<CharacterProfile>) =>
-        deps.updateCharacter(id, current => withLatestVRParticipation(current, patch));
+    // 这里写的是角色在彼方的足迹（所在房间、书签、乐评）。内存里已经更新，下次保存角色会整份带上；
+    // 写库失败不该中断这一趟、也不弹提示或点亮报错胶囊，只记 warn。
+    const updateCharacter = async (id: string, update: (current: CharacterProfile) => Partial<CharacterProfile>) => {
+        try { await deps.updateCharacter(id, update); }
+        catch (error) { console.warn('[VRWorld] 角色足迹保存失败，下次保存角色时补上', error); }
+    };
+    const recordVisit = (visit: Partial<VRWorldCharState>) =>
+        updateCharacter(char.id, current => withLatestVRParticipation(current, { vrState: { ...visit, lastActiveAt: Date.now() } }));
 
     if (running.has(char.id)) return { ok: false, reason: 'busy' };
 
@@ -293,7 +313,7 @@ async function runVRSessionUnlocked(deps: VRSessionDeps): Promise<VRSessionResul
                 void logVRApiCall({
                     ts: Date.now(), charId: char.id, charName: char.name, ok: false, ms: 0,
                     kind: 'throttled', charEnabled: !!char.vrState?.enabled,
-                    note: `距上次登入才 ${Math.round(since / 1000)} 秒，不到下限 ${Math.round(minGap / 60000)} 分钟，已拦下（累计 ${times} 次）`,
+                    note: `距上次登入仅 ${Math.round(since / 1000)} 秒，低于下限 ${Math.round(minGap / 60000)} 分钟，已拦截（累计 ${times} 次）`,
                 });
             }
             return { ok: false, reason: 'too-soon' };
@@ -302,7 +322,7 @@ async function runVRSessionUnlocked(deps: VRSessionDeps): Promise<VRSessionResul
 
     // 角色活动回复：彼方独立 API > 角色默认 API > 全局 API
     const vrGlobalApi = await getVRApi();
-    const vrApi = resolveDialogueApi(apiConfig, char, vrGlobalApi?.baseUrl ? vrGlobalApi : undefined);
+    const vrApi = resolveAppDialogueApi(apiConfig, char, vrGlobalApi?.baseUrl ? vrGlobalApi : undefined);
     if (!vrApi.baseUrl) return { ok: false, reason: 'no-api' };
 
     const novels = await DB.getVRNovels();
@@ -349,7 +369,7 @@ async function runVRSessionUnlocked(deps: VRSessionDeps): Promise<VRSessionResul
         let roomTurn: string;
         let novel: VRWorldNovel | null = null;
         let win: ReturnType<typeof getReadingWindow> | null = null;
-        let allAnn: Awaited<ReturnType<typeof DB.getVRAnnotations>> = [];
+        let windowAnn: Awaited<ReturnType<typeof DB.getVRAnnotations>> = [];
         let pickable: CharPlaylistSong[] = [];
         let guestbook: VRGuestbookState | null = null;
         let poTarget: VRLetter | null = null;
@@ -399,9 +419,9 @@ async function runVRSessionUnlocked(deps: VRSessionDeps): Promise<VRSessionResul
             if (!novel) return { ok: false, room: 'library', reason: 'no-readable-novel' };
             const bm = getBookmark(char.vrState?.novelBookmarks, novel.id);
             win = getReadingWindow(novel, bm >= novel.segments.length ? 0 : bm);
-            allAnn = await DB.getVRAnnotations(novel.id);
-            const windowAnn = allAnn.filter(a => a.segIdx >= win!.from && a.segIdx < win!.to);
-            roomTurn = buildLibraryRoomTurn(novel, win, windowAnn, char.id);
+            const allAnn = await DB.getVRAnnotations(novel.id);
+            windowAnn = allAnn.filter(a => a.novelId === novel!.id && a.segIdx >= win!.from && a.segIdx < win!.to);
+            roomTurn = buildLibraryRoomTurn(novel, win, windowAnn, char.id, char.name);
             recallExtra.push(`小说《${novel.title}》`);
             windowAnn.forEach(a => { if (a.authorId !== char.id) recallNames.add(a.authorName); });
         } else if (room.id === 'music') {
@@ -422,20 +442,20 @@ async function runVRSessionUnlocked(deps: VRSessionDeps): Promise<VRSessionResul
             guestbook = await DB.getVRGuestbook();
             let hotTopics: string[] = [];
             try {
-                const snap: any = await DB.getLatestHotNewsSnapshot();
+                const snap: any = isAppDisabled(AppID.HotNews) ? null : await DB.getLatestHotNewsSnapshot();
                 const items: any[] = snap?.items || snap?.list || [];
                 hotTopics = items.map(it => it?.title || it?.name || it?.desc).filter(Boolean);
             } catch { /* 热点拉不到就不聊 */ }
             occupantsOf('guestbook').forEach(n => recallNames.add(n));
             (guestbook?.messages || []).slice(-50).forEach(m => { if (m.authorId !== char.id && !m.kind) recallNames.add(m.authorName); });
-            roomTurn = buildGuestbookRoomTurn(guestbook?.messages || [], occupantsOf('guestbook'), char.name, hotTopics);
+            roomTurn = buildGuestbookRoomTurn(guestbook?.messages || [], occupantsOf('guestbook'), char.name, hotTopics, resolveCharTimeZone(char));
         } else if (room.id === 'postoffice') {
             // 取一封"还没回过"的来信给角色看（有就可能回信，没有就写新信）
             const letters = await DB.getVRLetters();
             // 写新信时可借的新闻热点（让"分享新闻/锐评热点"这类信有真实素材，否则模型只能瞎编）
             let poHotTopics: string[] = [];
             try {
-                const snap: any = await DB.getLatestHotNewsSnapshot();
+                const snap: any = isAppDisabled(AppID.HotNews) ? null : await DB.getLatestHotNewsSnapshot();
                 const items: any[] = snap?.items || snap?.list || [];
                 poHotTopics = items.map(it => it?.title || it?.name || it?.desc).filter(Boolean);
             } catch { /* 热点拉不到就不聊 */ }
@@ -493,7 +513,7 @@ async function runVRSessionUnlocked(deps: VRSessionDeps): Promise<VRSessionResul
                 if (sarMode === 'fishing') {
                     const pending = pendingFishingTrip(market, char.id);
                     if (!pending) {
-                        const weather = await resolveFishingWeather(realtimeConfig, market.seed);
+                        const weather = await resolveFishingWeather(realtimeConfig, market.seed, market.fishingClimate);
                         market = await mutateFishingMarket(s => beginFishingTrip(s, fishingActor, weather));
                     }
                     fishingCatch = pendingFishingTrip(market, char.id)!.catch;
@@ -587,6 +607,7 @@ async function runVRSessionUnlocked(deps: VRSessionDeps): Promise<VRSessionResul
             : undefined;
 
         const payload = await buildChatRequestPayload({
+            scene: 'apps.vrFreeRoam',
             char, userProfile, groups, emojis, categories,
             historyMsgs, contextLimit, realtimeConfig, recallQueryHint,
             recallEntryPoint: 'vr_world',
@@ -608,27 +629,35 @@ async function runVRSessionUnlocked(deps: VRSessionDeps): Promise<VRSessionResul
         let data: any;
         try {
             data = await safeFetchJson(`${baseUrl}/chat/completions`, {
-                method: 'POST',
+                method: 'POST', signal: gen?.signal,
+                // 空回复按 empty / truncated 跳过；报错会算进调度熔断，可能把角色的彼方关掉
+                __sullyAllowEmptyOutput: true,
                 headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${vrApi.apiKey || 'sk-none'}` },
-                body: JSON.stringify({
+                body: JSON.stringify(withReasoningEffort({
                     model: vrApi.model,
                     messages: [{ role: 'system', content: systemPrompt }, ...payload.cleanedApiMessages, { role: 'user', content: roomTurn }],
                     temperature: vrApi.temperature ?? 0.9, stream: vrApi.stream ?? false,
-                }),
+                }, vrApi)),
             }, 2, 0, { appName: '彼方', charId: char.id, charName: char.name, purpose: '自由活动' });
             logVRApiCall({ ts: callStart, charId: char.id, charName: char.name, charEnabled: !!char.vrState?.enabled, room: room.id, model: vrApi.model, baseUrl, ok: true, ms: Date.now() - callStart });
         } catch (e: any) {
             modelCallFailed = true;
-            logVRApiCall({ ts: callStart, charId: char.id, charName: char.name, charEnabled: !!char.vrState?.enabled, room: room.id, model: vrApi.model, baseUrl, ok: false, ms: Date.now() - callStart, error: (e?.message || String(e)).slice(0, 160) });
+            logVRApiCall({ ts: callStart, charId: char.id, charName: char.name, charEnabled: !!char.vrState?.enabled, room: room.id, model: vrApi.model, baseUrl, ok: false, ms: Date.now() - callStart, error: gen?.signal.aborted ? '已停止' : (e?.message || String(e)).slice(0, 160) });
             throw e;
         }
-        let aiContent: string = data.choices?.[0]?.message?.content || '';
-        aiContent = aiContent.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
-        const titleProposal = extractKanataTitle(aiContent, sarMode === 'fishing' || sarMode === 'garden');
+        const choice = data.choices?.[0];
+        if ((sarMode === 'fishing' || sarMode === 'market') && isOutputLimitReason(readFinishReason(data))) {
+            return {ok:false,room:'sar',reason:'truncated'};
+        }
+        // Only a final answer can authorize a transaction. extractContent never returns hidden reasoning.
+        let aiContent = extractContent(data);
+        const titleProposal = extractKanataTitle(aiContent, sarMode === 'fishing' || sarMode === 'garden' || (sarMode === 'market' && !/<ACTION>/i.test(aiContent)));
         aiContent = titleProposal.content;
-        if (!aiContent.trim()) return { ok: false, room: room.id, reason: 'empty' };
+        if (!aiContent.trim()) return { ok: false, room: room.id, reason: isOutputLimitReason(readFinishReason(data)) ? 'truncated' : 'empty' };
+        // 等待期间角色可能已删除，此时整轮都不写入
+        if (!await DB.getCharacter(char.id)) return { ok: false, room: room.id, reason: 'gone' };
+        gen?.commit();
 
-        const prevState = char.vrState || { enabled: true, intervalMinutes: VR_DEFAULT_INTERVAL_MIN };
         let activity = '';
         let cardLines: string[] = [];
         let meta: VRCardMeta;
@@ -636,36 +665,30 @@ async function runVRSessionUnlocked(deps: VRSessionDeps): Promise<VRSessionResul
         if (room.id === 'library') {
             // === 图书馆：落批注 + 推书签 ===
             const parsed = parseVROutput(aiContent);
-            const label2id = new Map<string, string>();
-            for (const a of allAnn) label2id.set(a.id.slice(-4), a.id);
+            const savedIds: string[] = [];
             const savedExcerpts: string[] = [];
-            const savedRefs: { segIdx: number; text: string }[] = [];
-            let written = 0;
+            const savedRefs: NonNullable<VRCardMeta['annotationRefs']> = [];
             for (const pa of parsed.annotations) {
-                if (pa.segIdx < win!.from || pa.segIdx >= win!.to) continue;
-                const targetId = pa.refLabel ? label2id.get(pa.refLabel) : undefined;
+                const segment = win!.segments.find(s => s.idx === pa.segIdx);
+                if (!segment) continue;
+                const targets = pa.refLabel ? windowAnn.filter(a => a.segIdx === pa.segIdx && a.id.slice(-4) === pa.refLabel) : [];
+                const targetId = targets.length === 1 ? targets[0].id : undefined;
                 const ann = buildAnnotation({ novelId: novel!.id, segIdx: pa.segIdx, authorId: char.id, authorName: char.name, content: pa.content, targetAnnotationId: targetId });
                 await DB.saveVRAnnotation(ann);
-                label2id.set(ann.id.slice(-4), ann.id);
-                const ex = pa.content.length > 60 ? pa.content.slice(0, 60) + '…' : pa.content;
-                savedExcerpts.push(ex);
-                savedRefs.push({ segIdx: pa.segIdx, text: ex });
-                written += 1;
+                savedIds.push(ann.id);
+                savedExcerpts.push(annotationExcerpt(pa.content));
+                savedRefs.push({ id: ann.id, segIdx: pa.segIdx, text: readingPreview(pa.content, 200), ...annotationSource(segment.text, pa.sourceQuote) });
             }
             const nextBookmark = win!.reachedEnd ? novel!.segments.length : win!.to;
-            await updateCharacter(char.id, {
-                vrState: {
-                    ...prevState,
-                    novelBookmarks: { ...(prevState.novelBookmarks || {}), [novel!.id]: nextBookmark },
-                    lastNovelId: novel!.id,
-                    currentRoom: 'library',
-                    lastActiveAt: Date.now(),
-                },
-            });
-            activity = parsed.activity || `读了《${novel!.title}》第 ${win!.from + 1}~${win!.to} 段${written ? `，留下了 ${written} 条批注` : '，安静读完没多说什么'}。`;
-            cardLines = [`「彼方 · ${room.name}」`, nameLine(char.name, activity)];
-            if (savedExcerpts.length) { cardLines.push('批注：'); for (const ex of savedExcerpts) cardLines.push(`· ${ex}`); }
-            meta = { vrCard: true, room: 'library', activity, novelId: novel!.id, novelTitle: novel!.title, segRange: [win!.from, win!.to], annotationExcerpts: savedExcerpts, annotationRefs: savedRefs };
+            await recordVisit({ novelBookmarks: { [novel!.id]: nextBookmark }, lastNovelId: novel!.id, currentRoom: 'library' });
+            activity = parsed.activity || (savedIds.length ? `读完后留下了 ${savedIds.length} 条批注。` : '安静地读完了这几页。');
+            meta = {
+                vrCard: true, room: 'library', activity, novelId: novel!.id, novelTitle: novel!.title,
+                segRange: [win!.from, win!.to], readingTotalSegments: novel!.segments.length,
+                ...(parsed.readingSummary ? { readingSummary: readingPreview(parsed.readingSummary, 180) } : { readingExcerpt: readingPreview(win!.segments[0]?.text || '', 120) }),
+                annotationIds: savedIds, annotationExcerpts: savedExcerpts, annotationRefs: savedRefs,
+            };
+            cardLines = [libraryReadingText(meta)];
         } else if (room.id === 'music') {
             // === 听歌房：点歌进队列 + 乐评 + 推进循环队列 ===
             const parsed = parseMusicOutput(aiContent);
@@ -709,11 +732,11 @@ async function runVRSessionUnlocked(deps: VRSessionDeps): Promise<VRSessionResul
                     id: genId('rev'), targetType: 'song', targetId: String(curSong.song.id),
                     targetTitle: `${curSong.song.name} - ${curSong.song.artists}`, content: parsed.review, createdAt: Date.now(),
                 };
-                const mp = char.musicProfile;
-                await updateCharacter(char.id, { musicProfile: { ...mp, reviews: [...(mp.reviews || []), review].slice(-50), updatedAt: Date.now() } });
+                await updateCharacter(char.id, ({ musicProfile: mp }) => mp
+                    ? { musicProfile: { ...mp, reviews: [...(mp.reviews || []), review].slice(-50), updatedAt: Date.now() } } : {});
             }
 
-            await updateCharacter(char.id, { vrState: { ...prevState, currentRoom: 'music', lastActiveAt: Date.now() } });
+            await recordVisit({ currentRoom: 'music' });
 
             const songLabel = curSong ? `${curSong.song.name} - ${curSong.song.artists}` : undefined;
             activity = parsed.activity || (
@@ -751,7 +774,7 @@ async function runVRSessionUnlocked(deps: VRSessionDeps): Promise<VRSessionResul
                     await DB.appendVRGuestbookMessages(newMsgs);
                 });
             }
-            await updateCharacter(char.id, { vrState: { ...prevState, currentRoom: 'guestbook', lastActiveAt: Date.now() } });
+            await recordVisit({ currentRoom: 'guestbook' });
 
             activity = parsed.activity || (firstPost
                 ? (firstReplyName ? `在留言簿回了 ${firstReplyName} 一句` : `在留言簿发了条帖子`)
@@ -763,7 +786,7 @@ async function runVRSessionUnlocked(deps: VRSessionDeps): Promise<VRSessionResul
         } else if (room.id === 'gym') {
             // === 娱乐室：纯造谣行为 ===
             const parsed = parseGymOutput(aiContent);
-            await updateCharacter(char.id, { vrState: { ...prevState, currentRoom: 'gym', lastActiveAt: Date.now() } });
+            await recordVisit({ currentRoom: 'gym' });
             activity = parsed.activity || '在娱乐室疯玩了一通。';
             cardLines = [`「彼方 · ${room.name}」`, nameLine(char.name, activity)];
             if (parsed.behavior) cardLines.push(`· ${parsed.behavior}`);
@@ -771,13 +794,14 @@ async function runVRSessionUnlocked(deps: VRSessionDeps): Promise<VRSessionResul
         } else if (room.id === 'theater') {
             // === 剧院：角色即兴写一出舞台剧投稿 ===
             const parsed = parseScriptOutput(aiContent);
+            if (!isStageableScript(parsed)) return { ok: false, room: 'theater', reason: 'empty' };
             const script: VRScript = {
                 id: genId('scr'), title: parsed.title, logline: parsed.logline,
                 roles: parsed.roles, body: parsed.body,
                 authorId: char.id, authorName: char.name, source: 'char', createdAt: Date.now(),
             };
             await DB.saveVRScript(script);
-            await updateCharacter(char.id, { vrState: { ...prevState, currentRoom: 'theater', lastActiveAt: Date.now() } });
+            await recordVisit({ currentRoom: 'theater' });
             activity = `创作了一出${parsed.logline ? `关于「${parsed.logline}」的` : ''}舞台剧《${parsed.title}》。`;
             cardLines = [`「彼方 · ${room.name}」`, nameLine(char.name, activity)];
             if (parsed.roles.length) cardLines.push(`登场：${parsed.roles.map(r => r.name).join('、')}`);
@@ -786,26 +810,28 @@ async function runVRSessionUnlocked(deps: VRSessionDeps): Promise<VRSessionResul
             const plan=parseGardenVisit(aiContent);if(!plan)return {ok:false,room:'sar',reason:'empty'};
             try{const next=await mutateFishingMarket(s=>applyGardenVisit(s,fishingActor,plan,gardenSnapshot!));activity=next.dinosaurGarden!.events.at(-1)!.summary;}
             catch(e){return {ok:false,room:'sar',reason:e instanceof Error?e.message:'箱庭改动未能保存'};}
-            await updateCharacter(char.id,{vrState:{...prevState,currentRoom:'sar',sarActivity:'garden',lastActiveAt:Date.now()}});
+            await recordVisit({ currentRoom: 'sar', sarActivity: 'garden' });
             cardLines=['「彼方 · 恐龙箱庭」','程序事实：'+activity,'角色当时的便签（小剧场里的表达，不是现实债务或关系事实）：'+JSON.stringify(plan.words)];
             meta={vrCard:true,room:'sar',activity,behavior:plan.words};
             try{await flushMarketReceipts(characters);}catch{cardLines.push('箱庭已保存，事件回执下次进入时继续同步。');}
         } else if (room.id === 'sar' && sarMode === 'fishing' && fishingCatch) {
             const parsed = parseFishingReaction(aiContent);
-            if (!parsed) return { ok: false, room: 'sar', reason: 'fishing-pending' };
+            if (!parsed) return { ok: false, room: 'sar', reason: 'fishing-format' };
             try { await mutateFishingMarket(s => settleFishingTrip(s, fishingActor, fishingCatch!.id, parsed)); }
-            catch { return { ok: false, room: 'sar', reason: 'fishing-pending' }; }
+            catch (error) {
+                return {ok:false, room:'sar', reason:'fishing-settlement', detail:error instanceof Error ? error.message : undefined};
+            }
             const completed = readFishingMarketState().fishingTrips!.find(t => t.catch.id === fishingCatch!.id)!;
             const card = fishingTripCard(completed);
             activity = card.activity; cardLines = [card.content]; meta = card.metadata;
-            await updateCharacter(char.id, { vrState: { ...prevState, currentRoom: 'sar', sarActivity: 'fishing', lastActiveAt: Date.now() } });
+            await recordVisit({ currentRoom: 'sar', sarActivity: 'fishing' });
             // The outbox writes the activity card and optional ordinary chat message exactly once.
             await flushFishingDeliveries(characters).catch(() => {});
             await flushMarketReceipts(characters).catch(() => {});
         } else if (room.id === 'sar' && sarMode === 'market') {
             let note = ''; let words = ''; let share: 'none' | 'guestbook' | 'dm' = 'none';
             const parsed = parseMarketPlan(aiContent);
-            if (!parsed) return { ok: false, room: 'sar', reason: 'empty' };
+            if (!parsed) return { ok:false, room:'sar', reason:'market-format' };
             let receipt = ''; let succeeded = false;
             try {
                 await mutateFishingMarket(s => { const next = applyMarketPlan(s, fishingActor, parsed); receipt = next.ledger[next.ledger.length - 1]?.text || ''; return next; });
@@ -816,7 +842,7 @@ async function runVRSessionUnlocked(deps: VRSessionDeps): Promise<VRSessionResul
             if (succeeded) { share = parsed.share; words = parsed.shareWords; }
             cardLines = ['「彼方 · 内部布告板」', '程序回执：' + receipt];
             if (parsed.words) cardLines.push(`${succeeded ? '本轮提交的原话' : '未提交的草稿'}（只作表达证据）：${JSON.stringify(parsed.words)}`);
-            cardLines.push(`角色随笔（主观感受与打算；结算以程序回执为准）：${note}`);
+            if (note) cardLines.push(`角色随笔（主观感受与打算；结算以程序回执为准）：${note}`);
             if (share === 'guestbook' && words) {
                 try {
                     await withSharedRoomLock(async () => {
@@ -827,7 +853,7 @@ async function runVRSessionUnlocked(deps: VRSessionDeps): Promise<VRSessionResul
             } else if (share === 'dm' && words) {
                 cardLines.push(`发给用户的私聊原话（夸张不改变上述事实）：${JSON.stringify(words)}`);
             }
-            await updateCharacter(char.id, { vrState: { ...prevState, currentRoom: 'sar', sarActivity: sarMode, lastActiveAt: Date.now() } });
+            await recordVisit({ currentRoom: 'sar', sarActivity: sarMode });
             meta = { vrCard: true, room: 'sar', activity, behavior: note, marketActivity: true,
                 ...(share === 'dm' && words ? { privateWords: words } : {}),
                 ...(share === 'guestbook' && words ? { boardPost: words, boardPosts: [{ content: words }] } : {}) };
@@ -847,17 +873,15 @@ async function runVRSessionUnlocked(deps: VRSessionDeps): Promise<VRSessionResul
             }
             let usedOnUser = Boolean(acquired && sarCanUseOnUser && wantsUser && updateUserProfile);
             if (usedOnUser) {
+                // 等待期间可能已装上别的模块，或收回了许可；此时模块留在角色仓库
+                const latest = (await DB.getUserProfile() ?? userProfile).vrState;
+                usedOnUser = latest?.allowCharacterModules === true && !latest.sarModule;
+            }
+            if (usedOnUser) {
                 try { await consumeCharacterModule(char.id, sarShopModule.id); }
                 catch { usedOnUser = false; settlementFailed = true; }
             }
-            await updateCharacter(char.id, {
-                vrState: {
-                    ...prevState,
-                    currentRoom: 'sar',
-                    sarActivity: 'module-shop',
-                    lastActiveAt: Date.now(),
-                },
-            });
+            await recordVisit({ currentRoom: 'sar', sarActivity: 'module-shop' });
             if (usedOnUser && updateUserProfile) {
                 const runtime = installSARModuleOnUser(sarShopModule, char);
                 await updateUserProfile(previous => ({
@@ -891,7 +915,7 @@ async function runVRSessionUnlocked(deps: VRSessionDeps): Promise<VRSessionResul
             const parsed = parseSARCharacterCabinetOutput(aiContent);
             if (!parsed) return { ok: false, room: 'sar', reason: 'empty' };
             const note = createSARCharacterCabinetNote(char, sarScenario, parsed);
-            await updateCharacter(char.id, { vrState: { ...prevState, currentRoom: 'sar', sarActivity: 'cabinet', lastActiveAt: Date.now() } });
+            await recordVisit({ currentRoom: 'sar', sarActivity: 'cabinet' });
             activity = parsed.activity || `在 SAR 活动空间把「${sarScenario.variant.title}」和「${sarScenario.story.title}」用在了 ${sarScenario.target.name} 身上。`;
             cardLines = [
                 '「彼方 · SAR 活动空间」',
@@ -941,7 +965,7 @@ async function runVRSessionUnlocked(deps: VRSessionDeps): Promise<VRSessionResul
             if (signalLockToken) { void Signal.unlock(signalLockToken); signalLockToken = null; }
             // 诗在这期间被删/封存导致没拿到结果 → 跳过，不出空卡
             if (!resultPoem) return { ok: false, room: 'signal', reason: 'signal-gone' };
-            await updateCharacter(char.id, { vrState: { ...prevState, currentRoom: 'signal', lastActiveAt: Date.now() } });
+            await recordVisit({ currentRoom: 'signal' });
             // 记本地精确归属：本轮新写的那 1~2 行（resultPoem 末尾 prevCount 之后的）都是本 char 写的
             // （连正文一起记，下次写诗喂回去禁复用意象）
             const addedLines = (resultPoem.lines || []).slice(prevCount);
@@ -970,26 +994,31 @@ async function runVRSessionUnlocked(deps: VRSessionDeps): Promise<VRSessionResul
             // === 邮局：认领自己寄出的信、读陌生人的回信、写感触 → 封存 ===
             const parsed = parsePostOfficeReadOutput(aiContent);
             const now = Date.now();
-            await DB.saveVRLetter({ ...poReadTarget, status: 'sealed', reaction: { content: parsed.reaction || '', createdAt: now } });
+            // 封存会连带删除后端的信和回信，没有写出感触就留着下次再读
+            const reaction = parsed.reaction;
+            if (!reaction) return { ok: false, room: 'postoffice', reason: 'empty' };
+            const sealed = await DB.updateVRLetter(poReadTarget.id, current => current.status === 'archived' && !current.reaction
+                ? { ...current, status: 'sealed', reaction: { content: reaction, createdAt: now } } : null);
+            if (!sealed) return { ok: false, room: 'postoffice', reason: 'letter-changed' };
             // 角色读完并封存 → 现在才释放后端（删除信+回复），在此之前都允许继续累积多方回复
             if (poReadTarget.remoteId) void PostOffice.release([poReadTarget.remoteId]).catch(() => {});
-            await updateCharacter(char.id, { vrState: { ...prevState, currentRoom: 'postoffice', lastActiveAt: Date.now() } });
+            await recordVisit({ currentRoom: 'postoffice' });
             activity = parsed.activity || '在邮局读完陌生人的回信，怔了几秒，把信收进了信匣。';
             cardLines = [`「彼方 · ${room.name}」`, nameLine(char.name, activity)];
-            if (parsed.reaction) cardLines.push(`感触：${parsed.reaction}`);
-            meta = { vrCard: true, room: 'postoffice', activity, letterExcerpt: parsed.reaction, behavior: '读完陌生人的回信，那封漂流信封存了。' };
+            cardLines.push(`感触：${reaction}`);
+            meta = { vrCard: true, room: 'postoffice', activity, letterExcerpt: reaction, behavior: '读完陌生人的回信，那封漂流信封存了。' };
         } else {
             // === 邮局：写漂流信 / 回信，落本地队列等用户一键寄出 ===
             const parsed = parsePostOfficeOutput(aiContent);
             const now = Date.now();
-            let letterExcerpt: string | undefined;
+            let letterExcerpt: string;
             // 回信优先（有来信目标且模型给了回信）
             if (parsed.reply && poTarget) {
-                await DB.saveVRLetter({
-                    ...poTarget,
-                    replyStatus: 'queued',
-                    reply: { charId: char.id, pen: char.name, content: parsed.reply, createdAt: now },
-                });
+                const reply = { charId: char.id, pen: char.name, content: parsed.reply, createdAt: now };
+                // 等待期间来信可能已有回信（用户亲手写的，或指派了别的角色），先到的保留
+                const answered = await DB.updateVRLetter(poTarget.id, current => (current.replyStatus ?? 'none') === 'none' && !current.reply
+                    ? { ...current, replyStatus: 'queued', reply } : null);
+                if (!answered) return { ok: false, room: 'postoffice', reason: 'letter-changed' };
                 letterExcerpt = parsed.reply;
             } else if (parsed.newLetter || parsed.reply) {
                 // 写新信（或模型把回信当新信写了也收下）
@@ -998,12 +1027,14 @@ async function runVRSessionUnlocked(deps: VRSessionDeps): Promise<VRSessionResul
                     id: genId('lt'), box: 'outbox', pen: char.name, content, createdAt: now, charId: char.id, status: 'queued',
                 });
                 letterExcerpt = content;
+            } else {
+                return { ok: false, room: 'postoffice', reason: 'empty' };
             }
-            await updateCharacter(char.id, { vrState: { ...prevState, currentRoom: 'postoffice', lastActiveAt: Date.now() } });
+            await recordVisit({ currentRoom: 'postoffice' });
             const wasReply = !!(parsed.reply && poTarget);
             activity = parsed.activity || (wasReply ? '在邮局回了一封陌生来信。' : '在邮局给陌生人写了封漂流信。');
             cardLines = [`「彼方 · ${room.name}」`, nameLine(char.name, activity)];
-            if (letterExcerpt) cardLines.push(`${wasReply ? '回信' : '信'}：${letterExcerpt.length > 80 ? letterExcerpt.slice(0, 80) + '…' : letterExcerpt}`);
+            cardLines.push(`${wasReply ? '回信' : '信'}：${letterExcerpt.length > 80 ? letterExcerpt.slice(0, 80) + '…' : letterExcerpt}`);
             meta = { vrCard: true, room: 'postoffice', activity, letterExcerpt };
         }
 
@@ -1017,8 +1048,7 @@ async function runVRSessionUnlocked(deps: VRSessionDeps): Promise<VRSessionResul
         // 记忆管线（fire-and-forget）
         try {
             const mpEmb = memoryPalaceConfig?.embedding;
-            const mpLLMConfigured = memoryPalaceConfig?.lightLLM;
-            const mpLLM = (mpLLMConfigured?.baseUrl) ? mpLLMConfigured : { baseUrl: apiConfig.baseUrl, apiKey: apiConfig.apiKey, model: apiConfig.model };
+            const mpLLM = resolveAuxiliaryApi(memoryPalaceConfig?.lightLLM, apiConfig);
             if (char.memoryPalaceEnabled && mpEmb?.baseUrl && mpEmb?.apiKey && mpLLM.baseUrl) {
                 const recentMsgs = await DB.getRecentMessagesByCharId(char.id, 50);
                 void processNewMessagesWithAutoArchive(recentMsgs, char.id, char.name, mpEmb as any, mpLLM as any, userProfile?.name || '', false).catch(() => {});
@@ -1031,8 +1061,10 @@ async function runVRSessionUnlocked(deps: VRSessionDeps): Promise<VRSessionResul
 
         return { ok: true, room: room.id, activity };
     } catch (err) {
-        console.error('[VRWorld] session error:', err);
-        return { ok: false, room: room.id, reason: modelCallFailed ? 'api-error' : 'error' };
+        if (gen?.signal.aborted) return { ok: false, room: room.id, reason: 'stopped' };
+        // 用户在等的一轮由发起处写明原因并记日志
+        if (!gen) console.error('[VRWorld] session error:', err);
+        return { ok: false, room: room.id, reason: modelCallFailed ? 'api-error' : 'error', error: err };
     } finally {
         if (room.id === 'sar') {
             await flushFishingDeliveries(characters).catch(() => {});

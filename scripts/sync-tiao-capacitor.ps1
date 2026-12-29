@@ -12,7 +12,7 @@ $sourceDist = Join-Path $sourceRoot 'dist'
 $targetDist = Join-Path $wrapperRoot 'dist'
 
 if (-not (Test-Path -LiteralPath (Join-Path $sourceRoot 'node_modules\vite\bin\vite.js'))) {
-  throw 'Source dependencies are missing. Run npm/pnpm install in the SullyOS source first.'
+  throw 'Source dependencies are missing. Run pnpm install in the SullyOS source first.'
 }
 
 Write-Host '[1/4] Building the private Capacitor web bundle...'
@@ -45,11 +45,20 @@ if ($nativeBridgeCount -ne 1) {
 }
 
 Write-Host '[3/4] Syncing Capacitor Android plugins and assets...'
+& (Join-Path $PSScriptRoot 'sync-android-microphone.ps1') -WrapperRoot $wrapperRoot
 & node (Join-Path $PSScriptRoot 'sync-native-app-name.mjs') $wrapperRoot
 if ($LASTEXITCODE -ne 0) { throw "App display name sync failed with exit code $LASTEXITCODE" }
+& node (Join-Path $PSScriptRoot 'sync-native-immersive.mjs') $wrapperRoot
+if ($LASTEXITCODE -ne 0) { throw "Android immersive mode sync failed with exit code $LASTEXITCODE" }
+& node (Join-Path $PSScriptRoot 'sync-native-system-alarm.mjs') $wrapperRoot
+if ($LASTEXITCODE -ne 0) { throw "System alarm native sync failed with exit code $LASTEXITCODE" }
+& node (Join-Path $PSScriptRoot 'sync-native-companion-video.mjs') $wrapperRoot
+if ($LASTEXITCODE -ne 0) { throw "Companion video native sync failed with exit code $LASTEXITCODE" }
+& node (Join-Path $PSScriptRoot 'sync-native-desktop-pet.mjs') $wrapperRoot
+if ($LASTEXITCODE -ne 0) { throw "Desktop pet native sync failed with exit code $LASTEXITCODE" }
 Push-Location $wrapperRoot
 try {
-  & npx.cmd cap sync android
+  & pnpm.cmd exec cap sync android
   if ($LASTEXITCODE -ne 0) { throw "Capacitor sync failed with exit code $LASTEXITCODE" }
 } finally {
   Pop-Location

@@ -10,6 +10,8 @@ import {
     BUILTIN_NIGHT_SCREENING_PRESET,
     buildStoryMiniTheaterReminder,
     buildStoryActorMemoryEnvelope,
+    frameStoryBackground,
+    storyActorContextLimit,
     buildStoryArchiveMemoryEnvelope,
     buildStoryAffinityAwarenessReminder,
     buildStoryBackstageAftermathReminder,
@@ -22,9 +24,9 @@ import {
     reconcileStoryAffinityScores,
     createBlankStoryPreset,
     createStoryTheaterDraft,
+    hasStoryTheaterParticipant,
     dedupeTheaterWorldbooks,
     describeEmptyStoryCompletion,
-    describeStoryApiError,
     getStoryPresetPromptGroups,
     getActiveStoryMiniTheaterPrompt,
     getPendingStoryRetryInput,
@@ -48,26 +50,19 @@ import {
 } from './storyTheater';
 
 describe('剧情接口报错诊断', () => {
-    it('保留上游 400 的具体原因', () => {
-        expect(describeStoryApiError(400, { error: { message: 'context_length_exceeded: maximum 32768' } }))
-            .toBe('API Error 400：context_length_exceeded: maximum 32768');
-        expect(describeStoryApiError(400, { error: '最后一条消息必须是 user' }))
-            .toBe('API Error 400：最后一条消息必须是 user');
-    });
-
     it('只在上游明确拒绝末条角色时建议 400 兼容模式', () => {
         expect(isStoryUserLastCompatibilityError('API Error 400: final message role must be user')).toBe(true);
         expect(isStoryUserLastCompatibilityError('API Error 400：最后一条消息必须是 user')).toBe(true);
         expect(isStoryUserLastCompatibilityError('API Error 400: context_length_exceeded')).toBe(false);
     });
 
-    it('空正文会暴露 finish_reason，而不是统一叫用户盲目重试', () => {
+    it('空正文按原因分别说明，不把 finish_reason 字段给用户看', () => {
         expect(describeEmptyStoryCompletion({ choices: [{ finish_reason: 'length', message: { content: '' } }] }))
             .toContain('已用完输出额度');
         expect(describeEmptyStoryCompletion({ choices: [{ finish_reason: 'content_filter', message: { content: '' } }] }))
             .toContain('内容过滤');
         expect(describeEmptyStoryCompletion({ choices: [{ finish_reason: 'stop', message: { content: '' } }] }))
-            .toContain('finish_reason=stop');
+            .toBe('未生成正文：接口返回了空内容，请重试');
     });
 });
 
@@ -93,6 +88,13 @@ describe('剧情原文导出', () => {
 });
 
 describe('多人剧情记忆的人称与归属', () => {
+    it('按角色限定外部原文，并标明剧情时间和知情范围优先', () => {
+        expect([undefined, 0, -1, 2.8, 501].map(storyActorContextLimit)).toEqual([100, 0, 0, 2, 500]);
+        const prompt = frameStoryBackground('阿云', '昨天的暗号是青梅伞');
+        expect(prompt).toContain('阿云 · 日常背景开始');
+        expect(prompt).toContain('本分支各人物的知情范围');
+        expect(prompt).toContain('昨天的暗号是青梅伞\n【阿云 · 日常背景结束');
+    });
     it('把每位角色的召回包进具名专属信封，并阻止把“你”重绑定到面具', () => {
         const result = buildStoryActorMemoryEnvelope('林星', '我记得你那天留下了伞。', '条条', 'Noir');
 
@@ -106,15 +108,18 @@ describe('多人剧情记忆的人称与归属', () => {
 
     it('近期原文显式标出记忆中的你，不把 user 行伪装成当前面具', () => {
         const actor = { id: 'lin', name: '林星' } as CharacterProfile;
+        const ts = new Date('2026-11-03T11:22:33Z').getTime();
         const messages = [
-            { id: 1, charId: 'lin', role: 'user', type: 'text', content: '把伞递给他。', timestamp: 1 },
-            { id: 2, charId: 'lin', role: 'assistant', type: 'text', content: '我接住了。', timestamp: 2 },
+            { id: 1, charId: 'lin', role: 'user', type: 'text', content: '把伞递给他。', timestamp: ts },
+            { id: 2, charId: 'lin', role: 'assistant', type: 'text', content: '<scene_header><time>2026年3月14日 · 星期六 · 23:40</time></scene_header>我接住了。', timestamp: ts },
         ] as Message[];
 
         const result = formatActorRecentMessages(actor, messages, '条条', 'Noir');
         expect(result).toContain('林星 最近携带的专属原文上下文');
-        expect(result).toContain('记忆中的你（条条）：把伞递给他。');
-        expect(result).toContain('林星：我接住了。');
+        expect(result).toContain('- 记忆中的你（条条）：把伞递给他。');
+        expect(result).toContain('- 林星：我接住了。');
+        expect(result).not.toContain('2026');
+        expect(result).not.toContain('<scene_header>');
         expect(result).toContain('不得把下列“记忆中的你”重新解释成当前身份');
     });
 
@@ -128,11 +133,11 @@ describe('多人剧情记忆的人称与归属', () => {
 });
 
 describe('糯米机原生剧情预设边界', () => {
-    it('内置 V6.27 已经是精简的原生文档', () => {
+    it('内置 V6.30 已经是精简的原生文档', () => {
         const document = BUILTIN_NIGHT_SCREENING_PRESET.document;
         expect(document.schema).toBe('sullyos.story-preset');
         expect(document.version).toBe(1);
-        expect(document.name).toContain('V6.27');
+        expect(document.name).toContain('V6.30');
         expect(document.prompts).toHaveLength(130);
         expect(document.prompts.filter(prompt => prompt.enabled)).toHaveLength(53);
         const serialized = JSON.stringify(document);
@@ -141,6 +146,16 @@ describe('糯米机原生剧情预设边界', () => {
         expect(serialized).not.toContain('openai_max_context');
         expect(serialized).not.toContain('{{setvar::');
         expect(serialized).not.toContain('{{getvar::');
+    });
+
+    it('内置预设把亲密场景限定在成年人物之间', () => {
+        const serialized = JSON.stringify(BUILTIN_NIGHT_SCREENING_PRESET);
+        expect(serialized).toContain('亲密场景只发生在成年人物之间');
+        expect(serialized).not.toContain('校园、制服');
+        // 这句在默认开启的条目里才会真的发给模型
+        const carrier = BUILTIN_NIGHT_SCREENING_PRESET.document.prompts.filter(prompt => prompt.content.includes('亲密场景只发生在成年人物之间'));
+        expect(carrier).toHaveLength(1);
+        expect(carrier[0].enabled).toBe(true);
     });
 
     it('默认开启项都有真实发送内容或原生插槽，且关系与组合输出协议没有旧结构冲突', () => {
@@ -169,7 +184,7 @@ describe('糯米机原生剧情预设边界', () => {
         expect(preflight.content).not.toContain('由酒馆折叠显示');
     });
 
-    it('旧 V6.14 快捷覆盖只继承开关，正文与新增层升级到 V6.27', () => {
+    it('旧剧情继续使用已保存的完整文档，只有重新载入才使用当前版本', () => {
         const legacyOverride = {
             ...BUILTIN_NIGHT_SCREENING_PRESET.document,
             name: '糯米鸡｜夜班放映室 V6.14',
@@ -180,15 +195,13 @@ describe('糯米机原生剧情预设边界', () => {
                         : prompt),
         };
         const resolved = resolveStoryPresetDocument(BUILTIN_NIGHT_SCREENING_PRESET, legacyOverride);
-        expect(resolved.prompts.find(prompt => prompt.id === 'nmj-v3-pov-second')).toMatchObject({ enabled: false });
-        expect(resolved.prompts.find(prompt => prompt.id === 'nmj-v3-pov-third')).toMatchObject({ enabled: true });
-        expect(resolved.prompts.find(prompt => prompt.id === 'nmj-v3-pov-third')?.content).toContain('本条与“第二人称”误同时开启时，本条优先');
-        expect(resolved.prompts.find(prompt => prompt.id === 'nmj-v616-silent-preflight')?.enabled).toBe(true);
+        expect(resolved).toBe(legacyOverride);
+        expect(resolveStoryPresetDocument(BUILTIN_NIGHT_SCREENING_PRESET)).toBe(BUILTIN_NIGHT_SCREENING_PRESET.document);
     });
 
     it('拒绝其它应用的 prompt/completion JSON', () => {
-        expect(() => parseStoryTheaterPreset(JSON.stringify({ prompts: [], prompt_order: [] }), 'foreign.json')).toThrow('只接受糯米机剧情预设');
-        expect(() => parseStoryTheaterPreset(JSON.stringify({ model: 'x', messages: [] }), 'completion.json')).toThrow('只接受糯米机剧情预设');
+        expect(() => parseStoryTheaterPreset(JSON.stringify({ prompts: [], prompt_order: [] }), 'foreign.json')).toThrow('仅支持糯米机剧情预设');
+        expect(() => parseStoryTheaterPreset(JSON.stringify({ model: 'x', messages: [] }), 'completion.json')).toThrow('仅支持糯米机剧情预设');
     });
 
     it('内置小剧场对外只使用“你”和“角色”的称呼', () => {
@@ -201,6 +214,45 @@ describe('糯米机原生剧情预设边界', () => {
             expect(prompt?.name).not.toMatch(/\bAI\b|用户|演员/);
             expect(prompt?.content).not.toMatch(/\bAI\b|用户|演员/);
         }
+    });
+
+    it('相处场景保留原分区及默认档位，标题说明不进入默认请求', () => {
+        const preset = BUILTIN_NIGHT_SCREENING_PRESET;
+        const prompts = preset.document.prompts;
+        const section = prompts.slice(prompts.findIndex(p => p.id === 'nmj-v64-section-intimacy-start'),
+            prompts.findIndex(p => p.id === 'nmj-v64-section-intimacy-end') + 1);
+        expect(section).toHaveLength(19);
+        expect(section[0]).toMatchObject({ enabled: false, content: '本分区的相处场景仅适用于所有参与角色均已成年的情形。' });
+        expect(section[0].name).toContain('↓相处场景');
+        expect(section.find(p => p.id.endsWith('custom-a'))?.name).toContain('相处自填 A');
+        expect(section.find(p => p.id.endsWith('custom-b'))?.name).toContain('相处自填 B');
+        expect(prompts.some(p => p.name.includes('亲密'))).toBe(false);
+        expect(section.filter(p => p.enabled).map(p => p.id)).toEqual([
+            'nmj-v69-intimacy-control', 'nmj-v610-intimacy-follow-through',
+            'nmj-v69-intimacy-contact-note', 'nmj-v69-intimacy-contact-l1',
+            'nmj-v69-intimacy-camera-note', 'nmj-v69-intimacy-camera-m1',
+            'nmj-v69-intimacy-aftermath-note', 'nmj-v69-intimacy-aftermath-a1',
+        ]);
+        const { messages } = compileStoryPreset({ preset, userName: '甲', characterNames: ['乙'],
+            slots: { actors: '乙', persona: '甲', scenario: '重逢', worldBefore: '', worldAfter: '' } });
+        const text = messages.map(message => message.content).join('\n');
+        expect(text).toContain('不让人物逐拍复核。');
+        expect(text).not.toContain('青涩气质');
+        expect(text).not.toContain(section[0].content);
+    });
+
+    it('本地快照独立于默认预设，历史内置条目的校园例外不会发给模型', () => {
+        const preset = BUILTIN_NIGHT_SCREENING_PRESET;
+        const legacy = { ...preset.document, prompts: preset.document.prompts.map(p => p.id === 'nmj-v69-intimacy-control'
+            ? { ...p, content: '旧场景设置，也不把校园、制服、同学关系或青涩气质作为例外。' } : p) };
+        const document = resolveStoryPresetDocument(preset, legacy);
+        const { messages } = compileStoryPreset({ preset: { ...preset, document }, userName: '甲', characterNames: ['乙'],
+            slots: { actors: '乙', persona: '甲', scenario: '重逢', worldBefore: '', worldAfter: '' } });
+        const text = messages.map(message => message.content).join('\n');
+        expect(text).toContain('重逢');
+        expect(text).toContain('旧场景设置。');
+        expect(text).not.toContain('青涩气质');
+        expect(legacy.prompts.find(p => p.id === 'nmj-v69-intimacy-control')?.content).toContain('青涩气质');
     });
 
     it('只导入 sullyos.story-preset 并归一化参数', () => {
@@ -372,6 +424,15 @@ describe('剧情预设发送器', () => {
 });
 
 describe('剧情沙盒辅助逻辑', () => {
+    it('allows an existing character mask to start a solo fictional story, but rejects empty or missing participants', () => {
+        const entry = { ...createStoryTheaterDraft(), writesToCharacterMemory: false, characterIds: [], mask: { type: 'character' as const, id: 'solo' } };
+        const characters = [{ id: 'solo', name: '独白角色' }] as CharacterProfile[];
+        expect(hasStoryTheaterParticipant(entry, characters)).toBe(true);
+        expect(hasStoryTheaterParticipant(entry, [])).toBe(false);
+        expect(hasStoryTheaterParticipant({ ...entry, mask: { type: 'user' } }, characters)).toBe(false);
+        expect(hasStoryTheaterParticipant({ ...entry, writesToCharacterMemory: true }, characters)).toBe(false);
+        expect(hasStoryTheaterParticipant({ ...entry, mask: { type: 'user' }, characterIds: ['solo'] }, characters)).toBe(true);
+    });
     it('新虚构剧场默认不读取记忆，真实陪伴强制摘下面具', () => {
         expect(createStoryTheaterDraft(1)).toMatchObject({ openingMode: 'user', writesToCharacterMemory: false, carryCharacterMemory: false, forceUserLastMessage: false, omitSamplingParams: false });
         const normalized = normalizeStoryTheater({
@@ -385,6 +446,12 @@ describe('剧情沙盒辅助逻辑', () => {
         expect(normalized.omitSamplingParams).toBe(false);
         expect(normalized.mask).toEqual({ type: 'user' });
         expect(normalized.carryCharacterMemory).toBe(true);
+        const legacyFictional = normalizeStoryTheater({
+            ...createStoryTheaterDraft(1),
+            writesToCharacterMemory: false,
+            carryCharacterMemory: undefined as unknown as boolean,
+        });
+        expect(legacyFictional.carryCharacterMemory).toBe(false);
         expect(REAL_COMPANION_MEMORY_GUARD).toContain('不得捏造两人曾经发生过的经历');
         expect(REAL_COMPANION_MEMORY_GUARD).toContain('不得添油加醋');
     });
@@ -413,7 +480,7 @@ describe('剧情沙盒辅助逻辑', () => {
     it('用当前轮输入立即触发关键词世界书，并保持最多二十条扫描窗口', () => {
         const history = Array.from({ length: 25 }, (_, index) => ({ role: index % 2 ? 'assistant' : 'user', content: `旧消息 ${index}` }));
         const scanMessages = buildStoryWorldbookScanMessages(history, '我现在肘击他');
-        const payload = ContextBuilder.buildWorldbookRequest({ books: [{
+        const payload = ContextBuilder.buildWorldbookRequest({ scene: 'apps.storyTheater', books: [{
             id: 'elbow',
             title: '肘击规则',
             content: '触发成功',
@@ -570,7 +637,7 @@ describe('手机端预设分层', () => {
         expect(theater?.ids).toContain('nmj-v6-side-channel-wrong-reel');
     });
 
-    it('把 V6.27 合并为九个大区并锁定角色与世界', () => {
+    it('把 V6.30 合并为九个大区并锁定角色与世界', () => {
         const groups = getStoryPresetPromptGroups(BUILTIN_NIGHT_SCREENING_PRESET.document);
         expect(groups.map(group => group.key)).toEqual(['startup', 'input', 'sources', 'story', 'tone', 'camera', 'output', 'extras', 'exit']);
         expect(groups.find(group => group.key === 'sources')?.protected).toBe(true);
@@ -654,6 +721,9 @@ describe('本轮关系备注', () => {
         expect(guard).toContain('生成回复的一方不属于故事人物');
         expect(guard).toContain('旁白中的“你／你的”必须改掉');
         expect(guard).toContain('角色对白里对「条条」说“你”是正常称呼');
+        expect(guard).toContain('剧场时间线锚点');
+        expect(guard).toContain('推进剧情到X天后');
+        expect(guard).toContain('不得覆盖本剧场的时间线');
     });
 
     it('已察觉要求角色在当幕自然反应，未察觉只保留氛围', () => {

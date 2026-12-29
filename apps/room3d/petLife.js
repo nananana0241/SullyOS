@@ -52,7 +52,7 @@ export function createPetLife({home,catalog,changed=()=>{},random=Math.random,ac
   data.pets.splice(index,1);runtime.delete(id);maps.clear();sleepCooldown.delete(id);save();return pet;
  }
  function undoRemove(){
-  const entry=removedPets.at(-1);if(!entry)throw Error('没有可以撤回的移出操作');
+  const entry=removedPets.at(-1);if(!entry)throw Error('暂无可撤回的移出操作');
   if(data.pets.length>=PET_CAPACITY)throw Error(`家园最多养 ${PET_CAPACITY} 只宠物，先腾出一个位置再撤回`);
   const p=copy(entry.pet);if(data.pets.some(other=>other.id===p.id))throw Error('这位小伙伴已经在家园了');
   if(!roomFor(p))p.roomId=home().activeRoomId;
@@ -62,10 +62,10 @@ export function createPetLife({home,catalog,changed=()=>{},random=Math.random,ac
  }
  function adopt(assetId,name,traits=[],sourceId){
   if(data.pets.length>=PET_CAPACITY)throw Error(`家园最多养 ${PET_CAPACITY} 只宠物`);
-  const a=catalog.find(a=>a.id===assetId&&a.petSpecies);if(!a)throw Error('找不到宠物素材');
+  const a=catalog.find(a=>a.id===assetId&&a.petSpecies);if(!a)throw Error('未找到宠物素材');
   const owner=home().rooms.find(r=>r.items.some(i=>i.id===sourceId)),source=owner?.items.find(i=>i.id===sourceId);
   if(sourceId&&(!source||source.assetId!==assetId))throw Error('这个摆件已经不在了');
-  const p={id:uid(),name:String(name||a.name).trim().slice(0,24)||a.name,assetId,roomId:owner?.id||home().activeRoomId,x:source?.x||0,z:source?.z||0,rotation:0,color:source?.color||null,materialColors:copy(source?.materialColors||{}),traits:traits.filter(t=>Object.hasOwn(PET_TRAITS,t)).slice(0,2),needs:{food:75,energy:80,social:65,fun:70},relations:{},memory:{},bondCooldown:0,sourceFurnitureId:sourceId||null};
+  const p={hat:null,id:uid(),name:String(name||a.name).trim().slice(0,24)||a.name,assetId,roomId:owner?.id||home().activeRoomId,x:source?.x||0,z:source?.z||0,rotation:0,color:source?.color||null,materialColors:copy(source?.materialColors||{}),traits:traits.filter(t=>Object.prototype.hasOwnProperty.call(PET_TRAITS,t)).slice(0,2),needs:{food:75,energy:80,social:65,fun:70},relations:{},memory:{},bondCooldown:0,sourceFurnitureId:sourceId||null};
   // Exclude the converted ornament while checking its new living footprint.
   const oldStored=source?.stored;if(source)source.stored=true;const spot=freeSpot(p);if(source)source.stored=oldStored;maps.delete(p.id);
   if(!spot)throw Error('房间太满，先留一块宠物活动的空地');
@@ -84,7 +84,7 @@ export function createPetLife({home,catalog,changed=()=>{},random=Math.random,ac
  }
  function start(p,action){const target=action.itemId&&roomFor(p).items.find(i=>i.id===action.itemId);runtime.set(p.id,{...action,targetPosition:target?[target.x,target.z]:null,targetRotation:target?.rotation,path:action.path?.slice(1)||[],phase:0,duration:action.kind==='sleep'||action.kind==='rest'?18:action.kind==='idle'?4:6,started:clock});}
  function interact(id,kind){
-  const p=data.pets.find(p=>p.id===id);if(!p)throw Error('找不到宠物');if(p.roomId!==home().activeRoomId&&kind!=='approach')throw Error('先到它所在的房间');
+  const p=data.pets.find(p=>p.id===id);if(!p)throw Error('未找到宠物');if(p.roomId!==home().activeRoomId&&kind!=='approach')throw Error('先到它所在的房间');
   if(!['pet','feed','play','approach','rest'].includes(kind))throw Error('未知互动');
   if(wake(id,kind))return true;
   const previous=runtime.get(id);if(previous?.manual)throw Error('等这次互动结束再来吧');
@@ -106,7 +106,7 @@ export function createPetLife({home,catalog,changed=()=>{},random=Math.random,ac
   if(r.kind==='sleep'&&r.itemId)p.memory.favoriteSpot=r.itemId;
   p.memory.recentAction=r.kind;
   if(r.source==='local'&&r.actorId&&r.actorId!=='user')event(p,(r.kind==='play'?'和'+r.actorName+'玩了一会儿':'被'+r.actorName+'轻轻摸了摸'),'local',r.actorName);
-  else if(r.manual||r.kind==='eat')event(p,({carry:'被你轻轻放回地面',pet:'被你摸了摸',feed:'吃了你给的零食',play:r.manual?'和你玩了一会儿':'玩了一会儿',approach:'蹦跳着来到你身边',rest:'安心休息了一会儿',eat:'在食盆吃了一餐'})[r.kind]||PET_ACTIONS[r.kind],r.manual?'user':'local');
+  else if(r.manual||r.kind==='eat')event(p,({carry:'被你轻轻放回地面',pet:'被你摸了摸',feed:'吃了你给的零食',play:r.manual?'和你玩了一会儿':'玩了一会儿',approach:p.assetId==='pet_goldfish'?'摇着尾巴游到你身边':'蹦跳着来到你身边',rest:'安心休息了一会儿',eat:'在食盆吃了一餐'})[r.kind]||PET_ACTIONS[r.kind],r.manual?'user':'local');
   r.result={needs:Object.fromEntries(Object.keys(PET_NEEDS).map(k=>[k,Math.max(0,p.needs[k]-before[k])])),bond:Math.max(0,(p.relations.user||0)-bond)};
   if(effect)save();
  }

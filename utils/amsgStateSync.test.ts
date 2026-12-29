@@ -12,6 +12,7 @@ vi.mock('./activeMsgClient', () => ({
     syncToolConfig: vi.fn().mockResolvedValue(undefined),
     listAllTasks: vi.fn().mockResolvedValue([]),
     cancelTask: vi.fn().mockResolvedValue({ uuid: '', alreadyGone: false }),
+    clearCharClientState: vi.fn().mockResolvedValue([]),
     clearClientState: vi.fn().mockResolvedValue({ deleted: 0, toolConfigRestored: true }),
     registerPushSubscription: vi.fn().mockResolvedValue(undefined),
     deleteRemotePushSubscription: vi.fn().mockResolvedValue(undefined),
@@ -45,6 +46,7 @@ import {
   flushAmsgState,
   isWorkerUrlCleared,
   markAmsgStateDirty,
+  markAmsgStateDirtyForAll,
   resumePendingAmsgStateSync,
   startAmsgChatPresence,
   stopAmsgChatPresence,
@@ -102,6 +104,7 @@ beforeEach(() => {
   vi.useFakeTimers();
   localStorage.removeItem(AMSG2_PENDING_SYNC_LS_KEY);
   localStorage.removeItem(AMSG2_PENDING_TOOL_CONFIG_LS_KEY);
+  localStorage.removeItem('amsg2_pending_tool_config_version');
   localStorage.removeItem(AMSG2_PENDING_CRED_SYNC_LS_KEY);
   localStorage.removeItem(AMSG_INSTANT_CHAT_PENDING_LS_KEY);
   forgetAllCredIds();
@@ -254,6 +257,18 @@ describe('markAmsgStateDirty 同步门', () => {
 // tick，各自触发完整冲刷太贵（重读近史 + 重建提示词 + 加密 + PUT ~40KB）。第一次打脏起
 // FLUSH_DEBOUNCE_MS 内的合并成一次上传；固定窗口不顺延，持续打脏也保证窗口到点必冲。
 // 数据丢失窗口没有回退：底账在打脏那一刻就写、切后台立即冲刷、启动有补传。
+describe('整批作废（关掉「云端生成也带健康数据」时用）', () => {
+  it('有待触发任务的角色重传一份新快照，没有的把云端旧快照清掉', async () => {
+    const withTask = charWithAiTask(nextCharId());
+    const idle = { id: nextCharId(), name: '空闲' } as unknown as CharacterProfile;
+    vi.mocked(ActiveMsgClient.clearCharClientState).mockClear();
+    markAmsgStateDirtyForAll({ characters: [withTask, idle], userProfile: {} as any, groups: [], realtimeConfig: {} as any }, 'invalidate');
+    await vi.advanceTimersByTimeAsync(FLUSH_DEBOUNCE_MS);
+    expect(vi.mocked(ActiveMsgClient.syncCharFirePacks).mock.calls.flatMap(([items]) => items.map(i => i.char.id))).toEqual([withTask.id]);
+    expect(vi.mocked(ActiveMsgClient.clearCharClientState).mock.calls).toEqual([[idle.id]]);
+  });
+});
+
 describe('打脏合并窗口', () => {
   it('窗口内不发请求，窗口到点冲刷一次', async () => {
     markAmsgStateDirty(snapshotOf(charWithAiTask(nextCharId())));
@@ -494,7 +509,7 @@ describe('工具凭据（tool_config）的重试与底账', () => {
     await vi.advanceTimersByTimeAsync(1);
 
     expect(ActiveMsgClient.syncToolConfig).toHaveBeenCalledTimes(1);
-    expect(ActiveMsgClient.syncToolConfig).toHaveBeenCalledWith(config);
+    expect(ActiveMsgClient.syncToolConfig).toHaveBeenCalledWith(config, expect.objectContaining({ updatedAt: expect.any(Number) }));
     expect(readMark()).toBeNull();
   });
 
@@ -543,7 +558,7 @@ describe('工具凭据（tool_config）的重试与底账', () => {
     await vi.advanceTimersByTimeAsync(1);
 
     expect(ActiveMsgClient.syncToolConfig).toHaveBeenCalledTimes(1);
-    expect(ActiveMsgClient.syncToolConfig).toHaveBeenCalledWith(config);
+    expect(ActiveMsgClient.syncToolConfig).toHaveBeenCalledWith(config, expect.objectContaining({ updatedAt: expect.any(Number) }));
     expect(readMark()).toBeNull();
   });
 
@@ -559,10 +574,8 @@ describe('工具凭据（tool_config）的重试与底账', () => {
     release();
     await vi.advanceTimersByTimeAsync(1);
 
-    expect(readMark()).toBe('1');       // 新的那份还欠着
-    await flushAmsgState('test');
-    await vi.advanceTimersByTimeAsync(1);
-    expect(ActiveMsgClient.syncToolConfig).toHaveBeenLastCalledWith(newer);
+    expect(ActiveMsgClient.syncToolConfig).toHaveBeenCalledTimes(2);
+    expect(ActiveMsgClient.syncToolConfig).toHaveBeenLastCalledWith(newer, expect.objectContaining({ updatedAt: expect.any(Number) }));
     expect(readMark()).toBeNull();
   });
 });
@@ -640,6 +653,21 @@ describe('清空云端数据', () => {
     expect(result.llmCredentialsDeleted).toBe(5);
     expect(ActiveMsgClient.registerPushSubscription).toHaveBeenCalledTimes(1);
     expect(result.push).toBe('reregistered');
+  });
+
+  it('在飞的云端生成当场给出结论；任务没取消干净时不动，它可能还在跑', async () => {
+    const { getCloudGenJobById, putCloudGenJob } = await import('./cloudGen/registry');
+    putCloudGenJob({
+      jobId: 'gen-1', purpose: 'check-phone', charId: 'c1', charName: '小明', uuid: 'u-gen', submittedAt: Date.now(), snapshotAt: Date.now(),
+      status: 'running', notify: false, context: { type: 'call' },
+    });
+    (ActiveMsgClient.listAllTasks as any).mockRejectedValue(new Error('offline'));
+    (ActiveMsgClient.clearClientState as any).mockResolvedValue({ deleted: 0, toolConfigRestored: true });
+    await wipeAmsgCloudData(undefined, { pushRegistered: true });
+    expect(getCloudGenJobById('gen-1')?.status).toBe('running');
+    (ActiveMsgClient.listAllTasks as any).mockResolvedValue([{ uuid: 'u-gen' }]);
+    await wipeAmsgCloudData(undefined, { pushRegistered: true });
+    expect(getCloudGenJobById('gen-1')).toMatchObject({ status: 'failed', error: { code: 'cloud-cleared', message: expect.stringContaining('云端数据已清空') } });
   });
 
   it('凭据行删不掉时，前后几样照样各清各的', async () => {
@@ -833,21 +861,35 @@ describe('LLM 凭据行的后台重传', () => {
     expect(ActiveMsgClient.putLlmCredentials).toHaveBeenLastCalledWith([{
       credId: 'char:char-cred-sync/chat',
       value: { apiUrl: roleApi.baseUrl + '/chat/completions', apiKey: roleApi.apiKey, primaryModel: roleApi.model },
-    }]);
+    }], { force: true });
     vi.mocked(DB.getAllCharacters).mockResolvedValue([CHAR] as any);
     syncAmsgLlmCredentials({ ...API });
     await vi.advanceTimersByTimeAsync(0);
     expect(ActiveMsgClient.putLlmCredentials).toHaveBeenLastCalledWith([{
       credId: 'char:char-cred-sync/chat',
       value: { apiUrl: API.baseUrl + '/chat/completions', apiKey: API.apiKey, primaryModel: API.model },
-    }]);
+    }], { force: true });
   });
 
-  it('这次保存没动 API → 值没变，不白发一次请求', async () => {
+  // 底账只记本机传过什么，云端那行可能被别的入口改过（Safari 与主屏 App 存储分开、换过 Worker）。
+  // 信底账跳过的话，云端会一直用旧模型，所以用户亲手保存一律覆盖。
+  it('亲手保存时底账说没变 → 照样强制覆盖云端', async () => {
     (isLlmCredentialsReady as any).mockResolvedValue(true);
     rememberCredRows([buildCharChatCredRow(CHAR as any, CHAR.activeMsg2Config as any, API)!]);
 
     syncAmsgLlmCredentials(API);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(ActiveMsgClient.putLlmCredentials).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(ActiveMsgClient.putLlmCredentials).mock.calls[0][1]).toEqual({ force: true });
+    expect(localStorage.getItem(AMSG2_PENDING_CRED_SYNC_LS_KEY)).toBeNull();
+  });
+
+  it('启动补传（onlyIfChanged）时值没变 → 不白发一次请求', async () => {
+    (isLlmCredentialsReady as any).mockResolvedValue(true);
+    rememberCredRows([buildCharChatCredRow(CHAR as any, CHAR.activeMsg2Config as any, API)!]);
+
+    syncAmsgLlmCredentials(API, { onlyIfChanged: true });
     await vi.advanceTimersByTimeAsync(0);
 
     expect(ActiveMsgClient.putLlmCredentials).not.toHaveBeenCalled();
@@ -880,7 +922,7 @@ describe('LLM 凭据行的后台重传', () => {
     syncAmsgLlmCredentials(nextApi);
     release();
     await vi.advanceTimersByTimeAsync(0);
-    expect(ActiveMsgClient.refreshApiCredentialsForPendingTasks).toHaveBeenLastCalledWith(nextApi);
+    expect(ActiveMsgClient.refreshApiCredentialsForPendingTasks).toHaveBeenLastCalledWith(nextApi, { onlyIfChanged: false });
     expect(localStorage.getItem(AMSG2_PENDING_CRED_SYNC_LS_KEY)).toBeNull();
   });
 
@@ -903,7 +945,7 @@ describe('LLM 凭据行的后台重传', () => {
     expect(ActiveMsgClient.putLlmCredentials).toHaveBeenCalledWith([{
       credId: 'char:char-cred-sync/chat',
       value: { apiUrl: 'https://api.example.dev/v1/chat/completions', apiKey: 'sk-new', primaryModel: 'gpt-x' },
-    }]);
+    }], { force: true });
   });
 
   it('升级启动没有欠账标记也会替换旧副 API，并刷新存量任务', async () => {
@@ -912,7 +954,7 @@ describe('LLM 凭据行的后台重传', () => {
     resumePendingAmsgStateSync({ characters: [CHAR], userProfile: {} as any, groups: [], apiConfig: API });
     await vi.advanceTimersByTimeAsync(0);
     expect(ActiveMsgClient.putLlmCredentials).toHaveBeenCalledTimes(1);
-    expect(ActiveMsgClient.refreshApiCredentialsForPendingTasks).toHaveBeenCalledWith(API);
+    expect(ActiveMsgClient.refreshApiCredentialsForPendingTasks).toHaveBeenCalledWith(API, { onlyIfChanged: true });
   });
 
   it('启动补传：上次没传成的按底账重来一次（没给 apiConfig 就跳过这一项）', async () => {
@@ -927,6 +969,52 @@ describe('LLM 凭据行的后台重传', () => {
     resumePendingAmsgStateSync({ characters: [], userProfile: {} as any, groups: [], apiConfig: API });
     await vi.advanceTimersByTimeAsync(0);
     expect(ActiveMsgClient.putLlmCredentials).toHaveBeenCalledTimes(1);
+  });
+
+  it('某个角色在云端已停用 → 其余角色照常更新，不无限重试，并点名停用的角色', async () => {
+    vi.mocked(isLlmCredentialsReady).mockResolvedValue(true);
+    const RETIRED = { ...CHAR, id: 'char-retired', name: '小明' } as any as CharacterProfile;
+    vi.mocked(DB.getAllCharacters).mockResolvedValue([CHAR, RETIRED] as any);
+    const retiredError = () => Object.assign(new Error('CLOUD_OWNER_RETIRED'), { code: 'CLOUD_OWNER_RETIRED' });
+    // 服务端整批一个事务：混着停用角色的整批会被拒，单传停用角色也被拒。
+    vi.mocked(ActiveMsgClient.putLlmCredentials).mockImplementation(async (rows) => {
+      if (rows.some((row) => row.credId.startsWith('char:char-retired/'))) throw retiredError();
+      return rows.length;
+    });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    // 这个文件跑在 node 环境，没有 window；临时塞一个事件目标接住对账事件。
+    const onConflict = vi.fn();
+    const fakeWindow = new EventTarget();
+    fakeWindow.addEventListener('amsg2-owner-conflict', onConflict);
+    (globalThis as any).window = fakeWindow;
+
+    try {
+      syncAmsgLlmCredentials(API);
+      await vi.advanceTimersByTimeAsync(0);
+    } finally {
+      delete (globalThis as any).window;
+    }
+
+    expect(ActiveMsgClient.putLlmCredentials).toHaveBeenCalledWith([
+      expect.objectContaining({ credId: 'char:char-cred-sync/chat' }),
+    ], { force: true });
+    expect(localStorage.getItem(AMSG2_PENDING_CRED_SYNC_LS_KEY), '重试也过不去，不该留欠账').toBeNull();
+    expect(warn.mock.calls.flat().join(' ')).toContain('小明（char-retired）');
+    expect(onConflict, '要叫对账弹窗出来问用户').toHaveBeenCalledTimes(1);
+    const calls = vi.mocked(ActiveMsgClient.putLlmCredentials).mock.calls.length;
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(ActiveMsgClient.putLlmCredentials).toHaveBeenCalledTimes(calls);
+  });
+
+  it('不是停用导致的失败 → 照旧整体退避重试，不拆开', async () => {
+    vi.mocked(isLlmCredentialsReady).mockResolvedValue(true);
+    primeLedgerWithOldKey();
+    vi.mocked(ActiveMsgClient.putLlmCredentials).mockRejectedValue(Object.assign(new Error('boom'), { code: 'INTERNAL_ERROR' }));
+
+    syncAmsgLlmCredentials(API);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ActiveMsgClient.putLlmCredentials).toHaveBeenCalledTimes(1);
+    expect(localStorage.getItem(AMSG2_PENDING_CRED_SYNC_LS_KEY)).toBe('1');
   });
 });
 
@@ -954,6 +1042,23 @@ describe('活跃会话租约', () => {
     // 只有一个 timer 在跑 → 只多一次，而不是两次
     expect(ActiveMsgClient.syncChatPresence).toHaveBeenCalledTimes(3);
     stopAmsgChatPresence(charId);
+  });
+
+  // 从聊天点进见面时，聊天那轮回复可能晚于进见面才结束：它的 stop 不能把见面的心跳停掉。
+  it('见面中的租约标着 date，聊天那边的 stop 停不掉它', async () => {
+    const charId = nextCharId();
+    startAmsgChatPresence(charId, Date.now()); // 聊天那轮回复还在等
+    startAmsgChatPresence(charId, null, 'date'); // 进了见面
+    expect(vi.mocked(ActiveMsgClient.syncChatPresence).mock.calls.at(-1)?.[1]).toMatchObject({ scene: 'date' });
+
+    stopAmsgChatPresence(charId); // 聊天那轮回复结束
+    await vi.advanceTimersByTimeAsync(CHAT_PRESENCE_HEARTBEAT_MS + 100);
+    expect(ActiveMsgClient.syncChatPresence).toHaveBeenCalledTimes(3);
+    expect(vi.mocked(ActiveMsgClient.syncChatPresence).mock.calls.at(-1)?.[1]).toMatchObject({ scene: 'date' });
+
+    stopAmsgChatPresence(charId, 'date'); // 离开见面
+    await vi.advanceTimersByTimeAsync(CHAT_PRESENCE_HEARTBEAT_MS * 3);
+    expect(ActiveMsgClient.syncChatPresence).toHaveBeenCalledTimes(3);
   });
 });
 

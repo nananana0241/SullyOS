@@ -1,3 +1,6 @@
+import { redactRelayTokensInText, sanitizeUrlForLog } from './networkRequestSource';
+import { cleanErrorStack, formatUnknownError } from './errorSelfCheck';
+
 // ===== 捕获类别（分类日志的"单一真理源"）=====
 // 加新类只动这里：
 //   1. 在 DevDebugCaptureCategory 加一个字面量
@@ -30,7 +33,7 @@ export const DEV_DEBUG_CAPTURE_CATEGORIES: DevDebugCaptureCategoryMeta[] = [
     {
         key: 'lifecycle',
         title: '前后台',
-        detail: '页面前后台 / 焦点 / 网络状态变化（visibilitychange、focus/blur、pagehide/pageshow、online/offline、freeze/resume），用来跟 api 类对时间线，判断请求失败是不是切后台导致的。',
+        detail: '页面前后台 / 焦点 / 网络状态变化（visibilitychange、focus/blur、pagehide/pageshow、online/offline、freeze/resume），用于与 api 类对照时间线，判断请求失败是否由切换后台导致。',
     },
     {
         key: 'memory-palace',
@@ -72,6 +75,8 @@ export interface DevDebugFlags {
      * 纯观察不改行为，所以不计进浮球的「生效开关数」红点——它自己就有个可见的角标。
      */
     amsg2Panel: boolean;
+    /** 年度报告按已开放处理；没有正式分位点表时用示例表（docs/year-review.md「提前预览」）。 */
+    yearReviewPreview: boolean;
 }
 
 export interface DevDebugLogEntry {
@@ -108,6 +113,7 @@ export const DEFAULT_DEV_DEBUG_FLAGS: DevDebugFlags = {
     captureLogs: [],
     exposeLogDetail: false,
     amsg2Panel: false,
+    yearReviewPreview: false,
 };
 
 const MAX_LOG_ENTRIES = 100;
@@ -116,7 +122,7 @@ const MAX_LOG_STORAGE_CHARS = 1_000_000;
 // 免得 reason / outcome / status 这种关键短字符串也被截掉。
 // messages 数组本身整个换成 ["…共 N 项（已折叠）"]，一条都不留——首条 system prompt 体积通常很大，
 // 留着没省到多少空间，要看就开「记录完整内容」。
-const SECRET_KEY_PATTERN = /(api[-_]?key|authorization|bearer|token|secret|endpoint|p256dh|auth)$/i;
+const SECRET_KEY_PATTERN = /(?:api[-_]?key|authorization|bearer|token|secret|endpoint|p256dh|auth|password|passwd|cookie|device[-_]?key|(?:^|[-_])spt|amap[-_]?key|geoapify[-_]?key)$/i;
 let memoryLog: DevDebugLogEntry[] | null = null;
 
 function normalizeStorageKeyPart(value: string): string {
@@ -164,6 +170,7 @@ function normalizeFlags(value: unknown): DevDebugFlags {
         captureLogs,
         exposeLogDetail: source.exposeLogDetail === true,
         amsg2Panel: source.amsg2Panel === true,
+        yearReviewPreview: source.yearReviewPreview === true,
     };
 }
 
@@ -285,6 +292,10 @@ export function isHomeSecretRollForced(): boolean {
     return readDevDebugFlags().forceHomeSecretRoll;
 }
 
+export function isYearReviewPreviewForced(): boolean {
+    return readDevDebugFlags().yearReviewPreview;
+}
+
 export function isSystemMessageMergeEnabled(): boolean {
     return readDevDebugFlags().mergeSystemMessages;
 }
@@ -305,8 +316,11 @@ export function redactDevDebugSecrets(value: unknown): unknown {
     if (Array.isArray(value)) return value.map(redactDevDebugSecrets);
     // Multimodal requests may contain a one-frame camera data URL. Debug logs
     // keep its size signal via requestChars, never the actual private pixels.
-    if (typeof value === 'string' && /^data:image\/[a-z0-9.+-]+;base64,/i.test(value)) {
-        return `<image data omitted · ${value.length} chars>`;
+    if (typeof value === 'string') {
+        if (/^data:image\/[a-z0-9.+-]+;base64,/i.test(value)) {
+            return `<image data omitted · ${value.length} chars>`;
+        }
+        return redactRelayTokensInText(value);
     }
     if (!value || typeof value !== 'object') return value;
 
@@ -326,7 +340,7 @@ function safeJsonValue(value: unknown): unknown {
     try {
         return redactDevDebugSecrets(JSON.parse(JSON.stringify(value)));
     } catch {
-        return String(value);
+        return redactRelayTokensInText(String(value));
     }
 }
 
@@ -437,7 +451,7 @@ export function appendDevDebugLog(category: DevDebugCaptureCategory, input: { la
             id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
             timestamp: new Date().toISOString(),
             category,
-            label: input.label,
+            label: typeof input.label === 'string' ? redactRelayTokensInText(input.label) : input.label,
             collapsed: !exposed,
             data: exposed ? safeData : collapseMessagesInData(safeData),
         };
@@ -481,12 +495,14 @@ function measureRequestChars(body: unknown): number | undefined {
 
 /** 通用 HTTP 日志薄封装；按 category 落到对应类别，请求体 / 错误统一整形。 */
 function appendDevDebugHttpLog(category: DevDebugCaptureCategory, input: DevDebugHttpLogInput): void {
+    if (!isCaptureEnabled(category)) return;
+    const safeUrl = sanitizeUrlForLog(input.url);
     // label 前缀加分类——不同类别的请求 url 可能一字不差（都是 baseUrl + /chat/completions），
     // 不带前缀的话导出 JSON 里两类条目肉眼分不清。
     appendDevDebugLog(category, {
-        label: `[${category}] ${input.method ?? 'POST'} ${input.url}`,
+        label: `[${category}] ${input.method ?? 'POST'} ${safeUrl}`,
         data: {
-            url: input.url,
+            url: safeUrl,
             method: input.method,
             status: input.status,
             durationMs: input.durationMs,
@@ -497,8 +513,12 @@ function appendDevDebugHttpLog(category: DevDebugCaptureCategory, input: DevDebu
             response: input.response,
             error: input.error
                 ? {
-                    name: (input.error as any)?.name,
-                    message: (input.error as any)?.message || String(input.error),
+                    name: typeof (input.error as any)?.name === 'string' ? (input.error as any).name : undefined,
+                    message: formatUnknownError(input.error, '未知错误'),
+                    code: (input.error as any)?.code ?? (input.error as any)?.httpStatus,
+                    stack: typeof (input.error as any)?.stack === 'string'
+                        ? cleanErrorStack((input.error as any).stack)
+                        : undefined,
                 }
                 : undefined,
         },
@@ -612,7 +632,7 @@ export function formatDevDebugLog(category?: DevDebugCaptureCategory): string {
             commit: typeof __BUILD_COMMIT__ !== 'undefined' ? __BUILD_COMMIT__ : 'unknown',
         },
         ...(hasCollapsed
-            ? { note: '部分条目抓取时已折叠 messages 聊天历史（整组替换成一句计数）；想要完整内容请先在面板开「记录完整内容」再复现。' }
+            ? { note: '部分条目抓取时已折叠 messages 聊天历史（整组替换成一句计数）；如需完整内容，请先在面板中开启「记录完整内容」再复现。' }
             : {}),
         entries,
     }, null, 2);

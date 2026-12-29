@@ -48,6 +48,28 @@ export const ROOM_LABELS: Record<MemoryRoom, string> = {
     windowsill:  '窗台',
 };
 
+/** 房间颜色：图标、边框、标签底色 */
+export const ROOM_COLORS: Record<MemoryRoom, string> = {
+    living_room: '#22c55e',
+    bedroom:     '#ec4899',
+    study:       '#3b82f6',
+    user_room:   '#f59e0b',
+    self_room:   '#8b5cf6',
+    attic:       '#6b7280',
+    windowsill:  '#f97316',
+};
+
+/** 标签里的小字：各房间颜色的同色系深色，压在以房间颜色淡染的标签底上不低于 4.5:1 */
+export const ROOM_TEXT_COLORS: Record<MemoryRoom, string> = {
+    living_room: '#166534',
+    bedroom:     '#b3175a',
+    study:       '#1d4ed8',
+    user_room:   '#92400e',
+    self_room:   '#6d28d9',
+    attic:       '#4b5563',
+    windowsill:  '#9a3412',
+};
+
 /**
  * 获取房间的动态显示标签。
  * user_room 在有用户名时显示为"【用户名】的房间"，其余房间返回静态标签。
@@ -69,7 +91,14 @@ export interface MemoryEntity {
     aliases?: string[];
 }
 
+export interface MemoryDateRange {
+    start: number;
+    end: number;
+}
+
 export interface MemoryNode {
+    /** An explicitly published creation note, never a link used for retrieval or sync. */
+    storyOrigin?: { theaterId: string; title: string; branch: string; archiveId: string; kind: 'summary' | 'vector' };
     /** 可选补注的固定说话日期，不是 createdAt 事件日。原文始终不含系统补注。 */
     relativeTimeAnchor?: { dateKey: string; source: 'message'; messageId?: number };
     id: string;
@@ -87,6 +116,12 @@ export interface MemoryNode {
     arousal?: number;
     embedded: boolean;          // 是否已向量化
     createdAt: number;          // timestamp ms
+    /**
+     * 写进库的时刻，由写库的公共入口记（db.ts 的 putMemoryNode），各处不用自己给。createdAt 是事情发生的日期，常常早于
+     * 上一次消化；「上次消化以来新增的」要按这个算（memoryDate.ts 的 isMemoryAddedAfter）。早先的记忆和成批导入的旧记忆
+     * 没有它，按 createdAt。
+     */
+    addedAt?: number;
     lastAccessedAt: number;     // timestamp ms
     accessCount: number;
     pinnedUntil?: number | null; // 便利贴置顶截止时间（timestamp ms），null/undefined = 不置顶
@@ -123,6 +158,13 @@ export interface MemoryNode {
     eventBoxId?: string | null;  // 所属事件盒 ID，null/undefined = 独立记忆（"地上的球"）
     archived?: boolean;          // true = 已被压入 box summary，不再参与召回（可复活）
     isBoxSummary?: boolean;      // true = 此节点是某 EventBox 的压缩总结
+    /**
+     * 整合回忆（及合盒/解绑后保留的旧摘要）对应的原始事件日期区间（timestamp ms）。
+     * - `{ start, end }`：来自原始归档片段的事件日期，而不是整理执行时间；
+     * - `null`：曾为整合摘要但原始事件日期缺失或不完整，召回时省略日期（不退回用 createdAt 整理日）；
+     * - `undefined`：普通记忆，或未写入此字段的旧版盒摘要（旧版盒摘要召回时动态从 box.archivedMemoryIds 推算）。
+     */
+    summaryDateRange?: MemoryDateRange | null;
 
     // ─── 群聊记忆来源（独立管线，私聊代码不感知这两个字段） ─────────────
     /** 这条记忆来自哪个群（groupPipeline 提取时打上）；undefined = 来自私聊 */
@@ -215,8 +257,8 @@ export const EVENT_BOX_LIVE_HARD_CAP = 15;
 /** 盒内事件总数（archived + live）达到此值后封盒，之后的相关记忆另开新盒 */
 export const EVENT_BOX_SEAL_THRESHOLD = 12;
 
-/** summary 目标字数区间（prompt 引导，让模型尽量落在区间内）+ 硬上限（超过强制截断兜底）。
- *  目标上界低于硬上限，给「模型数不准字数」留缓冲——模型瞄着上界写、稍微超一点也不会被砍出「……」。 */
+/** summary 目标字数区间 + 二次精简触发线。HARD_MAX 名称为兼容现有引用保留，
+ *  不再是截断线：精简失败或仍超长时完整保存，召回读取全文。 */
 export const EVENT_BOX_SUMMARY_TARGET_MIN_CHARS = 400;
 export const EVENT_BOX_SUMMARY_TARGET_MAX_CHARS = 700;
 export const EVENT_BOX_SUMMARY_HARD_MAX_CHARS = 900;
@@ -383,6 +425,8 @@ export const PERSONALITY_WEIGHTS: Record<PersonalityStyle, Record<LinkType, numb
 // ─── Embedding 配置（独立于聊天 API） ─────────────────
 
 export interface EmbeddingConfig {
+    /** 本次运行的停止信号，不随配置保存 */
+    signal?: AbortSignal;
     baseUrl: string;            // OpenAI 兼容端点，如 https://api.siliconflow.cn/v1
     apiKey: string;
     model: string;              // 默认 text-embedding-3-small
@@ -396,6 +440,14 @@ export interface RemoteVectorConfig {
     supabaseUrl: string;        // e.g. https://xxxxx.supabase.co
     supabaseAnonKey: string;    // anon / public key
     initialized: boolean;       // 是否已建表
+}
+
+// ─── 模型请求 ─────────────────────────────────────────
+
+/** 一次后台整理要发的模型请求（除模型名和 stream 外的全部内容）。本机直接发，交给云端代跑时原样交出去。 */
+export interface MemoryLlmRequest {
+    messages: { role: 'system' | 'user'; content: string }[];
+    params: { temperature: number; max_tokens: number };
 }
 
 // ─── 检索结果 ─────────────────────────────────────────

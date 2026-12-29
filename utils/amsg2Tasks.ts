@@ -21,8 +21,9 @@ import {
   CharacterProfile,
 } from '../types';
 import { FIRE_GRACE_MS, recurrencePeriodMs } from './amsg2ExpireGuard';
-import { AMSG_INSTANT_CHAT_SUBTYPE, type AmsgTzRef, formatFireTimeShort } from './amsgFirePack';
-import { AMSG_BACKGROUND_JOB_SUBTYPE } from './amsgTaskKinds';
+import { type AmsgTzRef, formatFireTimeShort } from './amsgFirePack';
+import { classifyTaskRow } from './amsgTaskKinds';
+import { outputLimitShortMessage } from './outputLimit';
 
 /**
  * 这个角色是否开着主动消息 2.0。
@@ -47,7 +48,7 @@ export const isAmsg2EnabledForChar = (char: CharacterProfile): boolean =>
 export const shortTaskId = (taskUuid: string): string => taskUuid.slice(0, 8);
 
 /**
- * fixed 任务恒为 force：它没有 AI 生成环节，「到点看情况」对它没有意义，
+ * fixed 任务恒为 force：它没有 AI 生成环节，「到点由 TA 判断」对它没有意义，
  * 而且 worker 的 fire-time hook 压根不会看到 fixed 任务。写任务记录的地方都过这里，别各写各的三元。
  */
 export const resolveExpirePolicy = (
@@ -65,7 +66,7 @@ export const describeRecurrence = (recurrence: ActiveMsg2Recurrence): string =>
 /**
  * 排程信息本身是系统内务，不该被角色念出来。
  *
- * 短 id、「到点看情况」这些词一旦进了对话，用户听到的就是一段系统日志。平时聊天那份
+ * 短 id、「到点由你判断」这些词一旦进了对话，用户听到的就是一段系统日志。平时聊天那份
  * （amsg2TaskContext 的排程现状块）和到点那份（buildFireTaskListBlock）都要带上这句，
  * 而且必须放在块尾管住整块——只挂在其中一段的话，另一种形态就是裸奔的。
  */
@@ -84,13 +85,16 @@ export const AMSG2_SCHEDULE_SECRECY_NOTE = '不要向用户复述或提及这份
  */
 export const AMSG2_SCHEDULE_NOT_YET_NOTE = '排在未来的事到点自己会响，不用你现在提前替它开口——还没到那个时刻的就让它安静待着，别每轮都拿它起话头、追着问进展。对方自己提起，或者真到了那个点，才是说它的时候。';
 
-export const describeExpirePolicy = (policy: ActiveMsg2ExpirePolicy): string =>
-  policy === 'force' ? '到点必发' : '到点看情况';
+/** 界面上称角色为 TA；写进提示词时读的人就是角色自己，得说「你」，否则会被当成用户来判断。 */
+export const describeExpirePolicy = (policy: ActiveMsg2ExpirePolicy, reader: 'user' | 'character' = 'user'): string =>
+  policy === 'force' ? '到点必发' : reader === 'character' ? '到点由你判断' : '到点由 TA 判断';
 
 /** 任务「要说什么」的一句话描述。fixed 有固定内容、prompted 有方向、auto 可带灵感。 */
 export const describeTaskMode = (
-  task: { mode: ActiveMsg2Mode; promptHint?: string },
+  task: { mode: ActiveMsg2Mode; promptHint?: string; away?: boolean; dateLeave?: boolean },
 ): string => {
+  if (task.away) return '离开后消息';
+  if (task.dateLeave) return '见面离开提醒';
   if (task.mode === 'fixed') return '固定消息';
   if (task.mode === 'prompted') return `提示方向「${task.promptHint || ''}」`;
   return task.promptHint ? `自动（灵感：${task.promptHint}）` : '自动';
@@ -200,17 +204,21 @@ export const currentOccurrenceMs = (
  * remoteStatus 是远端那一行的 status（拉到底账时顺带的投影，没有就不传）：
  * 一次性任务重试用完会被标 'failed' 留在远端，不会再被消费——这时候还说
  * 「待处理」是骗人，它不会有下文了。
+ * cronPaused 为真时（已向云端确认定时触发处于暂停态），未消费的任务明确显示暂停态，
+ * 避免与触发异常混淆。
  */
 export const describeTaskProgress = (
   task: ActiveMsg2TaskRecord,
   knownRemoteUuids: Set<string> | null,
   nowMs: number,
   remoteStatus?: string,
+  cronPaused?: boolean,
 ): string => {
-  if (isPendingTask(task, nowMs)) return '待触发';
-  if (knownRemoteUuids === null) return '已到点';
+  if (isPendingTask(task, nowMs)) return cronPaused ? '后台已暂停' : '待触发';
+  if (knownRemoteUuids === null) return cronPaused ? '已暂停·待恢复' : '已到点';
   if (!knownRemoteUuids.has(task.taskUuid)) return '已触发';
-  return remoteStatus === 'failed' ? '发送失败' : '已到点·待处理';
+  if (remoteStatus === 'failed') return '发送失败';
+  return cronPaused ? '已暂停·待恢复' : '已到点·待处理';
 };
 
 export const getPendingTasks = (
@@ -258,7 +266,7 @@ export const buildFireTaskListBlock = (
         tz,
       );
       return `- [${shortTaskId(t.taskUuid)}] ${when} ${describeRecurrence(t.recurrenceType)}`
-        + ` · ${describeTaskMode(t)} · ${describeExpirePolicy(t.expirePolicy)}`;
+        + ` · ${describeTaskMode(t)} · ${describeExpirePolicy(t.expirePolicy, 'character')}`;
     }),
     '（这几条到点会自动发出去，别在这条消息里把同一件事再排一遍，也别当它们不存在。）',
     AMSG2_SCHEDULE_NOT_YET_NOTE,
@@ -335,18 +343,44 @@ const PUSH_GONE_STATUSES = [410, 404];
  * 取**第一个**破折号：分隔符只有那一个，后面整段都是上游原话，而原话自己也可能带
  * 破折号（`Web Push delivery failed: 410 Gone — …` 就是），从最后一个切会把它再腰斩一次。
  */
+// 注意：本文件会被打进 Worker bundle，保持零浏览器/应用配置依赖的纯函数实现。
+const summarizeHtmlSnippet = (html: string): string => {
+  const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+  const h1Match = html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
+  const rawLabel = (titleMatch?.[1] || h1Match?.[1] || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+  return rawLabel ? `HTML 错误页 (${rawLabel.slice(0, 80)})` : 'HTML 错误页';
+};
+
 const pickErrorDetail = (reason: string): string => {
   const dashAt = reason.indexOf('—');
-  const detail = dashAt >= 0 ? reason.slice(dashAt + 1) : reason;
-  return detail.replace(/\s+/g, ' ').trim();
+  const prefix = dashAt >= 0 ? reason.slice(0, dashAt).trim() : '';
+  const after = dashAt >= 0 ? reason.slice(dashAt + 1).trim() : reason.trim();
+
+  // 上游返回 Cloudflare / Nginx HTML 错误页时，破折号后面全是 `<!DOCTYPE html> <!--[if lt IE 7]>...`，
+  // 直接切掉前半截会连唯一能定位问题的 HTTP 状态码一起丢掉，再把 HTML 样板塞进聊天气泡。
+  if (/^(?:<!doctype\s+html|<html\b|<head\b|<body\b|<title\b|<!--)/i.test(after)) {
+    const htmlHeadline = summarizeHtmlSnippet(after);
+    const statusMatch = prefix.match(/\b(?:AI API error|Web Push delivery failed):\s*([^\n.]+?)(?:\.\s*Request URL:|$)/i);
+    const statusLabel = statusMatch?.[1]?.trim();
+    return statusLabel ? `${statusLabel} · ${htmlHeadline}` : htmlHeadline;
+  }
+
+  const htmlStart = after.search(/<!doctype\s+html|<html\b/i);
+  if (htmlStart > 0) {
+    const headPart = after.slice(0, htmlStart).replace(/[\s—:-]+$/, '').trim();
+    const htmlHeadline = summarizeHtmlSnippet(after.slice(htmlStart));
+    return [headPart, htmlHeadline].filter(Boolean).join(' · ');
+  }
+
+  return after.replace(/\s+/g, ' ').trim();
 };
 
 /** 上游给了稳定 code 时对用户说的话；没有对应条目的码走通用文案。 */
 const ERROR_CODE_TEXT: Record<string, string> = {
   // 一条 push 的明文上限是 3993 字节，超了库在加密之前就抛，一个字节都没发出去。
-  PUSH_PAYLOAD_TOO_LARGE: '这条回复太长，一条推送装不下',
+  PUSH_PAYLOAD_TOO_LARGE: '回复过长，超出单条推送的容量',
   // 任务正文（角色设定 + 对话历史）整个超过了存储单行上限。
-  TASK_PAYLOAD_TOO_LARGE: '这一轮要带上云的内容太多，超过了单条任务的上限',
+  TASK_PAYLOAD_TOO_LARGE: '本轮需上传至云端的内容过多，超过单条任务的上限',
 };
 
 /**
@@ -358,13 +392,13 @@ const ERROR_CODE_TEXT: Record<string, string> = {
  */
 const DIAGNOSTIC_CODE_TEXT: Record<string, string> = {
   // 任务引用的凭据行不在库里，任务里也没有内联的那一份。
-  CREDENTIAL_MISSING: 'Worker 上找不到这个角色要用的 API 凭据',
+  CREDENTIAL_MISSING: 'Worker 上未找到该角色所需的 API 凭据',
   // 推送订阅表里没有这个用户的行：生成完了也没地方送。
-  PUSH_SUBSCRIPTION_MISSING: 'Worker 上没有登记收件设备',
+  PUSH_SUBSCRIPTION_MISSING: 'Worker 上未登记收件设备',
   // 带工具的那条路上，模型一轮轮调工具，到上限了还没给出最终回复。
-  AGENTIC_LOOP_EXCEEDED: '工具调用轮数用完了还没写出回复',
+  AGENTIC_LOOP_EXCEEDED: '工具调用轮数已用完，仍未生成回复',
   // 模型说要调工具，却没说调哪个。
-  AGENTIC_EMPTY_TOOL_REQUEST: '模型说要调用工具，但没给出要调哪一个',
+  AGENTIC_EMPTY_TOOL_REQUEST: '模型请求调用工具，但未指明调用哪一个',
 };
 
 /**
@@ -378,8 +412,8 @@ const DIAGNOSTIC_CODE_TEXT: Record<string, string> = {
 const ERROR_KIND_TEXT: Record<string, string> = {
   // 措辞跟 describeInstantChatFailure 那一档保持一致。上游真的答复了才会挂这个码
   // （网络没通、超时不算），所以说「拒了」不冤枉它。
-  LLM_CALL_FAILED: '模型接口拒了这次请求',
-  PUSH_SEND_FAILED: '推送服务没收下这条消息',
+  LLM_CALL_FAILED: '模型接口拒绝了本次请求',
+  PUSH_SEND_FAILED: '推送服务未接收此消息',
 };
 
 /**
@@ -388,7 +422,7 @@ const ERROR_KIND_TEXT: Record<string, string> = {
  */
 const describeActionableFailure = (lastError: RemoteTaskLastError): string | null => {
   if (lastError.pushStatus && PUSH_GONE_STATUSES.includes(lastError.pushStatus)) {
-    return '这台设备的推送订阅已经失效，去设置页「重置订阅」重新登记一次';
+    return '此设备的推送订阅已失效，请在设置页点击「重置订阅」重新登记';
   }
   return (lastError.errorCode && ERROR_CODE_TEXT[lastError.errorCode]) || null;
 };
@@ -406,14 +440,14 @@ export const describeRemoteLastError = (
   const when = lastError.occurrence || lastError.at;
   const whenText = when ? `${formatTime(when)} ` : '';
   if (lastError.reason === 'stale') {
-    return `${whenText}到点时已过期太久，跳过了一次`;
+    return `${whenText}到点时已过期过久，已跳过一次`;
   }
   // 上游点名说了是什么毛病时用它的说法：那句话里有「接下来该做什么」，
   // 而原始报错只能告诉用户「坏了」。
   const actionable = describeActionableFailure(lastError);
-  if (actionable) return `${whenText}上次到点没发出去：${actionable}`;
+  if (actionable) return `${whenText}上次到点发送失败：${actionable}`;
   const reason = pickErrorDetail(lastError.reason || '').slice(0, REMOTE_ERROR_REASON_MAX);
-  return `${whenText}上次到点没发出去（连续失败${reason ? `：${reason}` : ''}）`;
+  return `${whenText}上次到点发送失败（连续失败${reason ? `：${reason}` : ''}）`;
 };
 
 /**
@@ -422,17 +456,23 @@ export const describeRemoteLastError = (
  * 就是刚才，写出来只是噪音。retryCount 是远端行上的重试次数（旧 worker 不投影 → 不提）。
  */
 export const describeInstantChatFailure = (
-  lastError: RemoteTaskLastError | null | undefined,
+  /** outputLimit：worker 在 chat_fail / 失败推送上标的「这一轮是达到输出上限才没写出正文」。 */
+  lastError: (RemoteTaskLastError & { outputLimit?: boolean }) | null | undefined,
   retryCount?: number,
 ): string | null => {
   if (!lastError) return null;
   const retried = retryCount && retryCount > 0 ? `（重试 ${retryCount} 次后放弃）` : '';
   // 'stale' 是「排队太久没轮到就被跳过」，没有底层报错可以引。
-  if (lastError.reason === 'stale') return `云端排队太久没轮到这一轮${retried}`;
+  if (lastError.reason === 'stale') return `云端排队时间过长，本轮未能执行${retried}`;
   // skip-push 的两种（worker 在 chat_fail 里留的机器码）：这一轮云端跑完了，但没有
   // 能推给用户的正文。照实说，别掉进下面「生成失败」的口径——生成没失败，是没产出。
-  if (lastError.reason === 'empty-generation') return '模型这轮没有生成内容（空输出或拒答）';
-  if (lastError.reason === 'side-effects-only') return '角色这轮只做了动作，没有文字回复';
+  if (lastError.reason === 'empty-generation') {
+    // 达到输出上限：聊天里放公共层那句短提示（原因 + 去处，同推送横幅），去掉开头的「模型未生成回复：」
+    // （前面已经是「即时对话未完成：」）和句末句号（调用方还要往后接「请重新发送」）。
+    if (lastError.outputLimit === true) return outputLimitShortMessage().replace(/^模型未生成回复：/, '').replace(/。$/, '');
+    return '模型本轮未生成内容（空输出或拒答）';
+  }
+  if (lastError.reason === 'side-effects-only') return '角色本轮仅执行了动作，没有文字回复';
   // 订阅失效 / 正文超限这类有确定处置方式的，直接说该干什么。这些重发多少次都是
   // 同一个结果，混在「生成失败」里只会让用户对着发送键反复试。
   const actionable = describeActionableFailure(lastError);
@@ -441,7 +481,7 @@ export const describeInstantChatFailure = (
   // 上游明说是模型接口拒了请求：换个说法，别让用户以为是 SullyOS 这边生成挂了——
   // 这一档要查的是 API Key、模型名、余额，跟本地一点关系没有。
   if (lastError.errorCode === 'LLM_CALL_FAILED') {
-    return `模型接口拒了这次请求${retried}${detail ? `：${detail}` : ''}`;
+    return `模型接口拒绝了本次请求${retried}${detail ? `：${detail}` : ''}`;
   }
   return `生成失败${retried}${detail ? `：${detail}` : ''}`;
 };
@@ -461,7 +501,7 @@ export const describeTaskFailureCause = (record: {
   errorCode?: string | null;
   pushStatus?: number | null;
 }): string => {
-  if (record.reason === 'stale') return '到点时已经过期太久';
+  if (record.reason === 'stale') return '到点时已过期过久';
   const lastError: RemoteTaskLastError = {
     reason: record.reason || undefined,
     errorCode: record.errorCode || undefined,
@@ -481,7 +521,7 @@ export const describeTaskFailureCause = (record: {
   }
   // SullyOS 自己的 Worker 抛的错没有 errorCode，代号写在原话开头（AMSG2_FIRE_STATE_MISSING: …），
   // 截出来的这段本身就带着它。
-  return detail || '没留下具体原因';
+  return detail || '未留下具体原因';
 };
 
 /** 替换任务时远端取消失败的标注文案（面板和工具侧共用一份，两边都会显示给人看）。 */
@@ -560,8 +600,7 @@ export const reconcileTasksWithRemote = (
       !known.has(row.uuid)
       && row.nextSendAt && row.recurrenceType && row.messageType
       && row.status !== 'failed'
-      && row.messageSubtype !== AMSG_INSTANT_CHAT_SUBTYPE
-      && row.messageSubtype !== AMSG_BACKGROUND_JOB_SUBTYPE
+      && classifyTaskRow(row) === 'scheduled'
     ))
     .map((row): ActiveMsg2TaskRecord => ({
       taskUuid: row.uuid,

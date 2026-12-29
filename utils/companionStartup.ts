@@ -8,13 +8,16 @@ import type {
 import { ContextBuilder } from './context';
 import { DB } from './db';
 import { ChatPrompts } from './chatPrompts';
+import { injectMemoryPalace } from './memoryPalace/pipeline';
 import { extractContent, safeFetchJson } from './safeApi';
+import { MIN_FIXED_OUTPUT_TOKENS } from './outputLimit';
 import {
   normalizeCompanionDialogue,
   parseAvatarTouchReply,
   type AvatarTouchModelAction,
 } from './avatarTouch';
 import type { AvatarPerformanceDirection, AvatarPerformancePrecision } from './avatarPerformance';
+import { fitChatImagesToBudget } from './chatImageBudget';
 
 export interface CompanionStartupDraft {
   line: string;
@@ -274,7 +277,11 @@ export const requestCompanionStartupDraft = async (options: {
   const recentMessages = allMessages
     .filter(message => message.role === 'user' || message.role === 'assistant');
   const eventText = `[陪伴桌面开机演出设置] ${user.name || '用户'}希望你为每次回到陪伴主界面准备一句符合本人性格的短开场。`;
-  const characterContextInput = { char: character, user, includeDetailedMemories: true, timeOptions: {
+  // 召回结果只挂在本次请求的副本上：角色对象上不存召回，也不能读别处留下的旧值。
+  // 上面已按聊天范围读过消息，直接交给召回，省一次重复读库。
+  const recallChar = { ...character, memoryPalaceInjection: '', roomPlatesInjection: '' };
+  await injectMemoryPalace(recallChar, allMessages, undefined, user.name);
+  const characterContextInput = { char: recallChar, user, includeDetailedMemories: true, timeOptions: {
       lastInteractionTs: recentMessages[recentMessages.length - 1]?.timestamp,
       worldbookMessages: [
         ...recentMessages.map(message => ({ role: message.role, content: message.content })),
@@ -282,13 +289,14 @@ export const requestCompanionStartupDraft = async (options: {
       ],
     } };
 
-  const { apiMessages } = ChatPrompts.buildMessageHistory(
+  // 历史图片按私聊同一预算收口，图多的角色不收会把请求体撑到几十上百 MB（iOS 直接杀网页进程）。
+  const apiMessages = await fitChatImagesToBudget(ChatPrompts.buildMessageHistory(
     recentMessages,
     recentMessages.length,
     character,
     user,
     emojis,
-  );
+  ).apiMessages);
   const data = await safeFetchJson(`${baseUrl}/chat/completions`, {
     method: 'POST',
     headers: {
@@ -297,15 +305,16 @@ export const requestCompanionStartupDraft = async (options: {
     },
     body: JSON.stringify({
       model: apiConfig.model,
-      messages: (await ContextBuilder.buildCharacterRequest(characterContextInput, [
+      messages: (await ContextBuilder.buildCharacterRequest({ ...characterContextInput, scene: 'offline.companion' }, [
         { role: 'system', content: buildCompanionStartupPrompt('', character.name, user.name || '用户', modelActions, hint) },
         ...apiMessages,
         { role: 'user', content: eventText },
       ])),
       temperature: 0.86,
-      max_tokens: 1400,
+      max_tokens: MIN_FIXED_OUTPUT_TOKENS,
       stream: false,
     }),
+    __sullyFixedOutputLimit: true,
   }, 1, 60_000, {
     appName: '触感陪伴',
     charId: character.id,
@@ -313,6 +322,6 @@ export const requestCompanionStartupDraft = async (options: {
     purpose: '生成开机自启台词与演出',
   });
   const parsed = parseCompanionStartupResponse(data, modelActions);
-  if (!parsed) throw new Error('主模型没有返回可用的开机台词；可以改短提示后再试一次');
+  if (!parsed) throw new Error(`主模型未返回可用的开机台词，请${hint.trim() ? '缩短提示后' : ''}重试`);
   return parsed;
 };

@@ -1,10 +1,14 @@
 import { BUILD_LABEL } from './buildInfo';
+import { storageKeys } from './storageKeyList';
+import { HOST } from './platformWording';
 
 const LEGACY_KEY = 'sully_db_open_diagnostics_v1';
 const PREFIX = 'sully_db_open_diagnostics_v2_';
 const CHECKPOINT_PREFIX = 'sully_db_open_checkpoint_v2_';
 const LIMIT = 16, SESSION_LIMIT = 8;
-const phases = ['page-start', 'page-hidden', 'page-visible', 'page-hide', 'page-show', 'sw-requested', 'sw-ready', 'sw-error', 'background-ready', 'read-ready', 'read-error', 'open-requested', 'versionless-fallback', 'upgrade-started', 'upgrade-committed', 'upgrade-aborted', 'open-ready', 'open-error', 'open-blocked', 'open-timeout', 'connection-closed', 'version-change'] as const;
+const phases = ['page-start', 'page-hidden', 'page-visible', 'page-hide', 'page-show', 'sw-requested', 'sw-ready', 'sw-error', 'background-ready', 'read-ready', 'read-error', 'open-requested', 'versionless-fallback', 'upgrade-started', 'upgrade-committed', 'upgrade-aborted', 'open-ready', 'open-error', 'open-blocked', 'open-timeout', 'connection-closed', 'version-change',
+  // 登记过的主库又从版本 0 建了一次；-reported 是浏览器自己报告了损坏清库（utils/databaseHealth.ts）。
+  'data-loss', 'data-loss-reported'] as const;
 const categories = ['duplicate-index-id', 'blocked', 'timeout', 'version', 'abort', 'invalid-state', 'other'] as const;
 const checkpointPhases = ['open-ready', 'read-ready', 'upgrade-committed'] as const;
 type Phase = typeof phases[number];
@@ -60,12 +64,7 @@ function savedEntries(key: string): Entry[] {
   } catch { return []; }
 }
 function sessionKeys(): string[] {
-  const keys: string[] = [];
-  for (let i = 0; i < localStorage.length; i++) {
-    const key = localStorage.key(i);
-    if (key?.startsWith(PREFIX)) keys.push(key);
-  }
-  return keys;
+  return storageKeys(localStorage).filter(key => key?.startsWith(PREFIX));
 }
 
 /** Called at idle / pagehide, never awaited by database opening or rendering. */
@@ -184,6 +183,6 @@ export function databaseOpenDiagnostic(): string {
 export function databaseDiagnosticReport(failure?: { name: string; message: string }): string {
   return ['SullyOS 本地数据库诊断', `构建：${BUILD_LABEL}`, `构建 ID：${buildId}`, `本次页面：${session}（${mode()}）`,
     typeof location !== 'undefined' && `页面：${location.origin}${location.pathname}`,
-    typeof navigator !== 'undefined' && `浏览器：${navigator.userAgent}`,
+    typeof navigator !== 'undefined' && `${HOST}：${navigator.userAgent}`,
     failure && `错误：${failure.name}: ${failure.message}`, databaseOpenDiagnostic()].filter(Boolean).join('\n');
 }

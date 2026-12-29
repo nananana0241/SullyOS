@@ -1,7 +1,10 @@
 
 import { CharacterProfile, NovelBook, NovelSegment, UserProfile } from '../types';
 import { ContextBuilder } from './context';
-import { safeResponseJson } from './safeApi';
+import { readAssistantMessage } from './assistantThinking';
+import { requestCompletion } from './chatCompletion';
+import type { GenerationTurn } from './generationRuns';
+import { injectMemoryPalace } from './memoryPalace/pipeline';
 
 // --- Visual Themes ---
 export const NOVEL_THEMES = [
@@ -97,8 +100,9 @@ export const generateWriterPersonaDeep = async (
     char: CharacterProfile,
     userProfile: UserProfile,
     apiConfig: any,
-    updateCharacter: (id: string, updates: Partial<CharacterProfile>) => void,
-    force: boolean = false
+    updateCharacter: (id: string, updates: Partial<CharacterProfile>) => void | Promise<void>,
+    force: boolean = false,
+    gen?: Pick<GenerationTurn, 'signal' | 'commit'>,
 ): Promise<string> => {
     if (!char) return "Error: No Character";
 
@@ -192,32 +196,24 @@ export const generateWriterPersonaDeep = async (
 
 **字数要求**：总共400-600字。`;
 
-    try {
-        const response = await fetch(`${apiConfig.baseUrl.replace(/\/+$/, '')}/chat/completions`, {
-            method: 'POST',
-            headers: { 
-                'Content-Type': 'application/json', 
-                'Authorization': `Bearer ${apiConfig.apiKey}` 
-            },
-            body: JSON.stringify({
-                model: apiConfig.model,
-                messages: await ContextBuilder.buildCharacterRequest({
-                    char, user: userProfile,
-                    timeOptions: { skipTimeAwareness: true },
-                    instructions: `${writerIdentityBoundary(char, userProfile)}\n\n${analysisPrompt}`,
-                }, [{ role: 'user', content: `请分析${char.name}本人的写作风格；${userProfile.name}是共创搭档。` }]),
-                temperature: 0.7,
-                max_tokens: 8000
-            })
-        });
-        
-        if (response.ok) {
-            const data = await safeResponseJson(response);
-            const content = data.choices?.[0]?.message?.content;
-            if (typeof content !== 'string' || !content.trim()) throw new Error('分析未返回有效内容，请重试');
-            const rawPersona = content.trim();
-            
-            const formattedPersona = `
+    // 召回结果只挂在本次请求的副本上：角色对象上不存召回，也不能读别处留下的旧值。
+    const recallChar = { ...char, memoryPalaceInjection: '', roomPlatesInjection: '' };
+    await injectMemoryPalace(recallChar, undefined, undefined, userProfile.name);
+
+    const data = await requestCompletion(apiConfig, {
+        messages: await ContextBuilder.buildCharacterRequest({
+            scene: 'memory.style',
+            char: recallChar, user: userProfile,
+            timeOptions: { skipTimeAwareness: true },
+            instructions: `${writerIdentityBoundary(char, userProfile)}\n\n${analysisPrompt}`,
+        }, [{ role: 'user', content: `请分析${char.name}本人的写作风格；${userProfile.name}是共创搭档。` }]),
+        temperature: 0.7,
+        max_tokens: 8000,
+    }, { appId: 'novel', appName: '一起写小说', charId: char.id, charName: char.name, purpose: '生成写手文风设定' }, gen?.signal);
+    const rawPersona = readAssistantMessage(data.choices?.[0]?.message).content.trim();
+    if (!rawPersona) throw new Error('分析未返回有效内容。请重试，或更换模型。');
+
+    const formattedPersona = `
 ### ${char.name} 的创作人格档案（AI深度分析）
 
 ${rawPersona}
@@ -225,20 +221,15 @@ ${rawPersona}
 ---
 *分析生成于: ${new Date().toLocaleDateString('zh-CN')}*
 `.trim();
-            
-            updateCharacter(char.id, { 
-                writerPersona: formattedPersona,
-                writerPersonaGeneratedAt: Date.now()
-            });
-            
-            return formattedPersona;
-        } else {
-            throw new Error(`API Error: ${response.status}`);
-        }
-    } catch (e: any) {
-        console.error('Deep analysis failed:', e);
-        throw e;
+
+    // 等写完再返回：保存失败要交给调用方提示，不能先报「风格已更新」
+    gen?.commit();
+    try {
+        await updateCharacter(char.id, { writerPersona: formattedPersona, writerPersonaGeneratedAt: Date.now() });
+    } catch (error) {
+        throw new Error('风格分析已完成，但保存失败。请重试。', { cause: error });
     }
+    return formattedPersona;
 };
 
 export const getFewShotExamples = (_char: CharacterProfile) => `
@@ -430,7 +421,10 @@ export const parsePersonaMarkdown = (rawPersona: string) => {
     // 用 for...of 而不是 forEach：回调里的赋值不进 TS 的控制流分析，
     // 循环结束后 currentSection 会被当成还是初始的 null。
     for (const line of lines) {
-        const trimmed = line.trim();
+        // 深度分析的档案模板里带分隔线 `---` 和整行斜体 `*分析生成于: …*`（已存进老数据），
+        // 面板按纯文字显示，这两种 Markdown 记号在这里剥掉，不然会露出「--」和星号
+        if (/^([-*_])\1{2,}$/.test(line.trim())) continue;
+        const trimmed = line.trim().replace(/^\*(?!\*)(.+?)\*$/, '$1').trim();
         if (!trimmed) continue;
 
         const headerMatch = trimmed.match(/^###\s*(.+)/) || 

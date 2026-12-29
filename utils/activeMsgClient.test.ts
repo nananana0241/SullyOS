@@ -15,6 +15,7 @@ const { reiClient } = vi.hoisted(() => ({
     init: vi.fn(),
     clearClientState: vi.fn(),
     putClientState: vi.fn(),
+    syncClientState(entries: any): any { return this.putClientState(entries); },
     getClientState: vi.fn(),
     getCapabilities: vi.fn(),
     getVapidPublicKey: vi.fn(),
@@ -23,9 +24,10 @@ const { reiClient } = vi.hoisted(() => ({
     putPushSubscription: vi.fn(),
     getPushSubscription: vi.fn(),
     deletePushSubscription: vi.fn(),
-    // 加密信封的封包 / 解包（库的私有方法，客户端通过桥接类型调）。
-    _encrypt: vi.fn(),
-    _decrypt: vi.fn(),
+    encryptPayload: vi.fn(),
+    decryptPayload: vi.fn(),
+    getKnownServerFeatures: (): string[] | null => null,
+    setServerFeatures: () => {},
   },
 }));
 vi.mock('@rei-standard/amsg-client', () => ({ ReiClient: vi.fn(() => reiClient) }));
@@ -40,18 +42,20 @@ vi.mock('./keepAlive', () => ({
 
 import {
   ActiveMsgClient, buildFirePack, clearNamespaceValuesOrThrow, compareRemotePushSubscription,
-  describeInstantChatFailure, dropStaleSubscription, maybeGzipRequestBody, putClientStateOrThrow,
-  readAmsgFailKind, toRemoteAvatarUrl,
+  describeInstantChatFailure, dropStaleSubscription, formatAmsgServerError, maybeGzipRequestBody,
+  putClientStateOrThrow, readAmsgFailKind, toRemoteAvatarUrl,
 } from './activeMsgClient';
 import {
-  AMSG_FIRE_PACK_KEY,
+  AMSG_FIRE_PACK_KEY, AMSG_LAST_SKIP_KEY,
   AMSG_SLOT_CURRENT_TIME, AMSG_SLOT_REALTIME_WORLD, AMSG_SLOT_SCENE,
   AMSG_SILENT_MARK, AMSG_SLOT_LIVE_CHAT,
   AMSG_SLOT_TASK_LIST, AMSG_SLOT_TIME_SINCE_USER, AMSG_SLOT_USER_CLOCK,
+  packStateValue, registerGzipFallbackCompressor, resetGzipCompressionStateForTests, unpackStateValue,
 } from './amsgFirePack';
 import { clearInstantChatPending, setInstantChatPending } from './amsgInstantChat';
 import { AMSG_TOOL_CONFIG_KEY, AMSG_TOOL_PACK_KEY } from './amsgToolPack';
-import { AMSG_LIMITS_KEY } from './amsgLimits';
+import { AMSG_DAILY_SENDS_KEY, AMSG_LIMITS_KEY, parseDailySends } from './amsgLimits';
+import { AMSG_TASK_REFRESH_MARKS_KEY } from './amsgTaskRefreshMarks';
 import * as dailySchedule from './dailySchedule';
 import { ChatPrompts } from './chatPrompts';
 import { DB } from './db';
@@ -90,12 +94,13 @@ it('已经停止的即时请求不会开始准备或上传下一轮状态', asyn
   } finally { fetchSpy.mockRestore(); }
 });
 
-/** 只需要 putClientState 这一个方法，其余 InternalReiClient 成员用不到。 */
-const clientWith = (impl: any) => ({ putClientState: impl } as any);
+/** 只需要 syncClientState 这一个方法，其余 InternalReiClient 成员用不到。 */
+const clientWith = (impl: any) => ({ syncClientState: impl, getKnownServerFeatures: () => null } as any);
 
 // 假时钟：重试退避是真的 setTimeout（400ms + 1200ms），实测跑满 4s。
 // 用 advanceTimersByTimeAsync 把等待推掉，测的还是同一段逻辑。
-beforeEach(() => { vi.useFakeTimers(); });
+// 假定时器下 fake-indexeddb 不会回调：buildFirePack 读已装自定义 App 这一步直接给空列表。
+beforeEach(() => { vi.useFakeTimers(); vi.spyOn(DB, 'getCustomApps').mockResolvedValue([]); });
 afterEach(() => { vi.useRealTimers(); });
 
 /** 起 promise + 把退避时钟推完，返回 promise 供断言。 */
@@ -147,7 +152,17 @@ describe('putClientStateOrThrow', () => {
   it('打到网页而不是 Worker（拿到 HTML）时给可读的错误', async () => {
     const put = vi.fn().mockRejectedValue(new Error(`Unexpected token '<'`));
     await expect(runWithTimers(putClientStateOrThrow(clientWith(put), ENTRIES, '上传云端状态')))
-      .rejects.toThrow(/没有打到 Worker/);
+      .rejects.toThrow(/未到达 Worker/);
+  });
+
+  // 现状钉在这里：SDK 的 putClientState 对 HTML 错误页只抛 JSON 解析错误，状态码丢了，
+  // 平台回 503（免费套餐计算额度用尽）时这条路只会快速重试三次、报「没打到 Worker」。
+  // 即时对话补传图片因此不走它，见 activeMsgClient 的 uploadChatBlob。
+  it('平台回 HTML 503 时分不出是额度用尽：快速重试三次，报成「没打到 Worker」', async () => {
+    const put = vi.fn().mockRejectedValue(new SyntaxError(`Unexpected token '<', "<!DOCTYPE "... is not valid JSON`));
+    await expect(runWithTimers(putClientStateOrThrow(clientWith(put), ENTRIES, '即时对话补传图片')))
+      .rejects.toThrow(/未到达 Worker/);
+    expect(put).toHaveBeenCalledTimes(3);
   });
 });
 
@@ -212,7 +227,7 @@ describe('ActiveMsgClient.getRemoteTaskStatus', () => {
 
   beforeEach(() => {
     reiClient.init.mockReset().mockResolvedValue(undefined);
-    reiClient._decrypt.mockReset();
+    reiClient.decryptPayload.mockReset();
   });
   afterEach(() => { vi.unstubAllGlobals(); });
 
@@ -223,16 +238,21 @@ describe('ActiveMsgClient.getRemoteTaskStatus', () => {
       version: 1,
       data: { iv: 'iv', authTag: 'tag', encryptedData: 'blob' },
     });
-    reiClient._decrypt.mockResolvedValue({
-      task: { uuid: 'task-1', status: 'pending', retryCount: 2, nextSendAt: '2026-08-05T10:00:00.000Z' },
+    reiClient.decryptPayload.mockResolvedValue({
+      task: {
+        uuid: 'task-1', status: 'pending', retryCount: 2, nextSendAt: '2026-08-05T10:00:00.000Z',
+        createdAt: '2026-08-05T09:00:00.000Z', updatedAt: '2026-08-05T09:04:00.000Z',
+      },
     });
 
     await expect(ActiveMsgClient.getRemoteTaskStatus('task-1')).resolves.toEqual({
       state: 'pending',
       retryCount: 2,
+      touchedAfterMs: 4 * 60_000,
       nextSendAt: '2026-08-05T10:00:00.000Z',
     });
-    expect(fetchMock.mock.calls[0][0]).toContain('/message?id=task-1');
+    // 只问状态：不把任务 metadata（几十 KB 的情绪评估提示词）一起拉下来。
+    expect(fetchMock.mock.calls[0][0]).toContain('/message?id=task-1&includeMetadata=false');
   });
 
   it('行没了（发完被删 / 被取消）→ gone', async () => {
@@ -274,7 +294,7 @@ describe('ActiveMsgClient.getRemoteTaskStatus', () => {
   it('网络故障要抛，不能悄悄当成 gone', async () => {
     vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('Failed to fetch')));
     // 抛出来的是翻好的整句，不是浏览器那句 "Failed to fetch"（见 amsgDiagnostics）。
-    await expect(ActiveMsgClient.getRemoteTaskStatus('task-1')).rejects.toThrow(/连不上你的 Worker/);
+    await expect(ActiveMsgClient.getRemoteTaskStatus('task-1')).rejects.toThrow(/无法连接你的 Worker/);
   });
 
   // 地址填错时 worker 对未知路由也回 404，只是错误码不同。照 HTTP 状态判就会把
@@ -322,9 +342,11 @@ describe('连接失败的归类（AmsgFailKind）', () => {
     expect(readAmsgFailKind(await connectAndCatch())).toBe(kind);
   });
 
-  it('fetch 自己炸了（断网 / DNS / CORS）→ 网络失败', async () => {
+  it('fetch 自己炸了（断网 / DNS / CORS）→ 网络失败，且内外层捕获不重复套娃提示语', async () => {
     vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('Failed to fetch')));
-    expect(readAmsgFailKind(await connectAndCatch())).toBe('网络失败');
+    const err = await connectAndCatch() as Error;
+    expect(readAmsgFailKind(err)).toBe('网络失败');
+    expect(err.message).not.toContain('请求失败：');
   });
 
   it('地址指到网页而不是 Worker（拿到 HTML）→ 打到网页了', async () => {
@@ -352,6 +374,45 @@ describe('连接失败的归类（AmsgFailKind）', () => {
   });
 });
 
+// 回归守卫：网差时「连接并验证」曾经没有任何超时、也取消不了，几跳串起来能把人按在
+// 「处理中」里一两分钟。现在每一跳有上限，用户取消后不落盘、不再往下发请求。
+describe('连接的超时与取消', () => {
+  /** 永远不回的 fetch，只在 signal 掐断时以它的原因 reject（跟浏览器一致）。 */
+  const hangingFetch = () => vi.fn((_url: string, init?: RequestInit) => new Promise((_resolve, reject) => {
+    init?.signal?.addEventListener('abort', () => reject(init.signal!.reason), { once: true });
+  }));
+
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  it('Worker 一直不回 → 每一跳到点就放弃，报「等太久」而不是一直卡着', async () => {
+    const spy = hangingFetch();
+    vi.stubGlobal('fetch', spy);
+    const { ActiveMsgStore } = await import('./activeMsgStore');
+    (ActiveMsgStore.saveGlobalConfig as any).mockClear();
+    const pending = ActiveMsgClient.connect().then(() => null, (e) => e);
+    await vi.advanceTimersByTimeAsync(60_000);
+    const error = await pending as Error;
+    expect(error).toBeInstanceOf(Error);
+    expect(error.message).toContain('请求超时');
+    expect(spy.mock.calls.some(([url]) => String(url).includes('init-tenant'))).toBe(true);
+    expect((ActiveMsgStore.saveGlobalConfig as any).mock.calls.some(([update]: any[]) => 'initializedAt' in update)).toBe(false);
+  });
+
+  it('用户取消 → 立刻结束，不再发 init-tenant，也不写入连接成功', async () => {
+    const spy = hangingFetch();
+    vi.stubGlobal('fetch', spy);
+    const { ActiveMsgStore } = await import('./activeMsgStore');
+    (ActiveMsgStore.saveGlobalConfig as any).mockClear();
+    const controller = new AbortController();
+    const pending = ActiveMsgClient.connect({ signal: controller.signal }).then(() => null, (e) => e);
+    await vi.advanceTimersByTimeAsync(0);
+    controller.abort();
+    expect(await pending).toBeTruthy();
+    expect(spy.mock.calls.some(([url]) => String(url).includes('init-tenant'))).toBe(false);
+    expect((ActiveMsgStore.saveGlobalConfig as any).mock.calls.some(([update]: any[]) => 'initializedAt' in update)).toBe(false);
+  });
+});
+
 // 回归守卫：worker 缺 D1 绑定或 master key 时，上游是抛异常 → 被它的全局 catch 吞成
 // 一句「服务器内部错误」，而那个响应不带 CORS 头，浏览器连这句话都不让前端读，用户
 // 只看得到 "Failed to fetch"。connect 先问一次 /config-check，把缺的那一样直接说出来。
@@ -376,8 +437,14 @@ describe('即时对话能力探测（instantTick）', () => {
   afterEach(() => { vi.unstubAllGlobals(); });
 
   it('起跳器接上了 → 支持', async () => {
-    configCheck({ instantChat: true, instantTick: true, workerVersion: '2026-08-09' });
+    configCheck({ instantChat: true, instantTick: true, instantBackground: true, workerVersion: '2026-08-09' });
     expect(await ActiveMsgClient.probeInstantChatSupport()).toBe(true);
+  });
+
+  // 回归守卫：老 bundle 的上游会在请求里当场跑完 instant 任务，起跳器接着也不能往那里发。
+  it('起跳器在、但这份代码还不在后台投递 instant 任务 → 不支持', async () => {
+    configCheck({ instantChat: true, instantTick: true, workerVersion: '2026-11-24' });
+    expect(await ActiveMsgClient.probeInstantChatSupport()).toBe(false);
   });
 
   it('代码新了但起跳器没接上（更新过一次的中间态）→ 不支持', async () => {
@@ -400,7 +467,7 @@ describe('即时对话能力探测（instantTick）', () => {
     expect(ActiveMsgStore.saveGlobalConfig).toHaveBeenCalledWith({ instantChatSupported: false });
 
     (ActiveMsgStore.saveGlobalConfig as any).mockClear();
-    configCheck({ instantChat: true, instantTick: true });
+    configCheck({ instantChat: true, instantTick: true, instantBackground: true });
     await ActiveMsgClient.probeInstantChatSupport();
     expect(ActiveMsgStore.saveGlobalConfig).toHaveBeenCalledWith({ instantChatSupported: true });
   });
@@ -494,7 +561,7 @@ describe('连接前的 worker 配置自检', () => {
         body: report({
           ok: false,
           missing: ['AMSG_MASTER_KEY'],
-          message: 'Worker 配置不完整：缺 AMSG_MASTER_KEY（在 Settings → Variables and Secrets 里加，类型选 Secret）。',
+          message: 'Worker 配置不完整：缺 AMSG_MASTER_KEY（在 Settings → Variables and Secrets 中添加，类型选择 Secret）。',
         }),
       },
     });
@@ -608,11 +675,19 @@ describe('ActiveMsgClient.listRemoteTasksForChar 的版本护栏', () => {
       { uuid: 'task-b', charId: null },
     ]);
     await expect(ActiveMsgClient.listRemoteTasksForChar('char-1'))
-      .rejects.toThrow(/重新粘贴部署/);
+      .rejects.toThrow(/更新 Worker/);
   });
 
   it('远端确实一条任务都没有 → 空数组（跟版本无关，别误伤）', async () => {
     vi.spyOn(ActiveMsgClient, 'listAllTasks').mockResolvedValue([]);
+    await expect(ActiveMsgClient.listRemoteTasksForChar('char-1')).resolves.toEqual([]);
+  });
+
+  it('任务全是解不开的（换了 Master Key）→ 不当成老 worker，别劝人重新部署', async () => {
+    vi.spyOn(ActiveMsgClient, 'listAllTasks').mockResolvedValue([
+      { uuid: 'task-a', status: 'pending', error: { code: 'STORED_DATA_UNDECRYPTABLE', message: 'x' } },
+      { uuid: 'task-b', status: 'pending', error: { code: 'STORED_DATA_UNDECRYPTABLE', message: 'x' } },
+    ]);
     await expect(ActiveMsgClient.listRemoteTasksForChar('char-1')).resolves.toEqual([]);
   });
 });
@@ -681,7 +756,7 @@ describe('ActiveMsgClient.cancelAllTasksForChar', () => {
 // 回归守卫：排程建任务前会把整份 fire_pack PUT 上去，而用户刚发出去的那条即时对话还
 // 欠着回复时，云端那一份是 POST /instant-chat 带上去的、比常规的包多一段 chat——worker
 // 到点全靠它拿这一轮的对话。盖掉的话 onBeforeFire 当场硬失败（fire_pack 里没有 chat 段），
-// 重试梯子上每一跳都是同一个错，用户最后拿到一句「即时对话没能完成」，话还得自己重发。
+// 重试梯子上每一跳都是同一个错，用户最后拿到一句「即时对话未完成」，话还得自己重发。
 // 现实触发路径：等回复期间打开该角色的 2.0 面板新建 / 编辑一条定时任务（角色在本地轮里
 // 给自己排任务同理）。挂起口径与批量同步共用 owesInstantChatReply 这一把尺。
 describe('scheduleCharacterTask 与欠着的即时对话 chat 段', () => {
@@ -696,7 +771,7 @@ describe('scheduleCharacterTask 与欠着的即时对话 chat 段', () => {
       putBatches.push(entries);
       return { success: true };
     });
-    reiClient._encrypt.mockReset().mockResolvedValue({ iv: 'iv', authTag: 'tag', encryptedData: 'enc' });
+    reiClient.encryptPayload.mockReset().mockResolvedValue({ iv: 'iv', authTag: 'tag', encryptedData: 'enc' });
     // 模板本体、表情全库、推送登记这些都不在被测范围，桩掉。
     vi.spyOn(DB, 'getRecentMessagesByCharId').mockResolvedValue([] as any);
     vi.spyOn(DB, 'ensureHomeContextMessages').mockResolvedValue(undefined);
@@ -770,7 +845,8 @@ describe('scheduleCharacterTask 与欠着的即时对话 chat 段', () => {
 describe('clearNamespaceValuesOrThrow', () => {
   const clientWithState = (entries: any[], put = vi.fn().mockResolvedValue({ success: true })) => ({
     getClientState: vi.fn().mockResolvedValue({ success: true, data: { entries } }),
-    putClientState: put,
+    syncClientState: put,
+    getKnownServerFeatures: () => null,
   } as any);
 
   it('读回来有什么清什么，一次请求写空（xhs_session 这种拼不出的键也在内）', async () => {
@@ -815,10 +891,11 @@ describe('clearNamespaceValuesOrThrow', () => {
   it('读不到云端状态 → 抛错（调用方按「没清掉」提示，不能当成清干净了）', async () => {
     const client = {
       getClientState: vi.fn().mockResolvedValue({ success: false, error: { message: 'D1 busy' } }),
-      putClientState: vi.fn(),
+      syncClientState: vi.fn(),
+      getKnownServerFeatures: () => null,
     } as any;
     await expect(clearNamespaceValuesOrThrow(client, 'amsg:char:char-1')).rejects.toThrow(/D1 busy/);
-    expect(client.putClientState).not.toHaveBeenCalled();
+    expect(client.syncClientState).not.toHaveBeenCalled();
   });
 
   it('写空失败 → 抛错', async () => {
@@ -988,6 +1065,18 @@ describe('buildFirePack 的时区参照系与模板（①）', () => {
 
   const pack = (char: any) => buildFirePack(char, user, [], undefined, { all: [], categories: [] });
 
+  it('关闭自主月度查阅时，主动消息模板不再提示查月份，记忆仍保留', async () => {
+    const memories = [{ id: 'recall-toggle', date: '2026-06-12', mood: 'happy', summary: '六月一起看过日落' }];
+    // 月份清单跟随「隐藏调取记忆提示」开关，显式关掉隐藏才出现。
+    const enabled = await pack(baseChar({ memories, hideMonthlyRecallPrompt: false }));
+    expect(enabled.template).toContain('[[RECALL: 年-月]]');
+    const char = baseChar({ memories, monthlyRecallEnabled: false, activeMemoryMonths: ['2026-06'] });
+    const before = JSON.stringify(char);
+    const disabled = await pack(char);
+    expect(disabled.template).not.toContain('[[RECALL');
+    expect(JSON.stringify(char)).toBe(before);
+  });
+
   it('角色开了自定义时区 → tzId 用角色的', async () => {
     const out = await pack(baseChar({ customTimezoneEnabled: true, customTimezone: 'Asia/Tokyo' }));
     expect(out.tzId).toBe('Asia/Tokyo');
@@ -1004,7 +1093,13 @@ describe('buildFirePack 的时区参照系与模板（①）', () => {
     // 第 12 个位置参数是 promptOptions（见 chatPrompts.buildSystemPrompt 签名）。
     // 这个开关一次性关掉时间块 / 真实世界感知 / 日程 / 音乐 / 刚打完电话 / 群聊相对时间 /
     // 生活记录代记 / [schedule_message] 教学，清单见 ChatPrompts.PromptBuildOptions。
-    expect(systemPromptSpy.mock.calls[0][11]).toEqual({ forFirePack: true });
+    expect(systemPromptSpy.mock.calls[0][11]).toEqual({ forFirePack: true, firePackForCloud: false });
+  });
+
+  // 回归守卫：只有上云的包认「云端生成也带健康数据」开关，漏标的话关掉开关后云端照样带着健康摘要。
+  it('上云的包给 buildSystemPrompt 标明会传到 Worker', async () => {
+    await buildFirePack(baseChar(), user, [], undefined, { all: [], categories: [] }, { forCloud: true });
+    expect(systemPromptSpy.mock.calls[0][11]).toEqual({ forFirePack: true, firePackForCloud: true });
   });
 
   it('当前时间槽位保留：worker 到点现算填入（1.0 提示块的「现在是」也是槽位）', async () => {
@@ -1398,6 +1493,18 @@ describe('ActiveMsgClient.registerPushSubscription（② 订阅按用户登记�
 
     await expect(ActiveMsgClient.registerPushSubscription()).rejects.toThrow('worker 拒绝了订阅');
   });
+
+  // 真实的 amsg-client 碰到 4xx 只把信封还回来、不抛。之前没看 success，Worker 拒收
+  // （比如订阅地址格式不认）也当登记成功，用户之后一条推送都收不到。
+  it('Worker 回失败信封时同样往外抛，不当成登记成功', async () => {
+    vi.spyOn(ActiveMsgClient, 'ensurePushSubscription').mockResolvedValue(SUB_JSON as any);
+    reiClient.putPushSubscription.mockResolvedValue({
+      success: false,
+      error: { code: 'INVALID_PUSH_SUBSCRIPTION', message: '订阅地址不被接受' },
+    });
+
+    await expect(ActiveMsgClient.registerPushSubscription()).rejects.toThrow('订阅地址不被接受');
+  });
 });
 
 // 回归守卫：换一台 worker 就是换一个空的 D1，而浏览器这侧的订阅一个字都没变——
@@ -1467,6 +1574,9 @@ describe('ActiveMsgClient.connect（连接后补登记推送订阅）', () => {
   });
 });
 
+// 凭据刷新时模型参数跟着刷（温度 / 输出上限 / 思考参数，见 dialogueLlmParams）；这些角色都没开思考。
+const LLM_UPDATES = { temperature: 0.85, maxTokens: 8000, llmExtraBody: null };
+
 describe('ActiveMsgClient.refreshApiCredentialsForPendingTasks（③ 凭据变更重传）', () => {
   const API = { baseUrl: 'https://api.example.com/v1', apiKey: 'new-key', model: 'gpt-x' } as any;
 
@@ -1502,11 +1612,13 @@ describe('ActiveMsgClient.refreshApiCredentialsForPendingTasks（③ 凭据变�
       apiUrl: 'https://api.example.com/v1/chat/completions',
       apiKey: 'new-key',
       primaryModel: 'gpt-x',
+      ...LLM_UPDATES,
     });
     expect(byUuid.get('c1')).toEqual({
       apiUrl: 'https://api.example.com/v1/chat/completions',
       apiKey: 'new-key',
       primaryModel: 'gpt-x',
+      ...LLM_UPDATES,
     });
   });
 
@@ -1528,7 +1640,7 @@ describe('ActiveMsgClient.refreshApiCredentialsForPendingTasks（③ 凭据变�
       remote('done', { status: 'completed' }),
     ]);
     vi.spyOn(ActiveMsgClient, 'putLlmCredentials').mockResolvedValue(1);
-    reiClient._decrypt.mockImplementation(async (payload: unknown) => payload);
+    reiClient.decryptPayload.mockImplementation(async (payload: unknown) => payload);
     vi.stubGlobal('fetch', vi.fn().mockImplementation(async (url: string) => ({
       status: 200,
       text: async () => JSON.stringify({ success: true, data: { task: {
@@ -1540,9 +1652,9 @@ describe('ActiveMsgClient.refreshApiCredentialsForPendingTasks（③ 凭据变�
       const result = await ActiveMsgClient.refreshApiCredentialsForPendingTasks(API);
       expect(result).toEqual({ status: 'ok', updated: 3, failed: 0 });
       expect(reiClient.updateMessage.mock.calls).toEqual([
-        ['ref', { credRefs: { chat: 'char:char-a/chat', emotion: 'char:char-a/emotion' } }],
-        ['inline', { apiUrl: 'https://api.example.com/v1/chat/completions', apiKey: 'new-key', primaryModel: 'gpt-x' }],
-        ['instant-child', { credRefs: { chat: 'char:char-a/chat' } }],
+        ['ref', { credRefs: { chat: 'char:char-a/chat', emotion: 'char:char-a/emotion' }, ...LLM_UPDATES }],
+        ['inline', { apiUrl: 'https://api.example.com/v1/chat/completions', apiKey: 'new-key', primaryModel: 'gpt-x', ...LLM_UPDATES }],
+        ['instant-child', { credRefs: { chat: 'char:char-a/chat' }, ...LLM_UPDATES }],
       ]);
       expect(ActiveMsgClient.putLlmCredentials).toHaveBeenCalledWith([{
         credId: 'char:char-a/chat',
@@ -1579,6 +1691,125 @@ describe('ActiveMsgClient.refreshApiCredentialsForPendingTasks（③ 凭据变�
   });
 });
 
+// 启动补传每次打开都跑一遍。清单里看不到模型参数，靠「上次写成功的内容 + 云端更新时刻」判断
+// 那一行还是不是本机写的样子；用户亲手保存走的是不带 onlyIfChanged 的路，逐条照写。
+describe('启动补传不重写没变过的任务行', () => {
+  const API = { baseUrl: 'https://api.example.com/v1', apiKey: 'sk-must-not-leak', model: 'gpt-x' } as any;
+  const row = (updatedAt: string | undefined, extra: Record<string, unknown> = {}) => ({
+    uuid: 'ref', charId: 'char-a', status: 'pending', messageType: 'auto', messageSubtype: 'chat',
+    credRefs: { chat: 'char:char-a/chat' }, updatedAt, ...extra,
+  });
+  const startup = () => ActiveMsgClient.refreshApiCredentialsForPendingTasks(API, { onlyIfChanged: true });
+  let char: any;
+
+  beforeEach(() => {
+    localStorage.removeItem(AMSG_TASK_REFRESH_MARKS_KEY);
+    char = { id: 'char-a', name: '小明的角色', activeMsg2Config: { enabled: true, tasks: [] } };
+    reiClient.init.mockReset().mockResolvedValue(undefined);
+    reiClient.updateMessage.mockReset().mockResolvedValue({ success: true, data: { uuid: 'ref', updatedAt: 'T1' } });
+    vi.spyOn(DB, 'getAllCharacters').mockImplementation(async () => [char]);
+    vi.spyOn(ActiveMsgClient, 'putLlmCredentials').mockResolvedValue(0);
+    vi.spyOn(ActiveMsgClient, 'listAllTasks').mockResolvedValue([row('T0')]);
+  });
+  afterEach(() => { vi.restoreAllMocks(); localStorage.removeItem(AMSG_TASK_REFRESH_MARKS_KEY); });
+
+  it('第一次照写；之后云端那一行没动过就不再写，也不留 API Key', async () => {
+    await startup();
+    expect(reiClient.updateMessage).toHaveBeenCalledTimes(1);
+    expect(localStorage.getItem(AMSG_TASK_REFRESH_MARKS_KEY)).not.toContain(API.apiKey);
+
+    vi.mocked(ActiveMsgClient.listAllTasks).mockResolvedValue([row('T1')]);
+    await expect(startup()).resolves.toEqual({ status: 'ok', updated: 0, failed: 0 });
+    expect(reiClient.updateMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it('云端那一行被别处动过、或不报更新时刻 → 照写', async () => {
+    await startup();
+    vi.mocked(ActiveMsgClient.listAllTasks).mockResolvedValue([row('T2')]);
+    await startup();
+    vi.mocked(ActiveMsgClient.listAllTasks).mockResolvedValue([row(undefined)]);
+    await startup();
+    expect(reiClient.updateMessage).toHaveBeenCalledTimes(3);
+  });
+
+  it('要写的内容变了（多了情绪引用）→ 照写', async () => {
+    await startup();
+    vi.mocked(ActiveMsgClient.listAllTasks).mockResolvedValue([row('T1')]);
+    char = { ...char, scheduleStyle: 'lifestyle', scheduleFeatureEnabled: true, emotionConfig: { enabled: true } };
+    await startup();
+    expect(reiClient.updateMessage).toHaveBeenCalledTimes(2);
+    expect(reiClient.updateMessage.mock.calls[1][1].credRefs).toEqual({ chat: 'char:char-a/chat', emotion: 'char:char-a/emotion' });
+  });
+
+  it('写失败不留底 → 下次照写', async () => {
+    reiClient.updateMessage.mockResolvedValue({ success: false, error: { code: 'UPDATE_CONFLICT' } });
+    await startup();
+    await startup();
+    expect(reiClient.updateMessage).toHaveBeenCalledTimes(2);
+  });
+
+  it('用户亲手保存的那条路不看留底，照写', async () => {
+    await startup();
+    vi.mocked(ActiveMsgClient.listAllTasks).mockResolvedValue([row('T1')]);
+    await ActiveMsgClient.refreshApiCredentialsForPendingTasks(API);
+    expect(reiClient.updateMessage).toHaveBeenCalledTimes(2);
+  });
+
+  it('内联凭据的旧任务写进去的是 API Key：每次照写，不留底', async () => {
+    vi.mocked(ActiveMsgClient.listAllTasks).mockResolvedValue([row('T1', { credRefs: null })]);
+    await startup();
+    await startup();
+    expect(reiClient.updateMessage).toHaveBeenCalledTimes(2);
+    expect(localStorage.getItem(AMSG_TASK_REFRESH_MARKS_KEY)).toBeNull();
+  });
+
+  it('云端已经没有的任务，留底跟着清掉', async () => {
+    await startup();
+    expect(localStorage.getItem(AMSG_TASK_REFRESH_MARKS_KEY)).toContain('ref');
+    vi.mocked(ActiveMsgClient.listAllTasks).mockResolvedValue([]);
+    await startup();
+    expect(localStorage.getItem(AMSG_TASK_REFRESH_MARKS_KEY)).toBeNull();
+  });
+});
+
+// 角色命名空间里躺着几十上百 KB 的 fire_pack，只要一两个键时不能把它一起拉回来。
+describe('云端状态按键读取', () => {
+  const NS = 'amsg:char:char-read';
+  const SENDS = JSON.stringify({ v: 1, day: '2026-12-20', sends: 2 });
+  beforeEach(() => {
+    reiClient.init.mockReset().mockResolvedValue(undefined);
+    reiClient.getClientState.mockReset();
+  });
+
+  it('readClientStateValue 带上 key；老 Worker 忽略它、回整个命名空间时也挑得对', async () => {
+    reiClient.getClientState.mockResolvedValue({ success: true, data: { entries: [
+      { key: 'fire_pack', value: 'big' }, { key: 'wanted', value: 'small' },
+    ] } });
+    await expect(ActiveMsgClient.readClientStateValue(NS, 'wanted')).resolves.toBe('small');
+    expect(reiClient.getClientState).toHaveBeenCalledWith(NS, { key: 'wanted' });
+    reiClient.getClientState.mockResolvedValue({ success: true, data: { entries: [] } });
+    await expect(ActiveMsgClient.readClientStateValue(NS, 'wanted')).resolves.toBeNull();
+  });
+
+  it('readPanelStatus 只取它要的两个键', async () => {
+    reiClient.getClientState.mockImplementation(async (_ns: string, options?: { key: string }) => ({
+      success: true, data: { entries: options?.key === AMSG_DAILY_SENDS_KEY ? [{ key: AMSG_DAILY_SENDS_KEY, value: SENDS }] : [] },
+    }));
+    const status = await ActiveMsgClient.readPanelStatus('char-read');
+    expect(status).toEqual({ lastSkip: null, dailySends: parseDailySends(SENDS) });
+    expect(reiClient.getClientState.mock.calls.map((call: any[]) => call[1]?.key).sort())
+      .toEqual([AMSG_DAILY_SENDS_KEY, AMSG_LAST_SKIP_KEY].sort());
+  });
+
+  it('readPanelStatus 有一个键没读成 → 两样都按没有，不抛', async () => {
+    reiClient.getClientState.mockImplementation(async (_ns: string, options?: { key: string }) => {
+      if (options?.key === AMSG_LAST_SKIP_KEY) throw new Error('network');
+      return { success: true, data: { entries: [{ key: AMSG_DAILY_SENDS_KEY, value: SENDS }] } };
+    });
+    await expect(ActiveMsgClient.readPanelStatus('char-read')).resolves.toEqual({ lastSkip: null, dailySends: null });
+  });
+});
+
 describe('ActiveMsgClient.refreshCharPendingAiTaskCredentials（③ 面板保存后的单角色版）', () => {
   beforeEach(() => {
     reiClient.init.mockReset().mockResolvedValue(undefined);
@@ -1605,6 +1836,7 @@ describe('ActiveMsgClient.refreshCharPendingAiTaskCredentials（③ 面板保存
       apiUrl: 'https://api.example.com/chat/completions',
       apiKey: 'k',
       primaryModel: 'm',
+      ...LLM_UPDATES,
     });
   });
 
@@ -1926,7 +2158,7 @@ describe('describeInstantChatFailure — 后端那句真话要露出来', () => 
   const internalError = (upstreamLog?: string) => ({
     error: {
       code: 'INSTANT_CHAT_STATE_FAILED',
-      message: '云端状态没传上去，这条没发出去',
+      message: '云端状态上传失败，消息未发送',
       upstream: { success: false, error: { code: 'INTERNAL_ERROR', message: '服务器内部错误' } },
       ...(upstreamLog ? { upstreamLog } : {}),
     },
@@ -1936,38 +2168,156 @@ describe('describeInstantChatFailure — 后端那句真话要露出来', () => 
     const text = describeInstantChatFailure(500, internalError('D1_ERROR: no such table: message_outbox'));
     expect(text).toContain('D1_ERROR: no such table: message_outbox');
     // 泛型报文照留：它说明这一步是哪一步，跟真实原因不冲突。
-    expect(text).toContain('云端状态没传上去');
+    expect(text).toContain('云端状态上传失败');
   });
 
   it('没有 upstreamLog 时照旧（老 worker 不会多出一截空白）', () => {
     const text = describeInstantChatFailure(500, internalError());
-    expect(text).toBe('即时对话没发出去（HTTP 500 / INSTANT_CHAT_STATE_FAILED）：云端状态没传上去，这条没发出去：服务器内部错误');
+    expect(text).toBe('即时对话发送失败（HTTP 500 / INSTANT_CHAT_STATE_FAILED）：云端状态上传失败，消息未发送：服务器内部错误');
   });
 
   it('有专属指引的错误码不受影响（401 仍然只说该去核对共享密钥）', () => {
     expect(describeInstantChatFailure(401, internalError('D1_ERROR: whatever')))
-      .toBe('即时对话没发出去：共享密钥和 Worker 上的对不上，去「主动消息 2.0」设置里核对一下。');
+      .toBe('即时对话发送失败：共享密钥与 Worker 上的不一致，请在「主动消息 2.0」设置中核对。');
+  });
+
+  it('上游 400 参数校验失败时把 details 里的 missingFields / invalidFields 透传出来', () => {
+    const text = describeInstantChatFailure(400, {
+      error: {
+        code: 'INSTANT_CHAT_TASK_FAILED',
+        message: '任务创建失败，消息未发送',
+        upstream: {
+          success: false,
+          error: {
+            code: 'INVALID_PARAMETERS',
+            message: '缺少必需参数或参数格式错误',
+            details: {
+              missingFields: ['apiKey'],
+              invalidFields: ['temperature (must be a finite number)'],
+            },
+          },
+        },
+      },
+    });
+    expect(text).toContain('缺少字段: apiKey');
+    expect(text).toContain('无效字段: temperature (must be a finite number)');
+  });
+
+  it('PUT /client-state 局部 rejected 时把被拒条目原因透传出来', () => {
+    const text = describeInstantChatFailure(409, {
+      error: {
+        code: 'INSTANT_CHAT_STATE_FAILED',
+        message: '本轮输入保存失败，任务未创建',
+        upstream: {
+          success: true,
+          data: {
+            rejected: [
+              { key: 'input-1', code: 'STATE_VALUE_TOO_LARGE', message: '单条状态超限', bytes: 6000000, maxBytes: 5242880 },
+            ],
+          },
+        },
+      },
+    });
+    expect(text).toContain('input-1(单条状态超限（6000000/5242880 bytes）)');
+  });
+
+  it('503 INSTANT_CHAT_WORKER_OUTDATED 保留专属更新指引，不被通用环境变量提示覆盖', () => {
+    const text = describeInstantChatFailure(503, {
+      error: {
+        code: 'INSTANT_CHAT_WORKER_OUTDATED',
+        message: '即时对话需要更新 Worker：打开「系统设置 → 主动消息 2.0 → 配置」，点击「更新 Worker」。',
+      },
+    });
+    expect(text).toContain('即时对话需要更新 Worker');
+    expect(text).not.toContain('环境变量配置不完整');
+  });
+});
+
+describe('formatAmsgServerError — 通用后端错误细节透传', () => {
+  it('透传 500 INTERNAL_ERROR 的 cause（避免只剩一句「服务器内部错误」）', () => {
+    const text = formatAmsgServerError({
+      error: {
+        code: 'INTERNAL_ERROR',
+        message: '服务器内部错误',
+        cause: { code: 'CLOUD_OWNER_RETIRED', message: '角色已停用，不能继续写入云端数据' },
+      },
+    }, '操作失败');
+    expect(text).toBe('服务器内部错误：CLOUD_OWNER_RETIRED: 角色已停用，不能继续写入云端数据');
+  });
+
+  it.each([
+    ['D1_STORAGE_FULL', '云端数据库已满'],
+    ['D1_DAILY_READ_LIMIT', '今天的数据库读取额度已用完'],
+    ['D1_DAILY_WRITE_LIMIT', '今天的数据库写入额度已用完'],
+  ])('%s 换成能照着做的说明，并留下代码方便排查', (code, expected) => {
+    const text = formatAmsgServerError({
+      error: {
+        code: 'INTERNAL_ERROR',
+        message: '服务器内部错误',
+        cause: { code, message: 'raw D1 error' },
+      },
+    }, '操作失败');
+    expect(text).toContain(expected);
+    expect(text).toContain(`（${code}）`);
+    expect(text).not.toContain('raw D1 error');
+  });
+
+  it('Worker 解不开旧数据时说清是密钥换了、该点哪个按钮，不甩 WebCrypto 原文', () => {
+    const text = formatAmsgServerError({
+      error: {
+        code: 'INTERNAL_ERROR',
+        message: '服务器内部错误',
+        cause: {
+          stage: 'request',
+          name: 'OperationError',
+          message: 'Decryption failed. This could be due to a ciphertext authentication failure, bad padding, incorrect CryptoKey, or another algorithm-specific reason. Input length was 113, output length expected to be 113 for AES-GCM',
+        },
+      },
+    }, '操作失败');
+    expect(text).toContain('Master Key');
+    expect(text).toContain('清空云端数据');
+    expect(text).not.toContain('ciphertext authentication failure');
+  });
+
+  it('新版 Worker 的 STORED_DATA_UNDECRYPTABLE 也给出同一套能照着做的说明', () => {
+    const text = formatAmsgServerError({
+      success: false,
+      error: { code: 'STORED_DATA_UNDECRYPTABLE', message: 'Stored data could not be decrypted with the current AMSG_MASTER_KEY' },
+    }, '操作失败');
+    expect(text).toContain('清空云端数据');
+    expect(text).toContain('（STORED_DATA_UNDECRYPTABLE）');
+  });
+
+  it('客户端体积预检无 message、只有 code 与 bytes/maxBytes 时也能拼出可读报错', () => {
+    const text = formatAmsgServerError(
+      { code: 'STATE_VALUE_TOO_LARGE', bytes: 6000000, maxBytes: 5242880 },
+      '工具配置写入未确认',
+    );
+    expect(text).toBe('STATE_VALUE_TOO_LARGE（6000000/5242880 bytes）');
   });
 });
 
 // 大 body 走 gzip 上行（省掉密文那层 base64 的膨胀，约 25%）。这几条钉的是
 // 「压缩绝不能变成发不出去的理由」：这条路上唯一该有的结局是「压了」或「原样发」，
-// 任何一种失败都必须落回明文，而不是把整轮聊天卡在发送键上。
-describe('请求体 gzip 上行', () => {
+// 原生流缺失、抛错或产出截断 gzip 时自动切换按需加载的纯 JS gzip；连纯 JS 分包也不可用时退回明文，不把整轮聊天卡在发送键上。
+describe('请求体 gzip 上行与前端纯 JS 压缩兜底', () => {
   const bigJson = () => JSON.stringify({ v: 'ぷ'.repeat(20_000) });
+  const gunzipBuffer = (buf: ArrayBuffer) =>
+    new Response(new Response(buf).body!.pipeThrough(new DecompressionStream('gzip'))).text();
+
+  afterEach(() => {
+    resetGzipCompressionStateForTests();
+  });
 
   it('超阈值 → 压，且真能解回原文', async () => {
     const original = bigJson();
     const { body, gzipped } = await maybeGzipRequestBody(original);
     expect(gzipped).toBe(true);
     expect(body).toBeInstanceOf(ArrayBuffer);
-    const restored = await new Response(
-      new Response(body as ArrayBuffer).body!.pipeThrough(new DecompressionStream('gzip')),
-    ).text();
-    expect(restored).toBe(original);
+    expect(await gunzipBuffer(body as ArrayBuffer)).toBe(original);
   });
 
-  it('小 body 原样发：压缩省下的字节还不够抵一次 CompressionStream 的开销', async () => {
+  it('小 body 原样发：压缩省下的字节还不够抵一次压缩开销', async () => {
     const small = JSON.stringify({ hello: 'world' });
     expect(await maybeGzipRequestBody(small)).toEqual({ body: small, gzipped: false });
   });
@@ -1980,27 +2330,86 @@ describe('请求体 gzip 上行', () => {
     expect((await maybeGzipRequestBody(JSON.stringify({ cjk }))).gzipped).toBe(true);
   });
 
-  it('运行时没有 CompressionStream（老 Safari）→ 退回明文，不抛', async () => {
+  it('运行时没有 CompressionStream（老 Safari）→ 自动走纯 JS gzip 压缩并精确裁出 ArrayBuffer', async () => {
     const original = bigJson();
     const saved = globalThis.CompressionStream;
     // @ts-expect-error 故意抹掉，模拟老 Safari
     delete globalThis.CompressionStream;
     try {
-      expect(await maybeGzipRequestBody(original)).toEqual({ body: original, gzipped: false });
+      const { body, gzipped } = await maybeGzipRequestBody(original);
+      expect(gzipped).toBe(true);
+      expect(body).toBeInstanceOf(ArrayBuffer);
+      expect(await gunzipBuffer(body as ArrayBuffer)).toBe(original);
     } finally {
       globalThis.CompressionStream = saved;
     }
   });
 
-  it('压缩本身抛错 → 退回明文，不连累这一轮发送', async () => {
+  it('原生 CompressionStream 抛错 → 自动切换纯 JS gzip，不连累这一轮发送', async () => {
     const original = bigJson();
     const saved = globalThis.CompressionStream;
+    let calls = 0;
+    // @ts-expect-error 换成一个必炸的替身
+    globalThis.CompressionStream = function Broken() {
+      calls += 1;
+      throw new Error('boom');
+    };
+    try {
+      const first = await maybeGzipRequestBody(original);
+      expect(first.gzipped).toBe(true);
+      expect(await gunzipBuffer(first.body as ArrayBuffer)).toBe(original);
+      expect(calls).toBe(1);
+
+      const second = await maybeGzipRequestBody(original);
+      expect(second.gzipped).toBe(true);
+      expect(calls).toBe(1);
+    } finally {
+      globalThis.CompressionStream = saved;
+    }
+  });
+
+  it('原生 CompressionStream 静默产出半截 gzip（iOS WebKit 未刷完尾部）→ 拦截坏包并切换纯 JS 产出完整压缩包', async () => {
+    const original = bigJson();
+    const saved = globalThis.CompressionStream;
+    globalThis.CompressionStream = class TruncatedGzipStream {
+      readable: ReadableStream<Uint8Array>;
+      writable: WritableStream<Uint8Array>;
+      constructor() {
+        // 只吐出合法 gzip 头 + 几字节残片，不抛异常，模拟 WebKit 解压侧会报 incomplete data 的半成品。
+        const ts = new TransformStream<Uint8Array, Uint8Array>({
+          transform(_chunk, controller) {
+            controller.enqueue(new Uint8Array([0x1f, 0x8b, 0x08, 0, 0, 0, 0, 0, 0, 3, 0xab, 0xcd]));
+          },
+        });
+        this.readable = ts.readable;
+        this.writable = ts.writable;
+      }
+    } as unknown as typeof CompressionStream;
+    try {
+      const packedState = await packStateValue(original);
+      expect(packedState.startsWith('gz1:')).toBe(true);
+      expect(await unpackStateValue(packedState)).toBe(original);
+
+      const { body, gzipped } = await maybeGzipRequestBody(original);
+      expect(gzipped).toBe(true);
+      expect(await gunzipBuffer(body as ArrayBuffer)).toBe(original);
+    } finally {
+      globalThis.CompressionStream = saved;
+    }
+  });
+
+  it('原生压缩异常且纯 JS 分包也无法加载（如首次断网）→ 退回明文，绝不阻断发送', async () => {
+    const original = bigJson();
+    const saved = globalThis.CompressionStream;
+    const prevFallback = registerGzipFallbackCompressor(() => null);
     // @ts-expect-error 换成一个必炸的替身
     globalThis.CompressionStream = function Broken() { throw new Error('boom'); };
     try {
       expect(await maybeGzipRequestBody(original)).toEqual({ body: original, gzipped: false });
+      expect(await packStateValue(original)).toBe(original);
     } finally {
       globalThis.CompressionStream = saved;
+      registerGzipFallbackCompressor(prevFallback);
     }
   });
 

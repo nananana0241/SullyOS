@@ -25,6 +25,17 @@ export interface AmsgSelfUpdateState {
   lastError: { code: string; message: string } | null;
 }
 
+/**
+ * 这台 Worker 跟哪条线拉成品包：正式版（部署仓库 main 分支）或 canary（同仓库 canary 分支）。
+ * Worker 记在诊断表的 `bundle_channel` 里，`GET /config-check` 报成 `bundleChannel`，
+ * 前端拿它跟自己的通道比，对不上就带着自己的通道调一次 `/self-update`。
+ */
+export type AmsgBundleChannel = 'stable' | 'canary';
+
+/** 只认这两个字符串；别的（含大小写不对、带空格）一律当没有，由调用方决定回落还是拒绝。 */
+export const parseAmsgBundleChannel = (raw: unknown): AmsgBundleChannel | null =>
+  raw === 'stable' || raw === 'canary' ? raw : null;
+
 /** `GET /config-check` 里那一段：这台 Worker 有没有自更新能力，以及它最近一次检查的结果。 */
 export interface AmsgSelfUpdateReport {
   /** 配了 CF_API_TOKEN 才有（一键部署装的、或者后来补过钥匙的）。 */
@@ -32,6 +43,24 @@ export interface AmsgSelfUpdateReport {
   /** 从没检查过、或者读不到诊断表时是 null。 */
   state: AmsgSelfUpdateState | null;
 }
+
+/** 取出 Cloudflare 判定 token 本身无效的那段原话。9109 也用于权限不够，所以不能只看代码。 */
+export const findCfTokenRejection = (text: string): string | null =>
+  /\d+: invalid (access|api) token/i.exec(text)?.[0] ?? null;
+
+export const cfTokenRejectedMessage = (detail: string, hasAccountId: boolean): string =>
+  `CF_API_TOKEN 未通过 Cloudflare 验证（${detail}），该 Token 可能已过期或被删除。` +
+  '请在 Cloudflare 新建 API Token（仅授予 Workers Scripts 的 Read 和 Edit 权限），并替换 Worker 中的 CF_API_TOKEN。' +
+  (hasAccountId ? '' : '如使用以 cfat_ 开头的账号令牌，请更换为普通 API Token，或为 Worker 添加 CF_ACCOUNT_ID。');
+
+/** token 失效的 Worker 更新不了，会一直报旧提示，所以界面这边按原话再换一次。 */
+export const explainCfTokenRejection = (message: string): string => {
+  const rejected = findCfTokenRejection(message);
+  // 已经是说明 Token 被拒的那段就原样返回。各版 Worker 的措辞不同（「Cloudflare 不认这枚…」「Cloudflare 未通过…」），
+  // 共同点是第一句就点名 CF_API_TOKEN，按它认
+  if (!rejected || /^[^，。]*CF_API_TOKEN/.test(message)) return message;
+  return cfTokenRejectedMessage(rejected, message.includes('CF_ACCOUNT_ID 指定'));
+};
 
 const OUTCOMES: ReadonlySet<string> = new Set(['updated', 'up_to_date', 'failed']);
 const SOURCES: ReadonlySet<string> = new Set(['cron', 'client', 'manual']);
@@ -77,15 +106,15 @@ const describeAgo = (iso: string, nowMs: number): string => {
 export const describeAmsgSelfUpdate = (report: AmsgSelfUpdateReport | null, nowMs = Date.now()): string | null => {
   if (!report?.supported) return null;
   const state = report.state;
-  if (!state) return '自动更新已开启：后端会自己定期检查新代码，打开 App 时也会顺手看一眼。还没检查过。';
+  if (!state) return '自动更新已开启：后端会定期检查新版本，打开 App 时也会检查。尚未进行过检查。';
   const checked = `上次检查 ${describeAgo(state.lastCheckAt, nowMs)}`;
   if (state.lastOutcome === 'failed') {
     const error = state.lastError;
-    return `自动更新已开启。${checked}，没成功${error ? `（${error.code}：${error.message}）` : ''}，到点会再试。`;
+    return `自动更新已开启。${checked}，更新失败${error ? `（${error.code}：${explainCfTokenRejection(error.message)}）` : ''}，稍后自动重试。`;
   }
   if (state.lastOutcome === 'updated') {
-    return `自动更新已开启。${checked}，换上了新代码${state.lastUpdatedAt ? `（${describeAgo(state.lastUpdatedAt, nowMs)}）` : ''}。`;
+    return `自动更新已开启。${checked}，已更新至新版本${state.lastUpdatedAt ? `（${describeAgo(state.lastUpdatedAt, nowMs)}）` : ''}。`;
   }
-  const updated = state.lastUpdatedAt ? `上次换代码是 ${describeAgo(state.lastUpdatedAt, nowMs)}。` : '';
-  return `自动更新已开启。${checked}，已经是最新。${updated}`;
+  const updated = state.lastUpdatedAt ? `上次更新：${describeAgo(state.lastUpdatedAt, nowMs)}。` : '';
+  return `自动更新已开启。${checked}，已是最新版本。${updated}`;
 };

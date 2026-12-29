@@ -1,11 +1,15 @@
 /**
  * Shared MiniMax TTS utility — used by ChatApp, DateApp, and CallApp
  */
+import type { MessageTtsLookup } from './messageVoiceStorage';
 import { CharacterProfile, APIConfig } from '../types';
 import { resolveMiniMaxApiKey } from './minimaxApiKey';
 import { minimaxFetch } from './minimaxEndpoint';
 import { hashTtsParams, getCachedTts, saveCachedTts } from './ttsCache';
 import { normalizeVoiceTags } from './sanitize';
+import { VALID_INTERJECTION_TAGS } from './voiceCues';
+import { formatUnknownError } from './errorSelfCheck';
+import { summarizeHtmlErrorBody } from './networkFailureDiagnosis';
 
 const DEFAULT_MODEL = 'speech-2.8-hd';
 export type MiniMaxParamVersion = 'legacy' | 'natural-v2';
@@ -45,11 +49,7 @@ export const normalizeMiniMaxLanguageBoost = (languageBoost?: string): string | 
 };
 
 // MiniMax 支持的语气标签 — 这些在 TTS 中会被正确演绎，必须保留
-export const VALID_INTERJECTION_TAGS = new Set([
-  'chuckle', 'laughs', 'sighs', 'coughs', 'clear-throat', 'groans',
-  'breath', 'pant', 'inhale', 'exhale', 'gasps', 'sniffs', 'snorts',
-  'lip-smacking', 'humming', 'hissing', 'emm',
-]);
+export { VALID_INTERJECTION_TAGS };
 
 // MiniMax voice_setting.emotion 合法取值（整条一个值）。其余/未知一律丢弃不传。
 export const VALID_EMOTIONS = new Set([
@@ -108,7 +108,7 @@ export const stripEmotionTags = (text: string): string => (text || '').replace(E
  */
 export const cleanVoiceMarkupForDisplay = (text?: string | null): string => {
   if (!text) return '';
-  return text
+  return stripEmotionTags(text)
     .replace(/<#\s*[\d.]+\s*#>/g, '')                 // 停顿标记 <#0.4#>
     .replace(/\(([^)]{1,40})\)/g, (m, inner: string) =>
       VALID_INTERJECTION_TAGS.has(inner.trim().toLowerCase()) ? '' : m) // 动作词，仅删白名单
@@ -458,6 +458,15 @@ export const fetchRemoteAudioBlob = async (sourceUrl: string): Promise<Blob> => 
   }
 };
 
+export interface TtsSynthesisOptions {
+  skipCache?: boolean;
+  signal?: AbortSignal;
+  languageBoost?: string;
+  groupId?: string;
+  emotion?: string;
+  messageLookup?: MessageTtsLookup;
+}
+
 export interface TtsResult {
   /** Playable URL for <audio> — a blob: URL when `blob` is present, otherwise a remote MiniMax CDN URL */
   url: string;
@@ -474,7 +483,7 @@ export async function synthesizeSpeechDetailed(
   text: string,
   char: CharacterProfile,
   apiConfig: APIConfig,
-  options?: { languageBoost?: string; groupId?: string; emotion?: string }
+  options?: TtsSynthesisOptions
 ): Promise<TtsResult> {
   const apiKey = resolveMiniMaxApiKey(apiConfig);
   if (!apiKey) throw new Error('缺少 MiniMax API Key');
@@ -493,7 +502,7 @@ export async function synthesizeSpeechDetailed(
   // build the same payload get the same hash and reuse whichever one synthesized
   // the audio first — across sessions, across apps.
   const cacheKey = buildMiniMaxTtsCacheKey(payload, paramVersion);
-  const cached = await getCachedTts(cacheKey);
+  const cached = await getCachedTts(cacheKey, options?.messageLookup);
   if (cached) {
     return { url: URL.createObjectURL(cached), blob: cached };
   }
@@ -511,7 +520,13 @@ export async function synthesizeSpeechDetailed(
     body: JSON.stringify(payload),
   });
   const data = await res.json();
-  if (!res.ok) throw new Error(data?.error || `TTS 失败 (HTTP ${res.status})`);
+  if (!res.ok) {
+    const rawStr = typeof data === 'string' ? data : (typeof data?.error === 'string' ? data.error : '');
+    const errMsg = /^\s*<(?:!doctype|html|head|body)\b/i.test(rawStr)
+      ? summarizeHtmlErrorBody(rawStr).headline
+      : formatUnknownError(data, '');
+    throw new Error(errMsg || `TTS 失败 (HTTP ${res.status})`);
+  }
 
   // Check MiniMax business-level error (can return HTTP 200 with status_code != 0)
   const baseResp = data?.base_resp;
@@ -541,7 +556,7 @@ export async function synthesizeSpeechDetailed(
   }
   // Persist to the shared cache in the background — the next identical request
   // (same text + voice settings) will be served locally.
-  saveCachedTts(cacheKey, blob).catch(() => { /* ignore */ });
+  if (!options?.messageLookup) saveCachedTts(cacheKey, blob).catch(() => { /* ignore */ });
   return { url: URL.createObjectURL(blob), blob };
 }
 

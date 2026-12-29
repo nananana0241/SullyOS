@@ -4,6 +4,10 @@
 // 建了，到点那条 fire 会拿上一轮的上下文答这一轮的话——不报错、不重试，用户只会觉得
 // 角色突然听不懂人话。下面每条都对着一种具体的坏法。
 import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { createCipheriv, createHash } from 'node:crypto';
+import { gzipSync } from 'node:zlib';
+import { decryptPayload } from '@rei-standard/amsg-server';
+import { FIRE_PACK_VERSION } from '../../../utils/amsgFirePack';
 
 import {
   applyInstantNotificationPolicy,
@@ -11,13 +15,41 @@ import {
   handleInstantChat,
   isInstantChatTask,
 } from './instantChat';
-import { TIME_FRAMING_CONVERSATIONAL } from '../../../utils/timeFramingNote';
+import { TIME_AWARENESS_NOTE, TIME_FRAMING_CONVERSATIONAL } from '../../../utils/timeFramingNote';
 
 const USER_ID = '3637dae1-1461-4444-a747-34e406f67acc';
 const TASK_UUID = '7a1f0b4c-2c9d-4a3e-8b21-9f0f3c5d7e11';
 
-/** 客户端预加密的信封（内容不重要，形状要对）。 */
-const envelope = (tag: string) => ({ iv: `iv-${tag}`, authTag: `tag-${tag}`, encryptedData: `data-${tag}` });
+const MASTER_KEY = 'b'.repeat(64);
+const USER_KEY = createHash('sha256').update(MASTER_KEY + USER_ID).digest('hex');
+const INPUT_PACK = {
+  v: FIRE_PACK_VERSION, template: '角色设定', builtAt: 1784980800000,
+  lastUserMessageAt: 1784980800000, tzId: 'Asia/Tokyo', userTzId: 'Asia/Tokyo', targetName: '用户',
+  pendingTasks: [], scene: null, selfScheduleEnabled: false,
+  chat: { builtAt: 1784980800000, messages: [{ role: 'user', content: '这一轮用户消息' }] },
+};
+/** 真正的 AES-GCM 信封；固定 IV 只用来让测试夹具可比较。 */
+const envelope = (tag: string, value?: unknown) => {
+  const payload = value ?? (tag === 'state' ? { entries: [
+    { namespace: 'amsg:char:c1', key: 'fire_pack', value: JSON.stringify(INPUT_PACK), updatedAt: INPUT_PACK.builtAt },
+    { namespace: 'amsg:char:c1', key: 'limits', value: '{}', updatedAt: INPUT_PACK.builtAt },
+  ] } : tag === 'task' ? { messageType: 'instant', metadata: { charId: 'c1', amsgInstantChat: true } } : { credentials: [] });
+  const iv = createHash('sha256').update(tag).digest().subarray(0, 12);
+  const cipher = createCipheriv('aes-256-gcm', Buffer.from(USER_KEY, 'hex'), iv);
+  const encrypted = Buffer.concat([cipher.update(JSON.stringify(payload), 'utf8'), cipher.final()]);
+  return { iv: iv.toString('base64'), authTag: cipher.getAuthTag().toString('base64'), encryptedData: encrypted.toString('base64') };
+};
+const readForwarded = (call: { body: string }) => decryptPayload(JSON.parse(call.body), USER_KEY);
+const expectBoundInput = async (stateCall: { body: string }, taskCall: { body: string }) => {
+  const state = await readForwarded(stateCall);
+  const task = await readForwarded(taskCall);
+  expect(state.entries.some((entry: any) => entry.key === 'fire_pack')).toBe(false);
+  expect(task.taskInput.firePackRef).toEqual({ namespace: 'amsg:instant-input', key: expect.any(String) });
+  const input = state.entries.find((entry: any) => entry.namespace === task.taskInput.firePackRef.namespace
+    && entry.key === task.taskInput.firePackRef.key);
+  expect(JSON.parse(JSON.parse(input.value).packedFirePack)).toEqual(INPUT_PACK);
+  expect(task.taskInput.firePack).toBeUndefined();
+};
 
 const json = (status: number, body: unknown) =>
   new Response(JSON.stringify(body), {
@@ -30,6 +62,7 @@ const makeUpstream = (opts: {
   clientState?: { status: number; body?: unknown };
   scheduleMessage?: { status: number; body?: unknown };
   llmCredentials?: { status: number; body?: unknown };
+  presence?: { status: number; body?: unknown };
 } = {}) => {
   const calls: Array<{ method: string; path: string; search: string; headers: Record<string, string>; body: string }> = [];
   const reply = (spec: { status: number; body?: unknown } | undefined, fallback: unknown) =>
@@ -44,11 +77,16 @@ const makeUpstream = (opts: {
         headers: Object.fromEntries(request.headers),
         body: await request.text(),
       });
+      if (url.pathname.endsWith('/client-state/presence')) {
+        return reply(opts.presence, { success: true, data: { present: [], missing: [] } });
+      }
       if (url.pathname.endsWith('/client-state')) {
         return reply(opts.clientState, { success: true, data: { upserted: 3, skipped: 0 } });
       }
       if (url.pathname.endsWith('/schedule-message')) {
-        return reply(opts.scheduleMessage, { success: true, data: { uuid: TASK_UUID, id: 42 } });
+        // 上游 instant 任务的受理形状：202 + dispatch（起跳器叫没叫醒）。
+        return json(opts.scheduleMessage?.status ?? 202,
+          opts.scheduleMessage?.body ?? { success: true, data: { uuid: TASK_UUID, id: 42, dispatch: 'kicked' } });
       }
       if (url.pathname.endsWith('/llm-credentials')) {
         return reply(opts.llmCredentials, { success: true, data: { upserted: 1 } });
@@ -57,29 +95,6 @@ const makeUpstream = (opts: {
     }),
   };
   return { upstream, calls, paths: () => calls.map((c) => `${c.method} ${c.path}`) };
-};
-
-/**
- * INSTANT_TICK 绑定的替身。记下叫醒了哪个实例、传了哪个 uuid。
- *
- * `kick` 只负责给 DO 记下 uuid、设 alarm，真正的生成在 alarm 里跑（另一次 invocation，
- * 走 upstream.runTask），所以这条路上根本碰不到 upstream 的执行入口——那是 DO 侧的事，
- * 见 index.ts 的 InstantTickDO。
- */
-const makeTick = (opts: { kick?: () => Promise<unknown> } = {}) => {
-  const kicks: Array<{ instance: string; uuid: string }> = [];
-  return {
-    kicks,
-    INSTANT_TICK: {
-      idFromName: (name: string) => ({ name }),
-      get: (id: { name: string }) => ({
-        kick: async (uuid: string) => {
-          kicks.push({ instance: id.name, uuid });
-          return opts.kick ? opts.kick() : undefined;
-        },
-      }),
-    },
-  };
 };
 
 const post = (
@@ -102,12 +117,10 @@ const run = (args: {
   request: Request;
   env?: Record<string, unknown>;
   upstream: ReturnType<typeof makeUpstream>['upstream'];
-  /** 不传就用一个正常工作的替身；要测「Worker 是旧的」显式传 null。 */
-  tick?: ReturnType<typeof makeTick> | null;
 }) => handleInstantChat({
   request: args.request,
   env: {
-    ...(args.tick === null ? {} : { INSTANT_TICK: (args.tick ?? makeTick()).INSTANT_TICK }),
+    AMSG_MASTER_KEY: MASTER_KEY,
     ...(args.env ?? {}),
   } as any,
   upstream: args.upstream as any,
@@ -212,7 +225,7 @@ describe('POST /instant-chat — gzip 上行', () => {
       body,
     });
 
-  it('压过的请求体解得开，转发出去的还是原来那两个信封', async () => {
+  it('压过的请求体解得开，转发时把本轮输入绑定为独立引用', async () => {
     const { upstream, calls } = makeUpstream();
     const payload = JSON.stringify(validBody());
     const response = await run({
@@ -220,9 +233,7 @@ describe('POST /instant-chat — gzip 上行', () => {
       upstream,
     });
     expect(response.status).toBe(202);
-    // 信封原样搬到上游，一个字段都不能在解压途中掉（转发时信封本身就是整个 body）。
-    expect(JSON.parse(calls[0].body)).toEqual(envelope('state'));
-    expect(JSON.parse(calls[1].body)).toEqual(envelope('task'));
+    await expectBoundInput(calls[0], calls[1]);
   });
 
   // 最要命的一档：`Content-Encoding` 是标准头，链路上的边缘节点会替你把请求体解开
@@ -265,28 +276,25 @@ describe('POST /instant-chat — 严格顺序与失败传播', () => {
     expect(paths()).toEqual(['PUT /client-state']);
   });
 
-  // HTTP ok ≠ 都写进去了：上游按 updatedAt 条件写，被拦的条目在成功体 skippedEntries 里
-  // 点名。fire_pack 被拦（设备时钟回拨过）还落任务的话，fire 会拿旧 chat 段答话——用户
-  // 拿着 202 白等一轮甚至收到答非所问，且无任何报错。
-  it('client-state 200 但 fire_pack 被条件写拦下 → 409 INSTANT_CHAT_STATE_STALE，绝不建任务', async () => {
-    const { upstream, paths } = makeUpstream({
-      clientState: {
-        status: 200,
-        body: {
-          success: true,
-          data: { upserted: 2, skippedEntries: [{ namespace: 'amsg:char:c1', key: 'fire_pack' }] },
-        },
-      },
+  // 独立输入也必须拿到写入确认；即使 HTTP 成功，条件写拒绝仍不能继续建任务。
+  it('client-state 200 但不可变输入被条件写拦下 → 409，绝不建任务', async () => {
+    const { upstream, calls } = makeUpstream();
+    upstream.fetch.mockImplementationOnce(async (request: Request) => {
+      const state = await decryptPayload(await request.json() as any, USER_KEY);
+      const input = state.entries.find((entry: any) => entry.namespace === 'amsg:instant-input');
+      return json(200, { success: true, data: { upserted: 1,
+        skippedEntries: [{ namespace: input.namespace, key: input.key }],
+      } });
     });
     const response = await run({ request: post(validBody()), upstream });
     expect(response.status).toBe(409);
     const body = await response.json() as any;
     expect(body.error.code).toBe('INSTANT_CHAT_STATE_STALE');
     expect(body.error.step).toBe('client-state');
-    expect(paths()).toEqual(['PUT /client-state']);
+    expect(calls).toHaveLength(0);
   });
 
-  it('client-state 200、被拦的只是别的条目（非 fire_pack）→ 照常受理', async () => {
+  it('client-state 200、被拦的只是别的条目（非即时输入）→ 照常受理', async () => {
     const { upstream } = makeUpstream({
       clientState: {
         status: 200,
@@ -317,17 +325,15 @@ describe('POST /instant-chat — 严格顺序与失败传播', () => {
     expect((await response.json() as any).error.code).toBe('INSTANT_CHAT_TASK_UUID_MISSING');
   });
 
-  it('转发带全套加密头：上游照常解密 + 鉴权，包装层不碰用户密钥', async () => {
+  it('转发带全套加密头，重封装后上游照常解密并复验鉴权', async () => {
     const { upstream, calls } = makeUpstream();
     await run({ request: post(validBody()), upstream });
     const state = calls.find((c) => c.path.endsWith('/client-state'))!;
     expect(state.headers['x-user-id']).toBe(USER_ID);
     expect(state.headers['x-payload-encrypted']).toBe('true');
     expect(state.headers['x-encryption-version']).toBe('1');
-    // 信封原样搬运，不重新包一层
-    expect(JSON.parse(state.body)).toEqual(envelope('state'));
     const task = calls.find((c) => c.path.endsWith('/schedule-message'))!;
-    expect(JSON.parse(task.body)).toEqual(envelope('task'));
+    await expectBoundInput(state, task);
   });
 
   it('worker 挂在子路径下时，内部转发跟着挂载点走（上游按后缀匹配）', async () => {
@@ -587,52 +593,47 @@ describe('POST /instant-chat — 只有两次内部转发', () => {
   });
 });
 
-describe('POST /instant-chat — 立即起跳', () => {
-  /**
-   * 实例名就是任务 uuid：一条任务一个 DO 实例，几条聊天同时在跑才不会互相排队。
-   * DO 的 alarm 是一实例一个，共用实例就意味着共用那一个 alarm、只能挨个来。
-   */
-  it('回完 202 之前叫醒 DO，实例名和 uuid 都是这条任务的', async () => {
-    const { upstream } = makeUpstream();
-    const tick = makeTick();
-    const response = await run({ request: post(validBody()), upstream, tick });
-
-    expect(response.status).toBe(202);
-    expect(tick.kicks).toEqual([{ instance: TASK_UUID, uuid: TASK_UUID }]);
+describe('POST /instant-chat — 起跳结果', () => {
+  /** schedule-message 的回执里带上游的起跳结果；其余字段跟默认替身一致。 */
+  const withDispatch = (dispatch: string) => makeUpstream({
+    scheduleMessage: { status: 202, body: { success: true, data: { uuid: TASK_UUID, id: 42, dispatch } } },
   });
 
   /**
-   * 回归守卫：这一跳绝不能再挂回 ctx.waitUntil。
+   * 回归守卫：这一跳绝不能再挂回 ctx.waitUntil，也不能在受理请求里跑生成。
    *
    * waitUntil 的墙钟上限是硬性的 30 秒（从响应发出或客户端断开起算），而一轮带工具
-   * 循环的生成动辄几十秒——挂上去就必被砍在半路，日志里只留一条
-   * 「waitUntil() tasks did not complete」，用户那边表现为「一直等不到回复」。
-   * 生成必须跑在 DO 的 alarm 里（独立 invocation，15 分钟），所以受理这一步只该叫醒
-   * DO：`InstantChatUpstream` 只声明了 fetch，压根没有能把生成拉进当前请求的入口。
+   * 循环的生成动辄几十秒——挂上去就必被砍在半路。生成跑在起跳器的 alarm 里（独立
+   * invocation，15 分钟），叫醒它是上游 schedule-message 落库后的事，所以受理这一步只有
+   * 转发：`InstantChatUpstream` 只声明了 fetch，压根没有能把生成拉进当前请求的入口。
    */
-  it('受理时只发两个转发请求，不碰任何执行入口', async () => {
-    const { upstream, paths } = makeUpstream();
+  it('kicked → 202，只发两个转发请求，不碰任何执行入口', async () => {
+    const { upstream, paths } = withDispatch('kicked');
     const response = await run({ request: post(validBody()), upstream });
     expect(response.status).toBe(202);
+    expect(await response.json()).toEqual({ status: 'accepted', uuid: TASK_UUID });
     expect(paths()).toEqual(['PUT /client-state', 'POST /schedule-message']);
   });
 
-  it('叫醒失败不影响已经回出去的 202（任务已落库，cron 每分钟还会来捡）', async () => {
-    const { upstream } = makeUpstream();
-    const tick = makeTick({ kick: () => Promise.reject(new Error('kick boom')) });
-    const response = await run({ request: post(validBody()), upstream, tick });
+  it('kick_failed 不影响 202（任务已落库，cron 每分钟还会来捡）', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const { upstream } = withDispatch('kick_failed');
+    const response = await run({ request: post(validBody()), upstream });
     expect(response.status).toBe(202);
+    expect(warn).toHaveBeenCalled();
+    warn.mockRestore();
   });
 
   /**
-   * 回归守卫：老版本 Worker（没有 INSTANT_TICK 绑定）必须明说「去更新」。
+   * 回归守卫：没接上起跳器（上游报 not_configured）必须明说「去更新」。
    *
    * 这里刻意不退回 cron 兜底然后照回 202：那条路上没有为即时对话放宽的超时，用户会
    * 对着「正在输入」等很久甚至等不到，而界面上没有任何线索告诉他该做什么。
    */
-  it('没有 INSTANT_TICK 绑定 → 503 且点名要更新 Worker', async () => {
-    const { upstream } = makeUpstream();
-    const response = await run({ request: post(validBody()), upstream, tick: null });
+  it('not_configured → 503 且点名要更新 Worker', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const { upstream } = withDispatch('not_configured');
+    const response = await run({ request: post(validBody()), upstream });
 
     expect(response.status).toBe(503);
     const body = await response.json() as any;
@@ -640,6 +641,7 @@ describe('POST /instant-chat — 立即起跳', () => {
     expect(body.error.message).toContain('更新 Worker');
     // 任务本身是建成了的，uuid 要带回去，别让客户端以为整轮没发生过。
     expect(body.error.uuid).toBe(TASK_UUID);
+    error.mockRestore();
   });
 });
 
@@ -674,6 +676,15 @@ describe('buildInstantTimelyBlock', () => {
     expect(block).toContain(TIME_FRAMING_CONVERSATIONAL);
     // 顺序也钉住：框定必须紧跟在钟点后面（贴在注意力最强的位置才起作用）。
     expect(block.indexOf('现在是')).toBeLessThan(block.indexOf(TIME_FRAMING_CONVERSATIONAL));
+  });
+
+  // 本地报时那一行末尾带着「据此拥有时间观念、别凭空假设时间」，两边同一份常量。
+  it('报时那一行跟本地一样带着时间观念提示（同一份常量）', () => {
+    const block = buildInstantTimelyBlock({ ...base, blocks: [] });
+    expect(block).toContain(`2026年8月1日 周六 早晨 08:00。${TIME_AWARENESS_NOTE}`);
+    expect(block.indexOf(TIME_AWARENESS_NOTE)).toBeLessThan(block.indexOf(TIME_FRAMING_CONVERSATIONAL));
+    expect(buildInstantTimelyBlock({ ...base, timeAwarenessEnabled: false, blocks: ['\n\n【热搜】\n- 某某'] }))
+      .not.toContain(TIME_AWARENESS_NOTE);
   });
 
   it('关了时间感知时框定也一起消失（没有钟就没有要框的东西）', () => {
@@ -789,5 +800,173 @@ describe('applyInstantNotificationPolicy', () => {
   it('除通知策略外一个字段都不添（正文 / metadata 原样保留）', () => {
     const push = applyInstantNotificationPolicy({ message: 'hi', metadata: { directives: [1] } });
     expect(push).toEqual({ message: 'hi', metadata: { directives: [1] } });
+  });
+});
+
+it('large chat input stays out of the task row and is preserved in its unique state record', async () => {
+  const { upstream, calls } = makeUpstream();
+  const content = 'x'.repeat(1_200_000);
+  const pack = { ...INPUT_PACK, chat: { builtAt: INPUT_PACK.builtAt, messages: [{ role: 'user', content }] } };
+  const response = await run({ request: post(validBody({ statePayload: envelope('state', { entries: [
+    { namespace: 'amsg:char:c1', key: 'fire_pack', value: JSON.stringify(pack), updatedAt: pack.builtAt },
+  ] }) })), upstream });
+  expect(response.status).toBe(202);
+  const task = await readForwarded(calls.find(call => call.path.endsWith('/schedule-message'))!);
+  expect(new TextEncoder().encode(JSON.stringify(task)).length).toBeLessThan(10_000);
+  const state = await readForwarded(calls.find(call => call.path.endsWith('/client-state'))!);
+  const ref = task.taskInput.firePackRef;
+  const row = state.entries.find((entry: any) => entry.namespace === ref.namespace && entry.key === ref.key);
+  expect(JSON.parse(JSON.parse(row.value).packedFirePack).chat.messages[0].content).toBe(content);
+});
+
+it('a 200 partial rejection of the immutable input never creates a task', async () => {
+  const { upstream, calls } = makeUpstream();
+  upstream.fetch.mockImplementationOnce(async (request: Request) => {
+    const payload = await decryptPayload(await request.json() as any, USER_KEY);
+    const input = payload.entries.find((entry: any) => entry.namespace === 'amsg:instant-input');
+    return json(200, { success: true, data: { upserted: 1, skipped: 0,
+      rejected: [{ namespace: input.namespace, key: input.key, reason: 'value_too_large' }],
+    } });
+  });
+  const response = await run({ request: post(validBody({ credPayload: envelope('creds') })), upstream });
+  expect(response.status).toBe(409);
+  expect((await response.json() as any).error.code).toBe('INSTANT_CHAT_STATE_FAILED');
+  expect(calls).toHaveLength(0);
+});
+
+it('a 200 failure body cannot advance to credentials or task creation', async () => {
+  const { upstream, calls } = makeUpstream({ clientState: { status: 200, body: { success: false, error: { message: 'write failed' } } } });
+  const response = await run({ request: post(validBody()), upstream });
+  expect(response.status).toBe(502);
+  expect(calls.map(call => call.path)).toEqual(['/client-state']);
+});
+
+describe('POST /instant-chat — 聊天图片查缺', () => {
+  const KEY_A = 'a'.repeat(64);
+  const KEY_B = 'b'.repeat(64);
+  const stateWithBlobs = (chatBlobKeys: unknown) => envelope('state-blobs', {
+    entries: [
+      { namespace: 'amsg:char:c1', key: 'fire_pack', value: JSON.stringify(INPUT_PACK), updatedAt: INPUT_PACK.builtAt },
+    ],
+    chatBlobKeys,
+  });
+
+  it('查缺排在任何写入之前；缺图回 409、点名缺哪几张，一个字节都不落库', async () => {
+    const { upstream, calls, paths } = makeUpstream({
+      presence: { status: 200, body: { success: true, data: { present: [{ key: KEY_A, updatedAt: 1 }], missing: [KEY_B] } } },
+    });
+    const response = await run({
+      request: post(validBody({ statePayload: stateWithBlobs([KEY_A, KEY_B, KEY_A]), credPayload: envelope('cred') })),
+      upstream,
+    });
+    expect(response.status).toBe(409);
+    const body = await response.json() as any;
+    expect(body).toMatchObject({ success: false, error: { code: 'CHAT_BLOBS_MISSING', details: { missing: [KEY_B] } } });
+    // 回归守卫：查缺挪到状态、凭据、建任务之后的话，缺图的这一轮已经把东西写进库了。
+    expect(paths()).toEqual(['POST /client-state/presence']);
+    const query = await readForwarded(calls[0]);
+    expect(query).toEqual({ namespace: 'amsg:chat-blob', keys: [KEY_A, KEY_B], touchOlderThanMs: 24 * 60 * 60 * 1000 });
+    expect(calls[0].headers['x-payload-encrypted']).toBe('true');
+    expect(calls[0].headers['x-encryption-version']).toBe('1');
+  });
+
+  it('不缺 → 照常落库，chatBlobKeys 从转发给上游的状态里摘掉', async () => {
+    const { upstream, calls, paths } = makeUpstream();
+    const response = await run({ request: post(validBody({ statePayload: stateWithBlobs([KEY_A]) })), upstream });
+    expect(response.status).toBe(202);
+    expect(paths()).toEqual(['POST /client-state/presence', 'PUT /client-state', 'POST /schedule-message']);
+    const forwarded = await readForwarded(calls[1]);
+    expect(forwarded.chatBlobKeys).toBeUndefined();
+  });
+
+  it('没带 chatBlobKeys 不查缺（老客户端、没图的轮次）', async () => {
+    const { upstream, paths } = makeUpstream();
+    const response = await run({ request: post(validBody()), upstream });
+    expect(response.status).toBe(202);
+    expect(paths()).not.toContain('POST /client-state/presence');
+  });
+
+  it.each([
+    ['不是数组', 'nope'],
+    ['不是 64 位 hex', ['xyz']],
+    ['大写 hex', ['A'.repeat(64)]],
+    ['超过 200 个', Array.from({ length: 201 }, (_, i) => i.toString(16).padStart(64, '0'))],
+  ])('chatBlobKeys 形状不对（%s）→ 400，什么都不转发', async (_label, keys) => {
+    const { upstream, calls } = makeUpstream();
+    const response = await run({ request: post(validBody({ statePayload: stateWithBlobs(keys) })), upstream });
+    expect(response.status).toBe(400);
+    expect((await response.json() as any).error.code).toBe('INVALID_CHAT_BLOB_KEYS');
+    expect(calls).toHaveLength(0);
+  });
+
+  it('上游查缺失败 → 转述上游的错，不落库', async () => {
+    const { upstream, paths } = makeUpstream({ presence: { status: 404, body: { success: false, error: { code: 'NOT_FOUND' } } } });
+    const response = await run({ request: post(validBody({ statePayload: stateWithBlobs([KEY_A]) })), upstream });
+    expect(response.status).toBe(404);
+    expect((await response.json() as any).error).toMatchObject({ code: 'INSTANT_CHAT_BLOBS_CHECK_FAILED', step: 'client-state-presence' });
+    expect(paths()).toEqual(['POST /client-state/presence']);
+  });
+});
+
+describe('POST /instant-chat — 只带内容哈希的条目', () => {
+  const HASHED = { namespace: 'amsg:char:c1', key: 'tool_pack', valueSha256: 'c'.repeat(64), updatedAt: INPUT_PACK.builtAt };
+  const stateWithHash = (extra: Record<string, unknown> = {}) => envelope('state-hash', {
+    entries: [
+      { namespace: 'amsg:char:c1', key: 'fire_pack', value: JSON.stringify(INPUT_PACK), updatedAt: INPUT_PACK.builtAt },
+      HASHED,
+    ],
+    ...extra,
+  });
+
+  it('先单独核对；云端说对不上 → 409 点名，不写输入、不写凭据、不建任务', async () => {
+    const valueRequired = [{ namespace: HASHED.namespace, key: HASHED.key }];
+    const { upstream, calls, paths } = makeUpstream({ clientState: { status: 200, body: { success: true, data: { upserted: 0, skipped: 0, valueRequired } } } });
+    const response = await run({
+      request: post(validBody({ statePayload: stateWithHash(), credPayload: envelope('cred') })), upstream,
+    });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ error: { code: 'STATE_VALUES_REQUIRED', details: { valueRequired } } });
+    expect(paths()).toEqual(['PUT /client-state']);
+    expect(await readForwarded(calls[0])).toEqual({ entries: [HASHED] });
+  });
+
+  it('都对得上 → 照常落库，哈希条目不再随完整状态转发一遍', async () => {
+    const { upstream, calls, paths } = makeUpstream();
+    const response = await run({ request: post(validBody({ statePayload: stateWithHash() })), upstream });
+    expect(response.status).toBe(202);
+    expect(paths()).toEqual(['PUT /client-state', 'PUT /client-state', 'POST /schedule-message']);
+    const forwarded = await readForwarded(calls[1]);
+    expect(forwarded.entries.map((entry: any) => entry.namespace)).toEqual(['amsg:instant-input']);
+  });
+
+  it('缺图时轮不到核对哈希：这一轮一个字都没写过', async () => {
+    const key = 'a'.repeat(64);
+    const { upstream, paths } = makeUpstream({ presence: { status: 200, body: { success: true, data: { present: [], missing: [key] } } } });
+    const response = await run({ request: post(validBody({ statePayload: stateWithHash({ chatBlobKeys: [key] }) })), upstream });
+    expect((await response.json() as any).error.code).toBe('CHAT_BLOBS_MISSING');
+    expect(paths()).toEqual(['POST /client-state/presence']);
+  });
+
+  it('核对那一步上游出错 → 按云端状态失败报，不落任务', async () => {
+    const { upstream, paths } = makeUpstream({ clientState: { status: 500, body: { success: false, error: { cause: { message: 'D1 挂了' } } } } });
+    const response = await run({ request: post(validBody({ statePayload: stateWithHash() })), upstream });
+    expect(response.status).toBe(500);
+    expect((await response.json() as any).error).toMatchObject({ code: 'INSTANT_CHAT_STATE_FAILED', upstreamLog: 'D1 挂了' });
+    expect(paths()).not.toContain('POST /schedule-message');
+  });
+});
+
+describe('POST /instant-chat — 压缩过的信封', () => {
+  it('解压后超过上限 → 413，错误码和上游各端点一致，什么都不转发', async () => {
+    const { upstream, calls } = makeUpstream();
+    const cipher = createCipheriv('aes-256-gcm', Buffer.from(USER_KEY, 'hex'), Buffer.alloc(12, 7));
+    const encrypted = Buffer.concat([cipher.update(gzipSync(Buffer.alloc(33 * 1024 * 1024, 0x20))), cipher.final()]);
+    const statePayload = {
+      iv: Buffer.alloc(12, 7).toString('base64'), authTag: cipher.getAuthTag().toString('base64'), encryptedData: encrypted.toString('base64'),
+    };
+    const response = await run({ request: post(validBody({ statePayload })), upstream });
+    expect(response.status).toBe(413);
+    expect((await response.json() as any).error.code).toBe('REQUEST_BODY_TOO_LARGE');
+    expect(calls).toHaveLength(0);
   });
 });

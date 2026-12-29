@@ -15,8 +15,8 @@
 
 import { Capacitor, CapacitorHttp } from '@capacitor/core';
 import type { MinimaxRegion } from '../types';
-import { safeResponseJson } from './safeApi';
 import { isStaticWebDeployment } from './staticWebDeployment';
+import { summarizeHtmlErrorBody } from './networkFailureDiagnosis';
 
 type MiniMaxResponseLike = {
   ok: boolean;
@@ -32,6 +32,7 @@ const REGION_BASE_URLS: Record<MinimaxRegion, string> = {
 // Proxy path → upstream endpoint (concatenated with region base).
 const PROXY_ENDPOINTS: Record<string, string> = {
   '/api/minimax/t2a': '/v1/t2a_v2',
+  '/api/minimax/stt': '/v1/speech_to_text',
   '/api/minimax/get-voice': '/v1/get_voice',
   '/api/minimax/music': '/v1/music_generation',
 };
@@ -67,10 +68,23 @@ const getUpstreamUrl = (proxyPath: string, region: MinimaxRegion = currentRegion
   return `${getMinimaxBaseUrl(region)}${endpoint}`;
 };
 
+const parseMinimaxJsonOrError = (raw: string): any => {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return {};
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    const summary = /^\s*<(?:!doctype|html|head|body)\b/i.test(trimmed)
+      ? summarizeHtmlErrorBody(trimmed).headline
+      : trimmed.slice(0, 200);
+    return { error: summary };
+  }
+};
+
 const wrapWebResponse = (response: Response): MiniMaxResponseLike => ({
   ok: response.ok,
   status: response.status,
-  json: async () => safeResponseJson(response.clone()),
+  json: async () => parseMinimaxJsonOrError(await response.clone().text().catch(() => '')),
 });
 
 /**
@@ -161,13 +175,20 @@ const fetchUpstreamWeb = async (
  */
 export async function minimaxFetch(
   proxyPath: string,
-  init: { method?: string; headers?: Record<string, string>; body?: string },
+  init: { method?: string; headers?: Record<string, string>; body?: string; signal?: AbortSignal },
 ): Promise<MiniMaxResponseLike> {
   const region = currentRegion;
   const enrichedInit = { ...init, headers: withRegionHeader(init.headers, region) };
   const url = resolveMinimaxUrl(proxyPath);
 
   if (!isNative()) {
+    // 只有 Vite 开发服务器提供音乐代理。录制可能计费，断线、网关错误或
+    // HTML 响应均不能证明上游没收到请求，不能套用下方的自动重发。
+    if (proxyPath === '/api/minimax/music') {
+      return import.meta.env?.DEV && !shouldBypassWebProxy(proxyPath)
+        ? wrapWebResponse(await fetch(url, enrichedInit))
+        : fetchUpstreamWeb(proxyPath, enrichedInit, region);
+    }
     if (shouldBypassWebProxy(proxyPath)) {
       return fetchUpstreamWeb(proxyPath, enrichedInit, region);
     }
@@ -180,6 +201,7 @@ export async function minimaxFetch(
       }
       return wrapWebResponse(res);
     } catch (error) {
+      if (init.signal?.aborted) throw error;
       if (PROXY_ENDPOINTS[proxyPath]) {
         return fetchUpstreamWeb(proxyPath, enrichedInit, region);
       }
@@ -197,6 +219,8 @@ export async function minimaxFetch(
   return {
     ok: response.status >= 200 && response.status < 300,
     status: response.status,
-    json: async () => response.data,
+    json: async () => typeof response.data === 'string'
+      ? parseMinimaxJsonOrError(response.data)
+      : response.data,
   };
 }

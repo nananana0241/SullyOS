@@ -2,6 +2,22 @@ import type { MemoryFragment } from '../types';
 
 export type MemoryArchiveTree = Record<string, Record<string, MemoryFragment[]>>;
 
+/**
+ * 单日强制归档会替换掉的旧条目：同一天 mood 为 'archive' 或没有 mood 的。
+ * 自动归档的 'palace' 和别的来源（交换日记、自定义 App 写入等带了自己 mood 的）都留着。
+ */
+export const isReplacedByForceArchive = (memory: MemoryFragment, date: string): boolean =>
+    memory.date === date && (memory.mood === 'archive' || !memory.mood);
+
+/**
+ * 单日强制归档写回：在最新的记忆里换掉当天那几条旧归档。
+ * 等待期间被改过或新写入的当天归档留着，与新结果并存，不当成旧内容替换掉。
+ */
+export function replaceForceArchived(latest: MemoryFragment[], fresh: MemoryFragment, atStart: MemoryFragment[]): MemoryFragment[] {
+    const seen = new Map(atStart.map(item => [item.id, item.summary]));
+    return [...latest.filter(item => !(isReplacedByForceArchive(item, fresh.date) && seen.get(item.id) === item.summary)), fresh];
+}
+
 function ensureArchiveMonth(tree: MemoryArchiveTree, monthKey: string): void {
     const match = monthKey.match(/^(\d{4})[-/年](\d{1,2})(?:月)?$/);
     if (!match) return;

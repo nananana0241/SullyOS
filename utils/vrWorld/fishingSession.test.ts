@@ -1,15 +1,18 @@
 import { SAR_STARTING_BALANCE } from './sarEconomy';
+import { unlockFishingClimate } from './fishingClimate';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { runVRSession } from './runSession';
 import { DB } from '../db';
 import { safeFetchJson } from '../safeApi';
 import { buildChatRequestPayload } from '../chatRequestPayload';
 import { createFishingMarketState, ensureActorAccounts, createRequest, readFishingMarketState, saveFishingMarketState } from './fishingMarket';
-import { collectSARLocalBackup, restoreSARLocalBackup } from './sarBackup';
+import { restoreSARLocalBackup } from './sarBackup';
 import { flushFishingDeliveries } from './fishingDelivery';
-import {ensureDinosaurGarden,setGardenVisits,editDino,gardenResidents,findGardenSpace} from './dinosaurGarden';
+import { ensureDinosaurGarden, setGardenVisits, gardenResidents, findGardenSpace } from './dinosaurGarden';
+import { collectSARLocalBackup } from '../../test/fixtures/legacySarBackup';
 const mocks=vi.hoisted(()=>({messages:[] as any[],board:{id:'board',messages:[] as any[],updatedAt:0}}));
 vi.mock('../db',()=>({DB:{
+    getCharacter:vi.fn(async(id:string)=>({id})),
     ensureHomeContextMessages:vi.fn(async()=>{}),
     getVRNovels:vi.fn(async()=>[]),getVRMusicRoom:vi.fn(async()=>null),getEmojis:vi.fn(async()=>[]),getEmojiCategories:vi.fn(async()=>[]),
     getRecentMessagesByCharId:vi.fn(async(id:string)=>mocks.messages.filter(m=>m.charId===id)),getVRCardsByCharId:vi.fn(async(id:string)=>mocks.messages.filter(m=>m.charId===id)),getVRMarketEventIds:vi.fn(async(id:string)=>mocks.messages.filter(m=>m.charId===id).map(m=>m.metadata?.marketEventId).filter(Boolean)),
@@ -18,7 +21,7 @@ vi.mock('../db',()=>({DB:{
     saveMessage:vi.fn(async(m:any)=>{mocks.messages.push(m);return 1;}),getVRGuestbook:vi.fn(async()=>mocks.board),saveVRGuestbook:vi.fn(async(b:any)=>{mocks.board=b;}),
 }}));
 vi.mock('../chatRequestPayload',()=>({buildChatRequestPayload:vi.fn(async()=>({systemPrompt:'ORIGINAL PERSONA',cleanedApiMessages:[]}))}));
-vi.mock('../safeApi',()=>({safeFetchJson:vi.fn()}));
+vi.mock('../safeApi',async importOriginal=>({...await importOriginal<typeof import('../safeApi')>(),safeFetchJson:vi.fn()}));
 vi.mock('../memoryPalace/autoArchive',()=>({processNewMessagesWithAutoArchive:vi.fn(async()=>{})}));
 vi.mock('../../context/MusicContext',()=>({loadMusicCfgStandalone:vi.fn(()=>({}))}));
 vi.mock('./vrApi',()=>({getVRApi:vi.fn(async()=>null),logVRApiCall:vi.fn()}));
@@ -80,6 +83,18 @@ it('manual module-shop invitation stays in the shop even when automatic SAR is d
     expect(readFishingMarketState().fishingTrips||[]).toHaveLength(0);
 });
 
+it('角色足迹写库失败不中断这一趟，也不走 console.error 点亮报错胶囊',async()=>{
+    vi.spyOn(Math,'random').mockReturnValue(0);
+    answer('<ACTIVITY>看了看模块。</ACTIVITY><NOTE>有点意思。</NOTE><BUY>NO</BUY><USE_ON_USER>NO</USE_ON_USER>');
+    const errorLog=vi.spyOn(console,'error');
+    vi.spyOn(console,'warn').mockImplementation(()=>{});
+    const updateCharacter=vi.fn().mockRejectedValue(new Error('磁盘已满'));
+    expect(await runVRSession({...deps,updateCharacter,forcedSARActivity:'module-shop'})).toMatchObject({ok:true});
+    expect(updateCharacter).toHaveBeenCalled();
+    expect(mocks.messages.at(-1).metadata.sarModuleShop).toBeDefined();
+    expect(errorLog).not.toHaveBeenCalled();
+});
+
 it('manual cabinet invitation cannot randomly turn into fishing',async()=>{
     vi.spyOn(Math,'random').mockReturnValue(0);
     answer(JSON.stringify({title:'芯片测试',story:'一场临时芯片故事。',notes:'收好随笔。'}));
@@ -91,6 +106,17 @@ it('manual cabinet invitation cannot randomly turn into fishing',async()=>{
 it('a disconnected character cannot be started even through a manual entry',async()=>{
     expect(await runVRSession({...deps,char:{...a,vrState:{...a.vrState,enabled:false}},forcedSARActivity:'market'})).toMatchObject({ok:false,reason:'not-enabled'});
     expect(safeFetchJson).not.toHaveBeenCalled();
+});
+it('角色钓鱼只把水域的人造气候作为游戏事实传给模型和活动卡', async () => {
+    saveFishingMarketState(unlockFishingClimate(readFishingMarketState()));
+    answer(JSON.stringify({ disposition: 'keep', reaction: '雪落在鱼线上。', shareToUser: null }));
+    expect((await runVRSession({ ...deps, forcedSARActivity: 'fishing' })).ok).toBe(true);
+    const body = JSON.parse((vi.mocked(safeFetchJson).mock.calls[0][1] as any).body);
+    expect(body.messages.at(-1).content).toContain('人造气候，不代表现实');
+    const card = mocks.messages.find(m => m.metadata?.fishing);
+    expect(card.content).toContain('人造气候，不代表现实');
+    expect(card.metadata.fishing).toMatchObject({ weatherSource: 'artificial', weatherLabel: '降雪' });
+    expect(readFishingMarketState().fishingClimate?.used).toBe(0);
 });
 it('one fishing call keeps the rolled catch, sends actual chat and announces personal unlock',async()=>{
     answer(JSON.stringify({disposition:'keep',reaction:'这条很漂亮。',shareToUser:{text:'快看，我钓到了！'}}));
@@ -132,7 +158,7 @@ it('API failure retains exactly one catch and retries the same snapshot',async()
     vi.mocked(safeFetchJson).mockRejectedValueOnce(Error('offline'));
     expect((await runVRSession({...deps,forcedSARActivity:'fishing'})).ok).toBe(false);
     const before=readFishingMarketState();expect(before.inventory).toHaveLength(1);expect(before.fishingTrips![0].status).toBe('pending');
-    answer(JSON.stringify({disposition:'keep',reaction:'先留下。',shareToUser:null}));
+    vi.mocked(safeFetchJson).mockResolvedValueOnce({choices:[{message:{content:[{type:'text',text:'决定如下：\n```json\n{"disposition":" KEEP ","reaction":"先留下。",}\n```'}]}}]});
     expect((await runVRSession({...deps,forcedSARActivity:'fishing'})).ok).toBe(true);
     const after=readFishingMarketState();expect(after.inventory[0]).toEqual(before.inventory[0]);expect(after.inventory).toHaveLength(1);expect(after.collectionEntries![0].acquisitionIds).toHaveLength(1);
     expect(mocks.board.messages).toHaveLength(1);expect(safeFetchJson).toHaveBeenCalledTimes(2);
@@ -140,7 +166,7 @@ it('API failure retains exactly one catch and retries the same snapshot',async()
 it('invalid JSON retains pending catch, and a model cannot release clay or invoke market',async()=>{
     vi.spyOn(Math,'random').mockReturnValue(.99999);
     answer(JSON.stringify({disposition:'release',reaction:'放回去',shareToUser:null}));
-    expect((await runVRSession({...deps,forcedSARActivity:'fishing'})).ok).toBe(false);
+    expect(await runVRSession({...deps,forcedSARActivity:'fishing'})).toMatchObject({ok:false,reason:'fishing-settlement',detail:'橡皮泥模型不能放生'});
     const id=readFishingMarketState().inventory[0].id;
     answer(JSON.stringify({disposition:'market',reaction:'卖了',shareToUser:null}));
     expect((await runVRSession({...deps,forcedSARActivity:'fishing'})).ok).toBe(false);

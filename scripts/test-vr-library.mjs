@@ -73,11 +73,11 @@ try {
         await page.locator('.vrl-readers summary').click();
     }
     // Both the category registry and book assignments participate in the existing backup format.
-    const backup=await page.evaluate(async()=>{const {DB}=await import('/utils/db.ts');const b=await DB.exportFullData();return {categories:b.vrSettings.find(x=>x.id==='library-categories-v1'),book:b.vrNovels.find(x=>x.title==='新归入的小说'),char:b.characters.find(x=>x.id==='qa-reader')};});
+    const backup=await page.evaluate(async()=>{const {readSpaceArchive}=await import('/test/helpers/spaceArchive.ts'),{exportUserSpaces}=await import('/utils/userSpaceBackup.ts');const {rows}=await readSpaceArchive(await exportUserSpaces('text_only','current'));return {categories:rows('vr_settings').find(x=>x.id==='library-categories-v1'),book:rows('vr_novels').find(x=>x.title==='新归入的小说'),char:rows('characters').find(x=>x.id==='qa-reader')};});
     assert.equal(backup.categories.categories.find(x=>x.id===snapshot.categories[0].id).name,'网络小说');
     assert.equal(backup.book.categoryId,backup.char.vrState.preferredNovelCategoryIds[0]);
     // Removing a category moves its books to Uncategorized and never widens reading scope.
-    await btn('分类').click();await page.locator('.vrl-category-row').filter({hasText:'网络小说'}).getByRole('button',{name:'移除分类'}).click();
+    await btn('分类').click();await page.locator('.vrl-category-row').filter({hasText:'网络小说'}).getByRole('button',{name:'移除分类'}).click();await page.getByRole('dialog').getByRole('button',{name:'移除分类',exact:true}).click();
     await page.waitForFunction(async()=>{const {DB}=await import('/utils/db.ts');return !(await DB.getVRLibraryCategories()).some(c=>c.name==='网络小说');});
     const empty=await page.evaluate(async()=>{const {DB}=await import('/utils/db.ts'),{readableNovels}=await import('/utils/vrWorld/library.ts');return readableNovels(await DB.getVRNovels(),(await DB.getAllCharacters()).find(c=>c.id==='qa-reader')).length;});assert.equal(empty,0);
     assert.deepEqual(errors,[]);

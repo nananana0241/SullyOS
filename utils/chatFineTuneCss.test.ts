@@ -9,6 +9,15 @@ describe('buildChatFineTuneCss', () => {
         expect(buildChatFineTuneCss({ chatAvatarVisibility: 'both', chatAvatarPlacement: 'beside', chatAvatarAlign: 'bottom', chatAvatarOffsetY: 0, chatBubbleFontSize: 0, chatBubbleLineHeight: 0, chatBubbleIndent: 0 })).toBe('');
     });
 
+    it('数值字段写成字符串时按未设置处理，带不进别的规则', () => {
+        const evil = '0px)} html{display:none} .x{transform:translateY(0' as any;
+        const fields = { chatAvatarOffsetY: evil, chatBubbleIndent: evil, chatBubbleFontSize: evil, chatBubbleLineHeight: evil };
+        expect(buildChatFineTuneCss(fields)).toBe('');
+        expect(buildChatFineTuneCss({ ...fields, chatAvatarAlign: 'center', chatAvatarLayoutManual: true })).toBe(buildChatFineTuneCss({ chatAvatarAlign: 'center', chatAvatarLayoutManual: true }));
+        expect(buildChatFineTuneCss({ chatAvatarOffsetY: Infinity, chatBubbleFontSize: NaN })).toBe('');
+        expect(buildChatFineTuneCss({ chatAvatarOffsetY: -3, chatBubbleFontSize: 15 })).toMatch(/translateY\(-3px\)[\s\S]*font-size: 15px/);
+    });
+
     it('隐藏角色侧头像只影响 justify-start；贴边只收隐藏侧空位', () => {
         const css = buildChatFineTuneCss({ chatAvatarVisibility: 'hide_ai', chatSnapToEdge: true });
         expect(css).toContain('.group.justify-start > [class~="absolute"][class~="z-0"] { display: none');
@@ -21,7 +30,7 @@ describe('buildChatFineTuneCss', () => {
         const css = buildChatFineTuneCss({ chatAvatarPlacement: 'above_group' });
         expect(css).toContain('.sully-chat-turn-avatar-slot { display: block !important;');
         expect(css).toContain('.sully-chat-message-avatar { display: none !important;');
-        expect(css).toContain('padding-top: calc(var(--sully-chat-message-avatar-size, 36px) + 8px) !important;');
+        expect(css).toContain('padding-top: calc(var(--sully-chat-message-avatar-size, 36px) + var(--sully-chat-avatar-time-space, 0px) + 8px) !important;');
         expect(css).toContain('.sully-chat-message-content:not(.sully-html-wrap) { margin-left: 0 !important; margin-right: 0 !important; }');
     });
 
@@ -55,13 +64,31 @@ describe('buildChatFineTuneCss', () => {
         expect(css).toContain('translateY(calc(-50% + 4px))');
     });
 
-    it('字号/行距走社区版四层选择器，内联元素 inherit', () => {
+    it('字号/行距走社区版四层选择器，内联元素 inherit，并进独立优先级层压过白框字号', () => {
         const css = buildChatFineTuneCss({ chatBubbleFontSize: 14, chatBubbleLineHeight: 1.5 });
+        expect(css).toContain('@layer sully-fine-tune-text');
         expect(css).toContain('.sully-bubble-ai > div[class~="select-text"]');
         expect(css).toContain('font-size: 14px !important;');
         expect(css).toContain('line-height: 1.5 !important;');
         expect(css).toContain('font-size: inherit !important;');
         expect(css).toContain('[class*="text-[13px]"]');
+    });
+
+    it('手动显示时间戳只覆写时间节点显隐，不触碰头像和引用消息', () => {
+        const alwaysCss = buildChatFineTuneCss({ chatTimestampLayoutManual: true, chatShowTimestamp: 'always' });
+        expect(alwaysCss).toContain('@layer sully-manual-timestamp');
+        expect(alwaysCss).toContain('.sully-chat-timestamp-slot');
+        expect(alwaysCss).toContain('.sully-chat-time-divider');
+        expect(alwaysCss).toContain('opacity: 1 !important;');
+        expect(alwaysCss).not.toContain('sully-chat-message-avatar');
+        expect(alwaysCss).not.toContain('sully-chat-avatar-wrap');
+        expect(alwaysCss).not.toContain('sully-chat-reply');
+
+        const hoverCss = buildChatFineTuneCss({ chatTimestampLayoutManual: true, chatShowTimestamp: 'hover' });
+        expect(hoverCss).toContain('@layer sully-manual-timestamp');
+        expect(hoverCss).toContain('.sully-chat-message:hover .sully-chat-timestamp');
+
+        expect(buildChatFineTuneCss({ chatTimestampLayoutManual: true, chatShowTimestamp: 'never' })).toBe('');
     });
 
     it('合并结果直接可喂给 buildChatFineTuneCss（角色覆盖后按覆盖值出 CSS）', () => {

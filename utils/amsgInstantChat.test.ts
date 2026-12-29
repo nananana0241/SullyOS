@@ -10,14 +10,17 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 
 const TEST_USER_ID = '3f2b1c8a-9d4e-4a1b-8c2d-000000000009';
 
-// _encrypt 换成「原样返回明文」，测里才读得到两个信封里到底装了什么。
+// encryptPayload 换成「原样返回明文」，测里才读得到两个信封里到底装了什么。
 const { reiClient } = vi.hoisted(() => ({
   reiClient: {
     init: vi.fn().mockResolvedValue(undefined),
-    _encrypt: vi.fn(async (plaintext: string) => ({
-      iv: 'iv', authTag: 'tag', encryptedData: plaintext,
+    encryptPayload: vi.fn(async (payload: unknown) => ({
+      iv: 'iv', authTag: 'tag', encryptedData: JSON.stringify(payload),
     })),
+    getKnownServerFeatures: (): string[] | null => null,
+    setServerFeatures: () => {},
     putClientState: vi.fn(),
+    syncClientState(entries: any): any { return this.putClientState(entries); },
     getClientState: vi.fn(),
   },
 }));
@@ -54,7 +57,8 @@ const { storeState } = vi.hoisted(() => ({
     markedNotices: [] as Array<{ charId: string; ids: string[] }>,
   },
 }));
-vi.mock('./activeMsgStore', () => ({
+vi.mock('./activeMsgStore', async () => ({
+  isInstantChatSwitchedOn: (await vi.importActual<typeof import('./activeMsgStore')>('./activeMsgStore')).isInstantChatSwitchedOn,
   ActiveMsgStore: {
     ensureUserId: async () => TEST_USER_ID,
     getGlobalConfig: async () => {
@@ -75,13 +79,13 @@ import {
   AMSG_INSTANT_CHAT_PENDING_LS_KEY,
   AMSG_INSTANT_CHAT_STAGED_NOTICES_LS_KEY,
   AMSG_OUTBOX_ADOPTED_LS_KEY,
-  OUTBOX_BACKFILL_MAX_AGE_MS,
   clearInstantChatPending,
   discardInstantChatExpiredNotices,
   drainOutbox,
   failInstantChatPending,
   getInstantChatPending,
   getStagedInstantChatExpiredNotices,
+  hasWorkerUnreachableXhs,
   isInstantChatReady,
   INSTANT_CHAT_REPROBE_TIMEOUT_MS,
   resetInstantChatReprobeCooldown,
@@ -91,10 +95,16 @@ import {
   setInstantChatPending,
   settleInstantChatApiLog,
   settleInstantChatExpiredNotices,
+  settleLateCloudEmotionEvalLog,
   stageInstantChatExpiredNotices,
 } from './amsgInstantChat';
 import { FIRE_PACK_VERSION, unpackStateValue } from './amsgFirePack';
 import { AMSG_BUNDLE_VERSION } from './amsgBundleVersion';
+import { CHAT_ASSEMBLED_BUDGET_BYTES, CHAT_BLOB_PART_BYTES } from './amsgChatBlobs';
+import { randomBytes } from 'node:crypto';
+import { gunzipSync } from 'node:zlib';
+
+const utf8Bytes = (text: string) => new TextEncoder().encode(text).length;
 import { ActiveMsgStore } from './activeMsgStore';
 import type { AmsgSarModuleSnapshot } from './vrWorld/sarEnvelopeCore';
 import { ChatPrompts } from './chatPrompts';
@@ -138,6 +148,8 @@ beforeEach(() => {
   storeState.config = {
     userId: TEST_USER_ID,
     workerUrl: 'https://amsg.example.workers.dev',
+    // 存量版本是记给哪台 Worker 的（体检时一并写下）；默认就是当前这台。
+    anthropicMessagesWorkerUrl: 'https://amsg.example.workers.dev',
     serverToken: '',
     instantChatEnabled: true,
   };
@@ -183,10 +195,10 @@ describe('POST /instant-chat 的形状', () => {
     expect(headers.get('X-Encryption-Version')).toBeNull();
   });
 
-  it('任务行型是 auto + none，身份标着 instant', async () => {
+  it('任务行型是 instant + none，身份标着 instant', async () => {
     const { task } = await postOnce([{ role: 'user', content: '在吗' }]);
-    // 'instant' 在上游是「当场跑完」的行型，走不到 fire hooks，chat 段就白传了。
-    expect(task.messageType).toBe('auto');
+    // instant：上游落库即回 202、叫醒起跳器，生成在后台走 fire hooks 那条链。
+    expect(task.messageType).toBe('instant');
     expect(task.recurrenceType).toBe('none');
     // 标着 instant-chat 而不是 chat：面板对账靠这个标签把「用户正等着的这一轮」
     // 跟定时任务的行分开，不然它会被当成排程补进任务清单。
@@ -199,9 +211,10 @@ describe('POST /instant-chat 的形状', () => {
     expect(task.metadata.amsgExpirePolicy).toBeUndefined();
   });
 
-  it('immediate: true 且不带 firstSendTime（落库即到期，慢机吃提前量的 400 无从发生）', async () => {
+  // 回归守卫：上游拒收 instant 再带 immediate（400），firstSendTime 也不该带——慢机吃提前量的 400 无从发生。
+  it('不带 immediate，也不带 firstSendTime（instant 落库即到期）', async () => {
     const { task } = await postOnce([{ role: 'user', content: '在吗' }]);
-    expect(task.immediate).toBe(true);
+    expect(task).not.toHaveProperty('immediate');
     expect(task.firstSendTime).toBeUndefined();
   });
 
@@ -407,20 +420,20 @@ describe('POST /instant-chat 的形状', () => {
   it('只剩最新那条还是超预算 → 抛错，不悄悄把当前这轮截断', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     await expect(postOnce([imageMessage('user', 4096, '一张巨图')]))
-      .rejects.toThrow(/图片太大/);
+      .rejects.toThrow(/图片过大/);
     warn.mockRestore();
   });
 
   // ── 超预算的报错要说真话 ──
   // 拍平循环只压得动图片；纯文本本身就超限（长角色卡 + 世界书 + 近史）时它一条也压
   // 不掉。以前这条路也报「图片太大…删掉图片再发」——用户没有图可删，照着做永远修不好。
-  it('纯文本就超预算 → 报「上下文太大」，一个字不提图片', async () => {
+  it('纯文本就超预算 → 报「上下文过大」，一个字不提图片', async () => {
     const err = await postOnce([
       { role: 'system', content: 'A'.repeat(3 * 1024 * 1024) },
       { role: 'user', content: '在吗' },
     ]).catch((e) => e);
     expect(err).toBeInstanceOf(Error);
-    expect(err.message).toContain('上下文太大');
+    expect(err.message).toContain('上下文过大');
     // 回归守卫：旧文案叫用户删图，纯文本轮里没有图可删
     expect(err.message).not.toContain('图片');
   });
@@ -431,10 +444,302 @@ describe('POST /instant-chat 的形状', () => {
       imageMessage('user', 16, '顺手带的小图'),
     ]).catch((e) => e);
     expect(err).toBeInstanceOf(Error);
-    expect(err.message).toContain('上下文太大');
+    expect(err.message).toContain('上下文过大');
     expect(err.message).not.toContain('图片');
   });
 
+});
+
+// 图片外置（docs/amsg2-chat-blobs.md）：Worker 认这一版时，图片换成令牌、云端缺哪张补哪张。
+describe('即时对话的图片按哈希外置', () => {
+  const BLOB_KB = 16;
+  const imageMessage = (role: string, kb: number, text: string, fill = 'A') => ({
+    role,
+    content: [
+      { type: 'text', text },
+      { type: 'image_url', image_url: { url: `data:image/png;base64,${fill.repeat(kb * 1024)}` } },
+    ],
+  });
+  const MB = 1024 * 1024;
+
+  type Reply = { status: number; body?: unknown; html?: string };
+  /** 补传那一跳（PUT /client-state）怎么回；默认成功。 */
+  let blobReply: (key: string, nth: number) => Reply = () => ({ status: 200, body: { success: true, data: { upserted: 1, skipped: 0 } } });
+  let uploads: Array<{ namespace: string; key: string; value: string }> = [];
+  const toResponse = (reply: Reply) => ({
+    status: reply.status, ok: reply.status >= 200 && reply.status < 300,
+    json: async () => { if (reply.html) throw new SyntaxError('Unexpected token \'<\''); return reply.body; },
+    text: async () => reply.html ?? JSON.stringify(reply.body),
+    headers: { get: () => (reply.html ? 'text/html' : 'application/json') },
+  } as any);
+  const readBody = (body: unknown) => (typeof body === 'string'
+    ? body : gunzipSync(Buffer.from(body as ArrayBuffer)).toString('utf8'));
+
+  /** /instant-chat 按顺序回 responses（最后一个重复用）；PUT /client-state 交给 blobReply；其余 404。 */
+  const mockSequence = (responses: Reply[]) => {
+    const posts: Array<{ state: any }> = [];
+    uploads = [];
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit) => {
+      if (String(url).includes('/instant-chat')) {
+        const body = JSON.parse(String(init.body));
+        posts.push({ state: JSON.parse(body.statePayload.encryptedData) });
+        return toResponse(responses[Math.min(posts.length - 1, responses.length - 1)]);
+      }
+      if (String(url).endsWith('/client-state') && init.method === 'PUT') {
+        const headers = new Headers(init.headers);
+        expect(headers.get('X-Payload-Encrypted')).toBe('true');
+        const [entry] = JSON.parse(JSON.parse(readBody(init.body)).encryptedData).entries;
+        uploads.push(entry);
+        return toResponse(blobReply(entry.key, uploads.filter((u) => u.key === entry.key).length));
+      }
+      return toResponse({ status: 404, body: { success: false } });
+    }));
+    return posts;
+  };
+  const accepted = { status: 202, body: { status: 'accepted', uuid: 'uuid-blob' } };
+  const missing = (keys: string[]) => ({
+    status: 409,
+    body: { success: false, error: { code: 'CHAT_BLOBS_MISSING', message: '缺图', details: { missing: keys } } },
+  });
+  const busyHtml = { status: 503, html: '<!DOCTYPE html><html><head><title>Worker exceeded resource limits</title></head><body>1102</body></html>' };
+  const chatOf = async (state: any) => {
+    const entry = state.entries.find((e: any) => e.key === 'fire_pack');
+    return JSON.parse(await unpackStateValue(entry.value)).chat;
+  };
+  const send = (chatMessages: Array<{ role: string; content: unknown }>, signal?: AbortSignal) => ActiveMsgClient.sendInstantChat({
+    char: CHAR, chatMessages, api: API, userProfile: USER, groups: [], realtimeConfig: {} as any,
+    ...(signal ? { signal } : {}),
+  });
+  /** 先发一轮拿到这几张图的哈希（云端说缺的就是它们）。 */
+  const keysOf = async (messages: Array<{ role: string; content: unknown }>) => {
+    const posts = mockSequence([accepted]);
+    await send(messages);
+    return posts[0].state.chatBlobKeys as string[];
+  };
+
+  beforeEach(() => {
+    stubFirePackDeps();
+    storeState.config = { ...storeState.config, workerBundleVersion: AMSG_BUNDLE_VERSION };
+    blobReply = () => ({ status: 200, body: { success: true, data: { upserted: 1, skipped: 0 } } });
+  });
+  afterEach(() => { vi.useRealTimers(); });
+
+  it('fire_pack 的 chat 段只带令牌，state 带上本轮引用的哈希（同图只算一份）', async () => {
+    const posts = mockSequence([accepted]);
+    await send([
+      imageMessage('user', BLOB_KB, '老图'),
+      imageMessage('assistant', BLOB_KB, '同一张又发了一次'),
+      imageMessage('user', BLOB_KB, '新图', 'B'),
+    ]);
+    const { state } = posts[0];
+    const chat = await chatOf(state);
+    expect(JSON.stringify(chat.messages)).not.toContain('AAAA');
+    expect(chat.messages[0].content[1].image_url.url).toMatch(/^amsgblob:[0-9a-f]{64}$/);
+    expect(state.chatBlobKeys).toHaveLength(2);
+    expect(state.chatBlobKeys).toContain(chat.messages[2].content[1].image_url.url.slice('amsgblob:'.length));
+    // 云端没说缺，就一张都不传
+    expect(uploads).toHaveLength(0);
+  });
+
+  it('没有图就不带 chatBlobKeys', async () => {
+    const posts = mockSequence([accepted]);
+    await send([{ role: 'user', content: '在吗' }]);
+    expect(posts[0].state.chatBlobKeys).toBeUndefined();
+  });
+
+  it('409 缺图 → 逐张补传（一张一个请求）→ 重发成功', async () => {
+    const messages = [imageMessage('user', BLOB_KB, '一', 'C'), imageMessage('user', BLOB_KB, '二', 'D')];
+    const keys = await keysOf(messages);
+    const posts = mockSequence([missing(keys), accepted]);
+    const result = await send(messages);
+    expect(result.uuid).toBe('uuid-blob');
+    expect(posts).toHaveLength(2);
+    expect(uploads.map((e) => e.key)).toEqual(keys);
+    expect(uploads.every((e) => e.namespace === 'amsg:chat-blob')).toBe(true);
+    expect(uploads[0].value).toBe(messages[0].content[1]!.image_url!.url);
+    // 图片的信封里不压（Worker 解压要花 CPU，省不下多少），其余信封照 SDK 自动判断。
+    const gzipOf = (match: (payload: any) => boolean) => reiClient.encryptPayload.mock.calls
+      .filter(([payload]) => match(payload)).map((call) => (call as unknown[])[1] as { gzip?: boolean });
+    const isBlob = (payload: any) => payload.entries?.[0]?.namespace === 'amsg:chat-blob';
+    expect(gzipOf(isBlob).every((options) => options?.gzip === false)).toBe(true);
+    expect(gzipOf((payload) => !isBlob(payload)).every((options) => options?.gzip !== false)).toBe(true);
+  });
+
+  it('被条件写跳过（云端已有同一份）算成功；被点名拒掉的把原因念出来', async () => {
+    const messages = [imageMessage('user', BLOB_KB, '一', 'E')];
+    const keys = await keysOf(messages);
+
+    mockSequence([missing(keys), accepted]);
+    blobReply = (key) => ({ status: 200, body: { success: true, data: { upserted: 0, skipped: 1, skippedEntries: [{ namespace: 'amsg:chat-blob', key }] } } });
+    await expect(send(messages)).resolves.toMatchObject({ uuid: 'uuid-blob' });
+
+    mockSequence([missing(keys), accepted]);
+    blobReply = (key) => ({
+      status: 200,
+      body: { success: true, data: { upserted: 0, skipped: 0, rejected: [{ index: 0, key, code: 'STATE_VALUE_TOO_LARGE', message: '超过单条总上限' }] } },
+    });
+    await expect(send(messages)).rejects.toThrow(/超过单条总上限/);
+  });
+
+  it('补传之后重发仍然 409 → 按失败报错，不再来回补', async () => {
+    const messages = [imageMessage('user', BLOB_KB, '一', 'F')];
+    const keys = await keysOf(messages);
+    const posts = mockSequence([missing(keys)]);
+    await expect(send(messages)).rejects.toThrow(/仍提示缺少图片/);
+    expect(posts).toHaveLength(2);
+    expect(uploads).toHaveLength(1);
+  });
+
+  it('补传途中中止：后面的图不再传，也不重发', async () => {
+    const messages = [imageMessage('user', BLOB_KB, '一', 'G'), imageMessage('user', BLOB_KB, '二', 'H')];
+    const keys = await keysOf(messages);
+    const controller = new AbortController();
+    const posts = mockSequence([missing(keys), accepted]);
+    blobReply = () => {
+      controller.abort();
+      return { status: 200, body: { success: true, data: { upserted: 1, skipped: 0 } } };
+    };
+    await expect(send(messages, controller.signal)).rejects.toThrow();
+    expect(uploads).toHaveLength(1);
+    expect(posts).toHaveLength(1);
+  });
+
+  // ── 补传撞上 503（免费套餐计算额度用尽，平台回 HTML 错误页）──
+
+  // 哈希、加解密走真实的异步，要多久看机器忙不忙：等结果时一轮一轮让出去，直到条件成立，不数次数。
+  const nextTurn = globalThis.setImmediate;
+  const turnUntil = async (ready: () => boolean) => { while (!ready()) await new Promise((resolve) => nextTurn(resolve)); };
+
+  /** 跑一轮会补传的发送；停在退避上才拨假定时器，拨到这次退避结束。 */
+  const sendWithClock = async (messages: Array<{ role: string; content: unknown }>) => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    let outcome: { value?: unknown; error?: any } | undefined;
+    void send(messages).then((value) => { outcome = { value }; }, (error) => { outcome = { error }; });
+    for (;;) {
+      await turnUntil(() => !!outcome || vi.getTimerCount() > 0);
+      if (outcome) return outcome;
+      await vi.advanceTimersToNextTimerAsync();
+    }
+  };
+
+  it('503 一次后等 10 秒重传这一张，成功就照常重发', async () => {
+    const messages = [imageMessage('user', BLOB_KB, '一', 'I')];
+    const keys = await keysOf(messages);
+    mockSequence([missing(keys), accepted]);
+    blobReply = (_key, nth) => (nth === 1 ? busyHtml : { status: 200, body: { success: true, data: { upserted: 1, skipped: 0 } } });
+    const outcome = await sendWithClock(messages);
+    expect(outcome.error).toBeUndefined();
+    expect(uploads).toHaveLength(2);
+  });
+
+  it('连着 503 用完三次退避 → 说人话报错，不漏出 HTML 或解析错误', async () => {
+    const messages = [imageMessage('user', BLOB_KB, '一', 'J')];
+    const keys = await keysOf(messages);
+    const posts = mockSequence([missing(keys), accepted]);
+    blobReply = () => busyHtml;
+    const outcome = await sendWithClock(messages);
+    expect(outcome.error?.message).toContain('云端暂时无法处理');
+    expect(outcome.error?.message).not.toMatch(/HTML|Unexpected token|503|网页/);
+    // 首传 + 三次退避，内层不再叠加快速重试
+    expect(uploads).toHaveLength(4);
+    expect(posts).toHaveLength(1);
+  });
+
+  it('退避等待中被中止 → 立刻停下，不再传', async () => {
+    const messages = [imageMessage('user', BLOB_KB, '一', 'K')];
+    const keys = await keysOf(messages);
+    mockSequence([missing(keys), accepted]);
+    blobReply = () => busyHtml;
+    const controller = new AbortController();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const outcome = send(messages, controller.signal).then(() => null, (error) => error);
+    await turnUntil(() => vi.getTimerCount() > 0); // 已经收到 503、停在退避上
+    expect(uploads).toHaveLength(1);
+    controller.abort();
+    const error = await outcome;
+    expect(error?.name).toBe('AbortError');
+    expect(uploads).toHaveLength(1);
+  });
+
+  it('多张里只有中间那张 503：前后两张各只传一次', async () => {
+    const messages = [imageMessage('user', BLOB_KB, '一', 'L'), imageMessage('user', BLOB_KB, '二', 'M'), imageMessage('user', BLOB_KB, '三', 'N')];
+    const keys = await keysOf(messages);
+    mockSequence([missing(keys), accepted]);
+    blobReply = (key, nth) => (key === keys[1] && nth === 1 ? busyHtml : { status: 200, body: { success: true, data: { upserted: 1, skipped: 0 } } });
+    const outcome = await sendWithClock(messages);
+    expect(outcome.error).toBeUndefined();
+    expect(uploads.map((e) => e.key)).toEqual([keys[0], keys[1], keys[1], keys[2]]);
+  });
+
+  it('Worker 版本不够 → 整条走老路：图片内联、不带 chatBlobKeys、仍按 2 MiB 拍平', async () => {
+    storeState.config = { ...storeState.config, workerBundleVersion: '2026-12-01' };
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const posts = mockSequence([accepted]);
+    await send([
+      imageMessage('user', 1024, '第一张'),
+      imageMessage('assistant', 1024, '第二张'),
+      imageMessage('user', BLOB_KB, '刚发的'),
+    ]);
+    const { state } = posts[0];
+    expect(state.chatBlobKeys).toBeUndefined();
+    const chat = await chatOf(state);
+    expect(chat.messages[0].content).toBe('第一张');
+    expect(chat.messages[2].content[1].image_url.url).toContain('base64,AAAA');
+    warn.mockRestore();
+  });
+
+  it('外置后 2 MiB 不再卡带图的整串：3 MB 的图照常上云', async () => {
+    const posts = mockSequence([accepted]);
+    await send([imageMessage('user', 1024, '老图', 'O'), imageMessage('assistant', 1024, '又一张', 'P'), imageMessage('user', 1024, '新图', 'Q')]);
+    const chat = await chatOf(posts[0].state);
+    expect(chat.messages.every((m: any) => Array.isArray(m.content))).toBe(true);
+    expect(posts[0].state.chatBlobKeys).toHaveLength(3);
+  });
+
+  it('拼装后总量超上限 → 从最老的开始拍平，最新用户消息的图不动', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const posts = mockSequence([accepted]);
+    // 四张合起来超过拼装后总量
+    const kb = Math.floor((CHAT_ASSEMBLED_BUDGET_BYTES / 1024) * 0.3);
+    expect(4 * kb * 1024).toBeGreaterThan(CHAT_ASSEMBLED_BUDGET_BYTES);
+    await send([
+      imageMessage('user', kb, '很早那张', 'R'),
+      imageMessage('assistant', kb, '角色那张', 'S'),
+      imageMessage('user', kb, '再一张', 'T'),
+      imageMessage('assistant', kb, '又一张', 'Y'),
+      imageMessage('user', 1024, '刚发的', 'U'),
+    ]);
+    const chat = await chatOf(posts[0].state);
+    expect(chat.messages[0].content).toBe('很早那张');
+    expect(chat.messages[4].content[1].image_url.url).toMatch(/^amsgblob:/);
+    expect(utf8Bytes(JSON.stringify(chat.messages))).toBeLessThan(2 * MB);
+    warn.mockRestore();
+  });
+
+  it('8 MB 的原图照常上云：切成几段、逐段补传，拼回与原图逐字节一致', async () => {
+    const url = `data:image/jpeg;base64,${randomBytes(8_000_000).toString('base64')}`;
+    const messages = [{ role: 'user', content: [{ type: 'text', text: '原图' }, { type: 'image_url', image_url: { url } }] }];
+    const keys = await keysOf(messages);
+    expect(keys.length).toBe(Math.ceil(url.length / CHAT_BLOB_PART_BYTES));
+    const posts = mockSequence([missing(keys), accepted]);
+    await expect(send(messages)).resolves.toMatchObject({ uuid: 'uuid-blob' });
+    const chat = await chatOf(posts[1].state);
+    expect(chat.messages[0].content[1].image_url.url).toBe(`amsgblob:${keys.join(',')}`);
+    expect(uploads.map((e) => e.key)).toEqual(keys);
+    for (const entry of uploads) expect(utf8Bytes(entry.value)).toBeLessThanOrEqual(CHAT_BLOB_PART_BYTES);
+    expect(uploads.map((e) => e.value).join('')).toBe(url);
+  });
+
+  it('换成令牌之后 chat 段仍超 2 MiB（纯文字太多）→ 报上下文过大', async () => {
+    mockSequence([accepted]);
+    const err = await send([
+      { role: 'system', content: 'A'.repeat(3 * MB) },
+      imageMessage('user', BLOB_KB, '小图', 'Y'),
+    ]).catch((e) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect(err.message).toContain('上下文过大');
+    expect(err.message).toContain('上限 2.0 MB');
+  });
 });
 
 describe('只有 202 才算发出去', () => {
@@ -453,7 +758,7 @@ describe('只有 202 才算发出去', () => {
     expect(getInstantChatPending(CHAR.id)?.uuid).toBe('uuid-ok');
   });
 
-  it('200 但没有 uuid → 算没发出去（别把「可能发了」当成发了）', async () => {
+  it('200 但没有 uuid → 算发送失败（别把「可能发了」当成发了）', async () => {
     const result = await send(200, { success: true });
     expect(result.ok).toBe(false);
     expect(getInstantChatPending(CHAR.id)).toBeNull();
@@ -466,11 +771,11 @@ describe('只有 202 才算发出去', () => {
     expect(getInstantChatPending(CHAR.id)).toBeNull();
   });
 
-  it('上游那一步挂了 → 原因带出来，仍然算没发出去', async () => {
+  it('上游那一步挂了 → 原因带出来，仍然算发送失败', async () => {
     const result = await send(500, {
       success: false,
       error: {
-        code: 'INSTANT_CHAT_STATE_FAILED', message: '云端状态没传上去，这条没发出去',
+        code: 'INSTANT_CHAT_STATE_FAILED', message: '云端状态上传失败，消息未发送',
         step: 'client-state', upstream: { error: { message: 'D1 timeout' } },
       },
     });
@@ -487,7 +792,7 @@ describe('只有 202 才算发出去', () => {
     const result = await send(400, {
       success: false,
       error: {
-        code: 'INSTANT_CHAT_TASK_FAILED', message: '任务没建起来，这条没发出去',
+        code: 'INSTANT_CHAT_TASK_FAILED', message: '任务创建失败，消息未发送',
         step: 'schedule-message',
         upstream: {
           success: false,
@@ -610,6 +915,88 @@ describe('上云的这一轮也进「API 调用记录」', () => {
     await vi.waitFor(() => expect(logged).toHaveLength(1));
     expect(logged[0]).toMatchObject({ id: 'cloud-uuid-dead', pending: false, ok: false });
   });
+
+  it('带情绪评估一起上云 → 同时记主聊天与云端情绪评估两笔，回复带回副 API 用量时一并结清', async () => {
+    stubFirePackDeps();
+    mockInstantChatFetch(202, { status: 'accepted', uuid: 'uuid-emo' });
+    const logged = captureLog();
+    await sendInstantChatTurn({
+      char: CHAR,
+      chatMessages: [{ role: 'user', content: '今天好累' }],
+      api: API,
+      userProfile: USER,
+      groups: [],
+      realtimeConfig: {} as any,
+      emotionEval: {
+        prompt: '请评估当前情绪',
+        api: { baseUrl: 'https://sub.example.com/v1', apiKey: 'sk-sub', model: 'gemini-2.5-flash' },
+      },
+    });
+    await vi.waitFor(() => expect(logged).toHaveLength(2));
+    expect(logged.find((e) => e.id === 'cloud-emotion-uuid-emo')).toMatchObject({
+      route: 'cloud-emotion-eval',
+      pending: true,
+      ok: true,
+      model: 'gemini-2.5-flash',
+      appName: '消息',
+      charId: CHAR.id,
+      purpose: '情绪评估',
+    });
+
+    logged.length = 0;
+    settleInstantChatApiLog('uuid-emo', {
+      amsgUsage: { promptTokens: 2000, completionTokens: 120 },
+      amsgUsageComplete: true,
+      amsgToolTrace: [{ name: 'recall', count: 1 }],
+      amsgEmotionDone: true,
+      amsgEmotionUsage: { promptTokens: 1500, completionTokens: 60 },
+    });
+    await vi.waitFor(() => expect(logged).toHaveLength(2));
+    expect(logged.find((e) => e.id === 'cloud-uuid-emo')).toMatchObject({
+      pending: false,
+      ok: true,
+      promptTokens: 2000,
+      completionTokens: 120,
+      totalTokens: 2120,
+    });
+    expect(logged.find((e) => e.id === 'cloud-uuid-emo')?.tokensPartial).toBeUndefined();
+    expect(logged.find((e) => e.id === 'cloud-emotion-uuid-emo')).toMatchObject({
+      pending: false,
+      ok: true,
+      promptTokens: 1500,
+      completionTokens: 60,
+      totalTokens: 1560,
+    });
+  });
+
+  it('情绪评估晚投（amsgEmotionPending）→ 正文先结清，情绪评估等旁路补落后结清', async () => {
+    stubFirePackDeps();
+    mockInstantChatFetch(202, { status: 'accepted', uuid: 'uuid-late-emo' });
+    const logged = captureLog();
+    await sendInstantChatTurn({
+      char: CHAR,
+      chatMessages: [{ role: 'user', content: '在忙吗' }],
+      api: API,
+      userProfile: USER,
+      groups: [],
+      realtimeConfig: {} as any,
+      emotionEval: { prompt: '评估情绪' },
+    });
+    await vi.waitFor(() => expect(logged).toHaveLength(2));
+
+    logged.length = 0;
+    settleInstantChatApiLog('uuid-late-emo', {
+      amsgUsage: { promptTokens: 800, completionTokens: 40 },
+      amsgEmotionPending: true,
+    });
+    await vi.waitFor(() => expect(logged).toHaveLength(1));
+    expect(logged[0].id).toBe('cloud-uuid-late-emo');
+
+    logged.length = 0;
+    settleLateCloudEmotionEvalLog('uuid-late-emo', true);
+    await vi.waitFor(() => expect(logged).toHaveLength(1));
+    expect(logged[0]).toMatchObject({ id: 'cloud-emotion-uuid-late-emo', pending: false, ok: true });
+  });
 });
 
 describe('待收记录（「正在输入…」那盏灯的唯一依据）', () => {
@@ -698,6 +1085,18 @@ describe('开关', () => {
   it('开关没开 → 不走（每条消息都读这一份，别处不做第二道门）', async () => {
     storeState.config = { ...storeState.config, instantChatEnabled: false };
     expect(await isInstantChatReady()).toBe(false);
+    expect(await resolveInstantChatReadiness()).toEqual({ ready: false, reason: 'disabled' });
+  });
+
+  // 很多人配好了 2.0 却没看懂这个开关、一直没开：没点过的，Worker 连上过就默认开。
+  it('没点过开关、Worker 连接验证成功过 → 默认走云端', async () => {
+    storeState.config = { ...storeState.config, instantChatEnabled: undefined, initializedAt: 1 };
+    expect(await resolveInstantChatReadiness()).toEqual({ ready: true });
+  });
+
+  // 只填了地址的那种上云会发一条挂一条，又不退回本地，不能默认开。
+  it('没点过开关、只填了地址没连上过 → 不走', async () => {
+    storeState.config = { ...storeState.config, instantChatEnabled: undefined, initializedAt: undefined };
     expect(await resolveInstantChatReadiness()).toEqual({ ready: false, reason: 'disabled' });
   });
 
@@ -794,6 +1193,30 @@ describe('开关', () => {
     expect(await resolveInstantChatReadiness()).toEqual({ ready: true, workerBundleCurrent: false });
   });
 
+  it('存量版本比当前 bundle 新（App 是缓存的旧构建）→ workerBundleCurrent: true，SAR 回合照常上云', async () => {
+    storeState.config = { ...storeState.config, instantChatSupported: true, workerBundleVersion: '2999-01-01.2' };
+    expect(await resolveInstantChatReadiness()).toEqual({ ready: true, workerBundleCurrent: true });
+  });
+
+  // 换了 Worker 地址、还没重新体检时，存量版本是旧那台的，不能拿来给新地址下结论。
+  it('存量版本记给的不是当前 Worker 地址 → 按没探到版本处理；需要信封时现探', async () => {
+    storeState.config = {
+      ...storeState.config, instantChatSupported: true, workerBundleVersion: AMSG_BUNDLE_VERSION,
+      anthropicMessagesWorkerUrl: 'https://old.example.workers.dev',
+    };
+    const readiness = await resolveInstantChatReadiness();
+    expect(readiness.ready).toBe(true);
+    expect(readiness).not.toHaveProperty('workerBundleCurrent');
+
+    resetInstantChatReprobeCooldown();
+    const probe = vi.spyOn(ActiveMsgClient, 'probeWorkerVersion').mockResolvedValue({
+      state: 'outdated', deployed: null, expected: AMSG_BUNDLE_VERSION, autoUpdate: null,
+    });
+    expect(await resolveInstantChatReadiness(undefined, { ensureBundleVersion: true }))
+      .toEqual({ ready: true, workerBundleCurrent: false });
+    expect(probe).toHaveBeenCalledTimes(1);
+  });
+
   it('从没探过版本（undefined）→ 不给结论，调用方放行', async () => {
     storeState.config = { ...storeState.config, instantChatSupported: true, workerBundleVersion: undefined };
     const readiness = await resolveInstantChatReadiness();
@@ -810,7 +1233,7 @@ describe('开关', () => {
       storeState.config = { ...storeState.config, instantChatSupported: true, workerBundleVersion: undefined };
       resetInstantChatReprobeCooldown();
       return vi.spyOn(ActiveMsgClient, 'probeWorkerVersion').mockResolvedValue({
-        state, deployed: state === 'current' ? AMSG_BUNDLE_VERSION : null, expected: AMSG_BUNDLE_VERSION, autoUpdate: null,
+        state, deployed: state === 'current' ? AMSG_BUNDLE_VERSION : null, expected: AMSG_BUNDLE_VERSION, autoUpdate: null, channel: null,
       });
     };
 
@@ -1022,8 +1445,20 @@ describe('推送丢了的补收（服务端账本）', () => {
     vi.spyOn(ActiveMsgClient, 'listOutboxEntries').mockResolvedValue(entries as any);
   };
 
-  // 这一组测的都是「已经接上账本之后」的常规补收。首次接管走的是另一条路（存量整批
-  // 销账、不上屏），单独一组在下面。
+  it('keeps another users reply in the global inbox without reading this users history or acknowledging it', async () => {
+    localStorage.setItem('sully_user_spaces_v1', JSON.stringify([{ id: 'default', name: 'A' }, { id: 'u_other', name: 'B' }]));
+    vi.spyOn(DB, 'getAllCharacters').mockResolvedValue([CHAR] as any);
+    const history = vi.spyOn(DB, 'findPersistedActiveMessageIds');
+    const push = outboxPush('other-space-reply', { metadata: { charId: 'other-char' } });
+    stubOutbox([entry('other-space-reply', push)]);
+    const result = await drainOutbox();
+    expect(history).not.toHaveBeenCalled();
+    expect(result.written).toBe(1); expect(result.ackNow).toEqual([]);
+    expect(storeState.saved[0].charId).toBe('other-char');
+    localStorage.removeItem('sully_user_spaces_v1');
+  });
+
+  // 有旧接管标记时也走同一条补收和去重链。
   beforeEach(() => {
     localStorage.setItem(AMSG_OUTBOX_ADOPTED_LS_KEY, JSON.stringify({ at: Date.now() }));
   });
@@ -1055,7 +1490,7 @@ describe('推送丢了的补收（服务端账本）', () => {
 
     await drainOutbox();
 
-    expect(storeState.saved[0].receivedAt, '第一次落到这台设备的时刻不该被抹掉').toBe(swReceivedAt);
+    expect(storeState.saved[0].receivedAt, '第一次落到此设备的时刻不该被抹掉').toBe(swReceivedAt);
   });
 
   it('本地压根没有过的那条，到达时刻才记成现在', async () => {
@@ -1069,78 +1504,34 @@ describe('推送丢了的补收（服务端账本）', () => {
     expect(storeState.saved[0].receivedAt).toBeGreaterThanOrEqual(before);
   });
 
-  // 账本是这一版才开始销账的，头一次拉会把历史积压一次性倒出来。不掐时效的话，那些
-  // 早就落过库的老消息会因为超出近史去重的查询窗口而重新上屏。
-  it('超过时效窗口的条目不进聊天流，当场销账', async () => {
-    const messageId = 'msg_task_7@1700000000000_hook_0';
-    const tooOld = Date.now() - OUTBOX_BACKFILL_MAX_AGE_MS - 1;
-    stubOutbox([entry(messageId, outboxPush(messageId), tooOld)]);
-    const { written, ackNow } = await drainOutbox();
-    expect(written).toBe(0);
-    expect(storeState.saved).toHaveLength(0);
-    expect(ackNow).toEqual([messageId]);
-  });
-
-  // 线上真实事故的第二半：一条回复在账本上躺了 28 小时，用户隔天开 App 时被自动补收
-  // 按「太旧了」销掉，一个字都没上屏；他后来去点「找回没收到的消息」，看到的是
-  // 「账本上没有漏收的消息——这条链路是通的」。窗口拉到两天能盖住「隔一夜 + 第二天
-  // 想起来」这个最常见的节奏，而超窗的那些必须数出来说给用户听。
-  it('窗口是两天：47 小时的补回来，49 小时的算作「拿不回来了」', async () => {
-    const fresh = 'msg-47h';
-    const stale = 'msg-49h';
-    stubOutbox([
-      entry(fresh, outboxPush(fresh), Date.now() - 47 * 3_600_000),
-      entry(stale, outboxPush(stale), Date.now() - 49 * 3_600_000),
-    ]);
+  it.each([47, 49, 21 * 24])('%i 小时前仍在云端的消息也写入收件箱，不能提前销账', async (hours) => {
+    const messageId = `msg-retained-${hours}`;
+    stubOutbox([entry(messageId, outboxPush(messageId), Date.now() - hours * 3_600_000)]);
     const { written, ackNow, staleDropped } = await drainOutbox();
-    expect(written, '47 小时还在窗口内').toBe(1);
-    expect(ackNow, '49 小时的只销账').toEqual([stale]);
-    expect(staleDropped, '超窗的要数出来，界面靠它说话').toBe(1);
-  });
-
-  // 账本行躺到超龄，最常见的成因根本不是「消息丢了」，而是**消息早就送达了**：收尾那笔
-  // 销账是 fire-and-forget，用户看完随手锁屏就被掐断，账一直挂着。不核对本地就一律按
-  // 「永久拿不回来了」报的话，用户会收到一句红字说自己丢了消息——而那条消息就躺在聊天
-  // 记录里，他刚刚才看过。
-  it('超龄但本地已经有同 id 的消息 → 只补销账，不算「拿不回来了」', async () => {
-    const messageId = 'msg_task_7@1700000000000_hook_0';
-    const tooOld = Date.now() - OUTBOX_BACKFILL_MAX_AGE_MS - 1;
-    stubOutbox([entry(messageId, outboxPush(messageId), tooOld)]);
-    // 落库的每条气泡都继承 metadata.activeMsg2.messageId，核对认的就是它。
-    vi.spyOn(DB, 'getRecentMessagesByCharId').mockResolvedValue([
-      { role: 'assistant', metadata: { activeMsg2: { messageId } } },
-    ] as any);
-
-    const { written, ackNow, staleDropped } = await drainOutbox();
-
-    expect(written).toBe(0);
-    expect(ackNow, '账还是要销，不然每趟都把它捞回来').toEqual([messageId]);
-    expect(staleDropped, '消息就在聊天记录里，一条都没丢').toBe(0);
-  });
-
-  it('超龄且本地确实没有 → 照旧算「拿不回来了」', async () => {
-    const messageId = 'msg-really-lost';
-    const tooOld = Date.now() - OUTBOX_BACKFILL_MAX_AGE_MS - 1;
-    stubOutbox([entry(messageId, outboxPush(messageId), tooOld)]);
-    vi.spyOn(DB, 'getRecentMessagesByCharId').mockResolvedValue([] as any);
-
-    const { ackNow, staleDropped } = await drainOutbox();
-
-    expect(ackNow).toEqual([messageId]);
-    expect(staleDropped).toBe(1);
-  });
-
-  // staleDropped 只数「本该收到、现在永久拿不回来」的那一档。思维链、工具请求这些
-  // 本来就不进聊天流，销掉不损失任何东西——混进来的话，界面会把「丢了 1 条」说成
-  // 「丢了 3 条」，用户白紧张一场，真出事时也就不信这个数了。
-  it('只数超窗的那一档，不进聊天流的那几类不算「丢了」', async () => {
-    stubOutbox([
-      entry('msg-reasoning', outboxPush('msg-reasoning', { messageKind: 'reasoning' })),
-      entry('msg-tool', outboxPush('msg-tool', { messageKind: 'tool_request' })),
-    ]);
-    const { ackNow, staleDropped } = await drainOutbox();
-    expect(ackNow).toHaveLength(2);
+    expect(written).toBe(1);
+    expect(storeState.saved.map((m: any) => m.messageId)).toEqual([messageId]);
+    expect(ackNow).toEqual([]);
     expect(staleDropped).toBe(0);
+  });
+
+  it('完整历史里已有同 ID 的消息，只补销账，不重复上屏', async () => {
+    const messageId = 'msg-already-persisted';
+    stubOutbox([entry(messageId, outboxPush(messageId), Date.now() - 49 * 3_600_000)]);
+    await DB.saveMessage({ charId: CHAR.id, role: 'assistant', type: 'text', content: '已收下',
+      metadata: { activeMsg2: { messageId } } } as any);
+    const { written, ackNow, staleDropped } = await drainOutbox();
+    expect(written).toBe(0);
+    expect(ackNow).toEqual([messageId]);
+    expect(staleDropped).toBe(0);
+  });
+
+  it('本地历史核对失败时保留云端账目，不把未知当作未收到', async () => {
+    stubOutbox([entry('msg-history-unreadable', outboxPush('msg-history-unreadable'))]);
+    vi.spyOn(DB, 'findPersistedActiveMessageIds').mockRejectedValueOnce(new Error('database unavailable'));
+    const ack = vi.spyOn(ActiveMsgClient, 'ackOutboxMessages').mockResolvedValue(undefined);
+    await expect(drainOutbox()).rejects.toThrow('database unavailable');
+    expect(storeState.saved).toHaveLength(0);
+    expect(ack).not.toHaveBeenCalled();
   });
 
   // 补收回来已经没有意义的那几类：思维链要挂在正文上、工具请求那头的云端早就收工了、
@@ -1191,13 +1582,10 @@ describe('推送丢了的补收（服务端账本）', () => {
       expect(ackNow).toEqual([]);
     });
 
-    // 回归守卫：这条路刻意跳过了聊天那两天的时效窗（结果晚到本来就是常态），可跳过
-    // 之后没换上任何上限。账本留 28 天——重装 PWA 的用户第一次接上账本会把一个月前的结果
-    // 一次性拉回来。这里不替各种产物定规矩，但账本上记的时间必须原样交出去，认领它的
-    // 那一方才判得了「陈到不能用了没有」。
-    it('时效窗那道判断不套在结果上，但账本上记的时间要交出去', async () => {
+    // 结果的有效期归认领方判断，所以必须原样传递服务端记账时间。
+    it('结果处理器收到原始记账时间，自己判断有效期', async () => {
       const messageId = 'msg-result-old';
-      const tooOld = Date.now() - OUTBOX_BACKFILL_MAX_AGE_MS - 1;
+      const tooOld = Date.now() - (48 * 60 * 60 * 1000) - 1;
       stubOutbox([entry(messageId, outboxPush(messageId, {
         messageKind: 'result', resultKind: 'plate-consolidate',
       }), tooOld)]);
@@ -1272,11 +1660,7 @@ describe('推送丢了的补收（服务端账本）', () => {
   });
 });
 
-// 账本上躺着的存量 ≠「我丢了的消息」：服务端从建表那一刻起就在记，而销账是客户端这
-// 一版才有的能力。头一趟要是当补收放进聊天流，用户会被这段时间收过的消息整批重放一遍
-// （角色「疯狂回复」，而且删掉重复消息反而会让近史去重失效、下一趟倒得更凶）。时效
-// 窗口挡不住这一档——存量的年龄本来就在窗口之内，「昨晚更新 worker、今天升级前端」
-// 就是最典型的那条时间线。
+// 首次接管与之后补收一致：按实际落库情况去重，不能整批销掉存量。
 describe('第一次接上服务端账本', () => {
   const entry = (messageId: string, taskUuid: string) => ({
     id: 1,
@@ -1299,38 +1683,27 @@ describe('第一次接上服务端账本', () => {
   const stubOutboxOnce = (entries: any[]) =>
     vi.spyOn(ActiveMsgClient, 'listOutboxEntries').mockResolvedValue(entries as any);
 
-  it('存量整批销账，一条都不进聊天流', async () => {
+  it('未收到的存量照常进收件箱，落库前不销账', async () => {
     stubOutboxOnce([entry('m1', 'uuid-1'), entry('m2', 'uuid-2')]);
     const ack = vi.spyOn(ActiveMsgClient, 'ackOutboxMessages').mockResolvedValue(undefined);
-
     const { written, ackNow } = await drainOutbox();
-
-    expect(written).toBe(0);
-    expect(storeState.saved).toHaveLength(0);
-    expect(ack).toHaveBeenCalledWith(['m1', 'm2']);
-    expect(ackNow).toEqual([]);      // 已经在接管里销掉了，不用调用方再销一次
-    expect(localStorage.getItem(AMSG_OUTBOX_ADOPTED_LS_KEY)).toBeTruthy();
+    expect(written).toBe(2);
+    expect(storeState.saved.map((m: any) => m.messageId)).toEqual(['m1', 'm2']);
+    expect(ack).not.toHaveBeenCalled();
+    expect(ackNow).toEqual([]);
   });
 
-  // 接管那一趟恰好赶上用户发消息时，这一轮的回复不能被当存量销掉——否则他等来的是
-  // 一句「云端已处理，但回复没能取回」。
-  it('此刻正等着的那一轮不算存量，照常补收上屏', async () => {
+  it('正在等回复和没有待收记录的消息都能补收', async () => {
     setInstantChatPending(CHAR.id, 'uuid-awaited');
     stubOutboxOnce([entry('m-old', 'uuid-old'), entry('m-awaited', 'uuid-awaited')]);
     const ack = vi.spyOn(ActiveMsgClient, 'ackOutboxMessages').mockResolvedValue(undefined);
-
     const { written } = await drainOutbox();
-
-    expect(written).toBe(1);
-    expect(storeState.saved.map((m: any) => m.messageId)).toEqual(['m-awaited']);
-    expect(ack).toHaveBeenCalledWith(['m-old']);
+    expect(written).toBe(2);
+    expect(storeState.saved.map((m: any) => m.messageId)).toEqual(['m-old', 'm-awaited']);
+    expect(ack).not.toHaveBeenCalled();
   });
 
-  // 回归守卫：换设备 / 重装 PWA / 清过 localStorage 的用户，启动第一趟走的就是这条路。
-  // 后台任务的结果不进聊天流，没有「存量重放刷屏」这回事，而补收是它唯一的入口（不弹
-  // 通知的结果上游只落账本、不发推送）。跟存量一起销掉的话，云端已经跑完的门牌整理会
-  // 一声不响地蒸发，面板全绿、日志干净、就是东西没了。
-  it('后台任务的结果不算存量，照常交给分发口', async () => {
+  it('后台任务结果成功处理后才销账，正文另等落库', async () => {
     resultDispatch.calls = [];
     resultDispatch.settle = true;
     const resultEntry = {
@@ -1339,56 +1712,40 @@ describe('第一次接上服务端账本', () => {
     };
     stubOutboxOnce([entry('m-old', 'uuid-old'), resultEntry]);
     const ack = vi.spyOn(ActiveMsgClient, 'ackOutboxMessages').mockResolvedValue(undefined);
-
-    const { ackNow } = await drainOutbox();
-
-    expect(ack, '结果不在整批销账那一批里').toHaveBeenCalledWith(['m-old']);
-    expect(resultDispatch.calls).toHaveLength(1);
-    expect(ackNow, '消化成功之后才销它自己那一条').toEqual(['m-result']);
-    expect(localStorage.getItem(AMSG_OUTBOX_ADOPTED_LS_KEY)).toBeTruthy();
-  });
-
-  // 先记标记再销账的话，销账一失败，剩下的存量下一趟就会被当成补收倒进聊天流。
-  it('存量没销干净 → 不记标记，下一趟重新接管', async () => {
-    stubOutboxOnce([entry('m1', 'uuid-1')]);
-    vi.spyOn(ActiveMsgClient, 'ackOutboxMessages').mockRejectedValue(new Error('worker 没应答'));
-
     const { written, ackNow } = await drainOutbox();
-
-    expect(written).toBe(0);
-    expect(storeState.saved).toHaveLength(0);
-    expect(ackNow).toEqual([]);
-    expect(localStorage.getItem(AMSG_OUTBOX_ADOPTED_LS_KEY)).toBeNull();
-  });
-
-  it('接管过一次之后，账本上的新条目照常补收', async () => {
-    const list = stubOutboxOnce([entry('m-backlog', 'uuid-old')]);
-    vi.spyOn(ActiveMsgClient, 'ackOutboxMessages').mockResolvedValue(undefined);
-    await drainOutbox();
-    expect(storeState.saved).toHaveLength(0);
-
-    list.mockResolvedValue([entry('m-new', 'uuid-new')] as any);
-    const { written } = await drainOutbox();
-
+    expect(ack).not.toHaveBeenCalled();
     expect(written).toBe(1);
-    expect(storeState.saved.map((m: any) => m.messageId)).toEqual(['m-new']);
+    expect(resultDispatch.calls).toHaveLength(1);
+    expect(ackNow).toEqual(['m-result']);
   });
 
-  // 自动路径把存量整批销掉是对的（分不清哪些是真丢的），但对「我确实少收了消息」的
-  // 用户来说，那批存量恰恰就是他要找的东西——销了就再也拿不回来了。所以手动补收
-  // 这条路要能越过接管：用户自己知道自己丢了，这个判断他做得了。
-  it('手动补收越过首次接管，存量照样上屏', async () => {
+  it('收件箱写失败不销账，下次仍能补回同一条', async () => {
+    stubOutboxOnce([entry('m-retry', 'uuid-retry')]);
+    const ack = vi.spyOn(ActiveMsgClient, 'ackOutboxMessages').mockResolvedValue(undefined);
+    vi.spyOn(ActiveMsgStore, 'saveInboxMessage').mockRejectedValueOnce(new Error('quota'));
+    const first = await drainOutbox();
+    expect(first.written).toBe(0);
+    expect(first.ackNow).toEqual([]);
+    expect(ack).not.toHaveBeenCalled();
+    expect((await drainOutbox()).written).toBe(1);
+  });
+
+  it('首次补收之后，新条目也照常接收', async () => {
+    const list = stubOutboxOnce([entry('m-backlog', 'uuid-old')]);
+    await drainOutbox();
+    list.mockResolvedValue([entry('m-new', 'uuid-new')] as any);
+    expect((await drainOutbox()).written).toBe(1);
+    expect(storeState.saved.map((m: any) => m.messageId)).toEqual(['m-backlog', 'm-new']);
+  });
+
+  it('手动补收与自动补收遵循同一条落库前不 ACK 的规则', async () => {
     stubOutboxOnce([entry('m-missed', 'uuid-missed')]);
     const ack = vi.spyOn(ActiveMsgClient, 'ackOutboxMessages').mockResolvedValue(undefined);
-
-    const { written } = await drainOutbox({ treatBacklogAsMissed: true });
-
+    const { written, ackNow } = await drainOutbox({ treatBacklogAsMissed: true });
     expect(written).toBe(1);
     expect(storeState.saved.map((m: any) => m.messageId)).toEqual(['m-missed']);
-    // 没被当存量销掉：销账要等落库走完那一步（backfill 里 written 的那条不进 ackNow）。
-    expect(ack).not.toHaveBeenCalledWith(['m-missed']);
-    // 手动补过一次就算接上了，后面回到自动路径，别下次又把新条目当存量销掉。
-    expect(localStorage.getItem(AMSG_OUTBOX_ADOPTED_LS_KEY)).toBeTruthy();
+    expect(ackNow).toEqual([]);
+    expect(ack).not.toHaveBeenCalled();
   });
 });
 
@@ -1413,15 +1770,15 @@ describe('探测顺手记下 bundle 版本（workerBundleVersion）', () => {
   beforeEach(() => { (ActiveMsgStore.saveGlobalConfig as any).mockClear(); });
 
   it('probeInstantChatSupportDetailed：问到答案就记版本', async () => {
-    configCheck(200, { instantTick: true, workerVersion: '2099-01-01' });
+    configCheck(200, { instantTick: true, workerVersion: '2099-01-01', anthropicMessages: true });
     await ActiveMsgClient.probeInstantChatSupportDetailed();
-    expect(versionWrites()).toContainEqual({ workerBundleVersion: '2099-01-01' });
+    expect(versionWrites()).toContainEqual({ workerBundleVersion: '2099-01-01', anthropicMessagesSupported: true, anthropicMessagesWorkerUrl: (await ActiveMsgStore.getGlobalConfig()).workerUrl });
   });
 
   it('probeWorkerVersion：老 bundle 不报版本 → 记 null（问到了，确实旧）', async () => {
     configCheck(200, { instantTick: true });
     await ActiveMsgClient.probeWorkerVersion();
-    expect(versionWrites()).toContainEqual({ workerBundleVersion: null });
+    expect(versionWrites()).toContainEqual({ workerBundleVersion: null, anthropicMessagesSupported: false, anthropicMessagesWorkerUrl: (await ActiveMsgStore.getGlobalConfig()).workerUrl });
   });
 
   it('没问到答案（5xx）→ 一个字都不写，存量保持原样', async () => {
@@ -1475,4 +1832,48 @@ it('停止待收轮立即解除占位；云端取消失败也只保留已显示�
     expect((await DB.getMessagesByCharId(charId)).map(message => message.content)).toEqual(['已经显示']);
     expect(write).toHaveBeenCalledWith(`amsg:char:${charId}`, `chat_stop:${uuid}`, JSON.stringify({ text: '已经显示' }));
   } finally { cancel.mockRestore(); write.mockRestore(); }
+});
+
+describe('AI 复现排程', () => {
+  it('使用本次 API 的加密任务、不登记或修复推送订阅，并保留延迟时间', async () => {
+    const runId = '55555555-5555-4555-8555-555555555555';
+    const calls: Array<{ url: string; init: RequestInit }> = [];
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit) => {
+      calls.push({ url, init });
+      return new Response(JSON.stringify({ success: true, data: url.endsWith('/config-check') ? { diagnosticReproduction: 1 } : { uuid: runId } }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }));
+    const before = Date.now();
+    const result = await ActiveMsgClient.scheduleReproduction(runId, { ...API, apiKey: 'cheap-only', model: 'cheap-model' }, 120);
+    const request = calls.find(c => c.url.endsWith('/schedule-message'))!;
+    const task = JSON.parse(JSON.parse(String(request.init.body)).encryptedData);
+    expect(task).toMatchObject({ uuid: runId, apiKey: 'cheap-only', primaryModel: 'cheap-model', apiUrl: 'https://api.example.com/v1/chat/completions' });
+    expect(result.dueAt).toBeGreaterThanOrEqual(before + 120000);
+    expect(calls.some(c => /push-subscription|llm-credentials/.test(c.url))).toBe(false);
+  });
+  it('旧 Worker 不认识诊断协议时不创建任务、不烧模型额度', async () => {
+    const calls = mockInstantChatFetch(200, { success: true, data: { backgroundJobs: true } });
+    await expect(ActiveMsgClient.scheduleReproduction('55555555-5555-4555-8555-555555555555', API, 60)).rejects.toThrow('更新');
+    expect(calls.some(c => c.url.endsWith('/schedule-message'))).toBe(false);
+  });
+});
+
+describe('小红书服务器 Worker 够不着时否决上云', () => {
+  const xhsChar = { id: 'c1', name: '小明', xhsEnabled: true } as any;
+  const rc = (serverUrl: string, enabled = true) => ({ xhsMcpConfig: { enabled, serverUrl } }) as any;
+
+  it('角色开着小红书、服务器在本机/内网 → 否决（上云清单会把它去掉，角色这轮掉工具）', () => {
+    expect(hasWorkerUnreachableXhs(xhsChar, rc('http://localhost:18060'))).toBe(true);
+    expect(hasWorkerUnreachableXhs(xhsChar, rc('http://192.168.1.5:18060/mcp'))).toBe(true);
+  });
+
+  it('服务器地址 Worker 够得着 → 不否决，照常上云', () => {
+    expect(hasWorkerUnreachableXhs(xhsChar, rc('https://xhs.example.com/mcp'))).toBe(false);
+  });
+
+  it('这一轮本来就用不到小红书（角色没开 / 配置关着 / 没填地址）→ 不否决', () => {
+    expect(hasWorkerUnreachableXhs({ ...xhsChar, xhsEnabled: false }, rc('http://localhost:18060'))).toBe(false);
+    expect(hasWorkerUnreachableXhs(xhsChar, rc('http://localhost:18060', false))).toBe(false);
+    expect(hasWorkerUnreachableXhs(xhsChar, rc(''))).toBe(false);
+    expect(hasWorkerUnreachableXhs(xhsChar, undefined)).toBe(false);
+  });
 });

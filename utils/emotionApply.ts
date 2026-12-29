@@ -1,3 +1,4 @@
+import { hasLabelledThinking, splitInlineThinking } from './assistantThinking';
 import { DB } from './db';
 import {parseHomeEmotion} from './homeEmotion';
 import type { CharacterProfile, CharacterBuff } from '../types';
@@ -5,6 +6,7 @@ import { CHAT_GEN_EVENTS } from './chatGenEvents';
 import {landHomeSecrets} from './homeSecrets';
 import type {SecretNoteOrigin} from './secretNote';
 import {homeSecretEvalRequestId} from './emotionEvalCore';
+import {landFriendFeedEmotionAction} from './friendFeedEmotion';
 
 // 情绪评估失败的用户可见信号（OSContext 监听弹 toast）。本函数是本地 / instant(worker)
 // 两条路径的共用落点，在这里派发能覆盖「worker 推回的 raw 解析全灭」这类云端失败。
@@ -192,6 +194,7 @@ const extractBalancedObject = (raw: string): string | undefined => {
 };
 
 export interface EmotionEvalResult {
+    friendFeedAction?: unknown;
     homeSecrets?: unknown;
     homeSecretRequestId?: string;
     changed: boolean;
@@ -204,7 +207,7 @@ export interface EmotionEvalResult {
 
 const looksLikeEvalResult = (v: any): boolean =>
     !!v && typeof v === 'object' && !Array.isArray(v)
-    && ('changed' in v || 'buffs' in v || 'injection' in v || 'innerState' in v || 'homeSecrets' in v);
+    && ('changed' in v || 'buffs' in v || 'injection' in v || 'innerState' in v || 'homeSecrets' in v || 'friendFeedAction' in v);
 
 const tryParseObject = (s: string): any | null => {
     try {
@@ -295,7 +298,8 @@ const salvageFields = (repairedRaw: string): EmotionEvalResult | null => {
  * 转义字符串内裸引号 → 去尾逗号 → 补全截断. 全灭后走字段级正则抢救. 实在没有 → null.
  */
 export function parseEmotionEvalOutput(rawText: string): EmotionEvalResult | null {
-    const raw = (rawText || '').trim();
+    // 思考里常先打一份 JSON 草稿，不能抢在正式结果前面；整段都在思考标签里时才退回原文。
+    const raw = splitInlineThinking(rawText || '').content.trim() || (rawText || '').trim();
     if (!raw) return null;
 
     const candidates: string[] = [];
@@ -331,6 +335,8 @@ export function parseEmotionEvalOutput(rawText: string): EmotionEvalResult | nul
                 const changed = v.changed === true || (typeof v.changed === 'string' && v.changed.toLowerCase() === 'true');
                 return {
                     changed,
+                    // Never publish a comment fabricated by closing a truncated string/object.
+                    friendFeedAction: attempt === c4 && c4 !== c3 ? undefined : v.friendFeedAction,
                     // Closing a truncated JSON string is acceptable for partial emotion text,
                     // but must not turn half a secret/memory into an established experience.
                     homeSecrets: attempt === c4 && c4 !== c3 ? salvageSecrets(c3) : v.homeSecrets,
@@ -363,6 +369,7 @@ export function extractAssistantText(message: any): string {
             .join('\n');
         if (joined.trim()) return joined;
     }
+    if (hasLabelledThinking(message)) return '';
     const r = message.reasoning_content;
     if (typeof r === 'string' && r.trim()) return r;
     return '';
@@ -390,7 +397,7 @@ export async function applyEmotionEvalRaw(
                 try {await landHomeSecrets(charData.id, {}, requestId, rawText);} catch { /* Failure is announced below. */ }
             }
             console.warn('🎭 [Emotion] Could not parse eval output (all repairs + salvage failed):', (rawText || '').slice(0, 300));
-            announceEmotionFailed(charData, '评估模型的输出不是可解析的 JSON（模型掉格式，可换个评估模型试试）');
+            announceEmotionFailed(charData, '评估模型的输出格式有误，无法解析，可更换评估模型后重试');
             return null;
         }
         if (result.salvaged) {
@@ -411,6 +418,11 @@ export async function applyEmotionEvalRaw(
         }
 
         // Secrets are independent of changed/buffs; persist before the unchanged-emotion early return.
+        try {
+            await landFriendFeedEmotionAction(charData.id, result.friendFeedAction, 'emotion');
+        } catch (error) {
+            announceEmotionFailed(charData, error instanceof Error ? error.message : '好友圈评论保存失败');
+        }
         try {
             await landHomeSecrets(charData.id, result, secretRequestId || homeSecretEvalRequestId(rawText), rawText, secretOrigin);
         } catch (error) {
@@ -450,7 +462,7 @@ export async function applyEmotionEvalRaw(
         return innerStateOut;
     } catch (e: any) {
         console.warn('🎭 [Emotion] applyEmotionEvalRaw failed:', e?.message);
-        announceEmotionFailed(charData, `评估结果落库失败：${e?.message || '未知错误'}`);
+        announceEmotionFailed(charData, `评估结果保存失败：${e?.message || '未知错误'}`);
         return null;
     }
 }

@@ -16,8 +16,13 @@
  */
 
 import { PLATE_CONSOLIDATE_RESULT_KIND } from './amsgPlateJob';
+import { listUserSpaces } from './userSpaces';
 import { SCHEDULE_CHANGE_RESULT_KIND } from './amsgScheduleResult';
 import { FIRE_SKIP_RESULT_KIND } from './amsgFireSkipResult';
+import { INSTANT_API_CALLS_RESULT_KIND } from './amsgApiCallRecords';
+import { AMSG_RESCUE_RESULT_KIND } from './amsgRescueState';
+import { CLOUD_GEN_RESULT_KIND } from './amsgCloudGenJob';
+import { LIFE_REMINDER_RESULT_KIND } from './lifeReminderCore';
 
 const HEADER = '[amsg2:result]';
 
@@ -99,6 +104,13 @@ const guardDispatch = async (payload: unknown, context?: AmsgResultContext): Pro
 };
 
 const dispatchOne = async (payload: unknown, context?: AmsgResultContext): Promise<boolean> => {
+  // 应用自己发的提醒：通知就是全部内容，销账即可。它不属于任何角色，要排在按角色分空间之前。
+  if (readResultKind(payload) === LIFE_REMINDER_RESULT_KIND) return true;
+  const charId = (payload as any)?.charId ?? (payload as any)?.metadata?.charId;
+  if (typeof charId === 'string' && listUserSpaces().length > 1) {
+    const { DB } = await import('./db');
+    if (!await DB.getCharacter(charId)) return false;
+  }
   const resultKind = readResultKind(payload);
   if (!resultKind) {
     console.warn(`${HEADER} 收到一条没有 resultKind 的结果，丢弃`, payload);
@@ -107,9 +119,19 @@ const dispatchOne = async (payload: unknown, context?: AmsgResultContext): Promi
 
   try {
     switch (resultKind) {
+      case 'assistant-actions': {
+        const { applyAmsgActionResult } = await import('./amsgActionResult');
+        return await applyAmsgActionResult(payload);
+      }
       case PLATE_CONSOLIDATE_RESULT_KIND: {
+        // 旧格式的门牌整理，什么时候删见 applyPlateConsolidateResult；代跑版走下面的 CLOUD_GEN_RESULT_KIND。
         const { applyPlateConsolidateResult } = await import('./memoryPalace/roomPlateCloud');
         return await applyPlateConsolidateResult(payload, context);
+      }
+      case CLOUD_GEN_RESULT_KIND: {
+        // 代跑（本机拼、云端代跑）的结果：各功能的落地函数自己锁自己的数据，登记表挡重放。
+        const { applyCloudGenResult } = await import('./cloudGen/results');
+        return await applyCloudGenResult(payload, context);
       }
       case SCHEDULE_CHANGE_RESULT_KIND: {
         const { applyScheduleChangeResult } = await import('./amsgScheduleResultApply');
@@ -118,6 +140,18 @@ const dispatchOne = async (payload: unknown, context?: AmsgResultContext): Promi
       case FIRE_SKIP_RESULT_KIND: {
         const { applyFireSkipResult } = await import('./amsgFireSkipResultApply');
         return await applyFireSkipResult(payload, context);
+      }
+      case INSTANT_API_CALLS_RESULT_KIND: {
+        const { applyInstantApiCallResult } = await import('./amsgApiCallLog');
+        return await applyInstantApiCallResult(payload);
+      }
+      case AMSG_RESCUE_RESULT_KIND: {
+        // Worker 发现救援模式刚被打开时推给所有设备的那条。立刻去问一次留痕、弹警告；
+        // 问不到也记下「那时它开着」。消化一次就够，后面靠 /config-check 的留痕，所以总能销账。
+        const { handleRescuePush } = await import('./amsgRescueProbe');
+        const sentAt = typeof (payload as any)?.timestamp === 'number' ? (payload as any).timestamp : undefined;
+        await handleRescuePush(context?.createdAt ?? sentAt ?? Date.now());
+        return true;
       }
       default:
         // 认不出来的多半是**前端比 worker 旧**：worker 可以脱开前端单独更新（fork 的

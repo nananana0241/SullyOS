@@ -1,6 +1,8 @@
 import { stageStoppedReplyReceipt } from './amsgStoppedReplyClient';
+import { listUserSpaces } from './userSpaces';
 import { amsgStateNamespace } from './amsgFirePack';
 import { stoppedReplyKey } from './amsgStoppedReply';
+import { AMSG_INSTANT_CHAT_PENDING_EVENT, AMSG_INSTANT_CHAT_PENDING_LS_KEY, deleteReplacedReplies, holdReplacedReplies, parseReplacesMessageIds, releaseReplacedReplies } from './chatReplyReplacement';
 import { getReplyDisplayIds, isReplyStopped, markReplyStopped, replyAbortError } from './chatReplyCancellation';
 /**
  * 即时对话（instant chat）的客户端这一半。
@@ -25,14 +27,25 @@ import { getReplyDisplayIds, isReplyStopped, markReplyStopped, replyAbortError }
 
 import { ActiveMsg2InboxMessage, CharacterProfile, GroupProfile, RealtimeConfig, UserProfile } from '../types';
 import { ActiveMsgClient, type AmsgOutboxEntry, type InstantChatProbeOutcome } from './activeMsgClient';
-import { ActiveMsgStore } from './activeMsgStore';
-import { trackEvent } from './analytics';
-import { cloudApiCallLogId, recordCloudApiCall, settleCloudApiCall } from './apiCallLog';
+import { ActiveMsgStore, isInstantChatSwitchedOn } from './activeMsgStore';
+import { isAmsg2GloballyEnabled } from './amsgGlobalGate';
+import { noteInstantChatFailure, noteInstantChatRound, trackEvent } from './analytics';
+import { appendInstantTraceEntry } from './instantTraceLog';
+import { formatUnknownError } from './errorSelfCheck';
+import { redactRelayTokensInText } from './networkRequestSource';
+import {
+  cloudApiCallLogId,
+  cloudEmotionApiCallLogId,
+  recordCloudApiCall,
+  settleCloudApiCall,
+} from './apiCallLog';
 import { announceEmotionDone } from './chatGenEvents';
+import { isProviderConsentDeclined } from './providerConsent';
 import { dispatchAmsgResult } from './amsgResults';
 import { DB } from './db';
 import type { AmsgEmotionEvalSpec } from '../worker/amsg/src/emotionEval';
-import { AMSG_BUNDLE_VERSION } from './amsgBundleVersion';
+import { AMSG_BUNDLE_VERSION, compareBundleVersions } from './amsgBundleVersion';
+import { isWorkerReachableUrl } from './amsgToolPack';
 import type { AmsgSarModuleSnapshot } from './vrWorld/sarEnvelopeCore';
 
 const HEADER = '[AmsgInstantChat]';
@@ -40,11 +53,46 @@ const HEADER = '[AmsgInstantChat]';
 /** 还欠着回复时，前台每隔这么久去云端点名问一次任务状态。不到明确报错不放弃。 */
 export const INSTANT_CHAT_STATUS_CHECK_INTERVAL_MS = 60_000;
 
-/** 待收记录的落盘位置。存 localStorage 而不是内存：重启后指示灯要还在。 */
-export const AMSG_INSTANT_CHAT_PENDING_LS_KEY = 'amsg2_instant_chat_pending';
+// 待收记录的落盘位置与变动广播。存 localStorage 而不是内存：重启后指示灯要还在。
+// Chat 界面据广播点亮/熄灭「正在输入…」，detail 只带 charId。
+export { AMSG_INSTANT_CHAT_PENDING_EVENT, AMSG_INSTANT_CHAT_PENDING_LS_KEY };
 
-/** 待收记录变动时广播；Chat 界面据此点亮/熄灭「正在输入…」。detail 只带 charId。 */
-export const AMSG_INSTANT_CHAT_PENDING_EVENT = 'amsg-instant-chat-pending';
+/** 随即时对话一并起跑了云端情绪评估的轮次 uuid（收尾时据此结清对应的情绪评估调用记录）。 */
+export const AMSG_INSTANT_EMOTION_INFLIGHT_LS_KEY = 'amsg2_instant_emotion_inflight_v1';
+const MAX_EMOTION_INFLIGHT_TRACKED = 32;
+
+const readEmotionEvalInFlight = (): string[] => {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(AMSG_INSTANT_EMOTION_INFLIGHT_LS_KEY) || '[]');
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((id): id is string => typeof id === 'string' && !!id);
+  } catch {
+    return [];
+  }
+};
+
+const writeEmotionEvalInFlight = (ids: string[]) => {
+  try {
+    if (ids.length === 0) localStorage.removeItem(AMSG_INSTANT_EMOTION_INFLIGHT_LS_KEY);
+    else localStorage.setItem(AMSG_INSTANT_EMOTION_INFLIGHT_LS_KEY, JSON.stringify(ids.slice(-MAX_EMOTION_INFLIGHT_TRACKED)));
+  } catch { /* 写不进去只影响这一笔记录的云端状态收尾 */ }
+};
+
+const markEmotionEvalInFlight = (uuid: string): void => {
+  if (!uuid) return;
+  const list = readEmotionEvalInFlight().filter((id) => id !== uuid);
+  list.push(uuid);
+  writeEmotionEvalInFlight(list);
+};
+
+const consumeEmotionEvalInFlight = (uuid: string | null | undefined): boolean => {
+  if (!uuid) return false;
+  const list = readEmotionEvalInFlight();
+  const next = list.filter((id) => id !== uuid);
+  if (next.length === list.length) return false;
+  writeEmotionEvalInFlight(next);
+  return true;
+};
 
 export interface AmsgInstantChatPending {
   charId: string;
@@ -54,6 +102,8 @@ export interface AmsgInstantChatPending {
   acceptedAt: number;
   /** 角色名快照（全局横幅显示用）。必填：唯一写入方恒定带上（角色名为空就是空串）。 */
   charName: string;
+  /** 重新生成的那一轮：回复到齐后换下来的旧消息。在那之前它们留在库里，见 chatReplyReplacement。 */
+  replacesMessageIds?: number[];
 }
 
 type PendingMap = Record<string, AmsgInstantChatPending>;
@@ -66,6 +116,7 @@ const readPendingMap = (): PendingMap => {
     for (const [charId, value] of Object.entries(parsed as Record<string, unknown>)) {
       const record = value as Partial<AmsgInstantChatPending> | null;
       if (record && typeof record.uuid === 'string' && typeof record.acceptedAt === 'number') {
+        const replaces = parseReplacesMessageIds(record.replacesMessageIds);
         // charName 的形状防御是「防 localStorage 损坏/手改」，不是兼容什么旧记录——
         // 这个 key 与写入方同一次发布上线，缺名就按空串补齐。
         result[charId] = {
@@ -73,6 +124,7 @@ const readPendingMap = (): PendingMap => {
           uuid: record.uuid,
           acceptedAt: record.acceptedAt,
           charName: typeof record.charName === 'string' ? record.charName : '',
+          ...(replaces.length ? { replacesMessageIds: replaces } : {}),
         };
       }
     }
@@ -108,9 +160,10 @@ export const setInstantChatPending = (
   uuid: string,
   acceptedAt = Date.now(),
   charName = '',
+  replacesMessageIds: number[] = [],
 ): void => {
   const map = readPendingMap();
-  map[charId] = { charId, uuid, acceptedAt, charName };
+  map[charId] = { charId, uuid, acceptedAt, charName, ...(replacesMessageIds.length ? { replacesMessageIds } : {}) };
   writePendingMap(map);
   announcePendingChanged(charId);
 };
@@ -248,8 +301,8 @@ export interface InstantChatReadiness {
   ready: boolean;
   reason?: InstantChatReadinessReason;
   /**
-   * 那台 Worker 贴的是不是本 App 认的这一版 bundle（存量 workerBundleVersion 与
-   * AMSG_BUNDLE_VERSION 相等）。只在 ready 时给：true / false 是探到过的结论，
+   * 那台 Worker 贴的 bundle 是否不旧于本 App 认的这一版（存量 workerBundleVersion 等于或
+   * 新于 AMSG_BUNDLE_VERSION；App 还是缓存的旧构建时 Worker 会更新，那也认得新协议）。只在 ready 时给：true / false 是探到过的结论，
    * undefined = 不知道。不传 ensureBundleVersion 时它就是「还没探过」；传了的话
    * 存量为空会当场现探一次，那时 undefined 意味着「现探也没问到」。
    *
@@ -259,14 +312,25 @@ export interface InstantChatReadiness {
   workerBundleCurrent?: boolean;
 }
 
-/** 存量里那台 Worker 的 bundle 版本是不是当前这一版；没探过（undefined）返回 undefined。 */
-const resolveWorkerBundleCurrent = (
-  config: { workerBundleVersion?: string | null },
-): boolean | undefined => (
-  config.workerBundleVersion === undefined
-    ? undefined
-    : config.workerBundleVersion === AMSG_BUNDLE_VERSION
-);
+type BundleVersionConfig = {
+  workerBundleVersion?: string | null;
+  workerUrl?: string;
+  /** 体检记下版本时一并写的那台 Worker 地址（activeMsgClient 的 rememberWorkerBundleVersion）。 */
+  anthropicMessagesWorkerUrl?: string;
+};
+
+/**
+ * 存量里那台 Worker 的 bundle 版本是否不旧于当前这一版；没探过（undefined）返回 undefined。
+ * 只认记给当前 Worker 地址的那份（与 activeMsgClient 判模板标记同一条件）：换了地址、还没重新
+ * 体检时存量是旧那台的，按没探到版本处理。
+ */
+const resolveWorkerBundleCurrent = (config: BundleVersionConfig): boolean | undefined => {
+  if (!config.workerUrl || config.anthropicMessagesWorkerUrl !== config.workerUrl) return undefined;
+  const deployed = config.workerBundleVersion;
+  if (deployed === undefined) return undefined;
+  if (deployed === null) return false;
+  return deployed === AMSG_BUNDLE_VERSION || (compareBundleVersions(deployed, AMSG_BUNDLE_VERSION) ?? -1) > 0;
+};
 
 /** ready 的那一档带上 bundle 结论；不知道就不带这个键。 */
 const readyWithBundle = (workerBundleCurrent: boolean | undefined): InstantChatReadiness => (
@@ -355,7 +419,7 @@ const probeBundleCurrentNow = async (): Promise<boolean | undefined> => {
     try {
       // 问到答案时 probeWorkerVersion 会顺手把版本存进 workerBundleVersion。
       const { state } = await ActiveMsgClient.probeWorkerVersion({ timeoutMs: INSTANT_CHAT_REPROBE_TIMEOUT_MS });
-      return state === 'current' ? true : state === 'outdated' ? false : undefined;
+      return state === 'current' || state === 'ahead' ? true : state === 'outdated' ? false : undefined;
     } catch {
       return undefined;
     }
@@ -371,7 +435,7 @@ const probeBundleCurrentNow = async (): Promise<boolean | undefined> => {
 
 /** 存量优先；存量为空且调用方要求时，当场现探一次。 */
 const resolveBundleCurrent = async (
-  config: { workerBundleVersion?: string | null },
+  config: BundleVersionConfig,
   ensureBundleVersion: boolean,
 ): Promise<boolean | undefined> => {
   const stored = resolveWorkerBundleCurrent(config);
@@ -426,7 +490,8 @@ export const resolveInstantChatReadiness = async (
     console.warn(`${HEADER} 全局配置读不出来，这一轮判断不了即时对话开没开（按走不通处理，但这不是「没开」）`, error);
     return { ready: false, reason: 'config-unreadable' };
   }
-  if (!config.instantChatEnabled) return { ready: false, reason: 'disabled' };
+  if (!isAmsg2GloballyEnabled(config)) return { ready: false, reason: 'disabled' };
+  if (!isInstantChatSwitchedOn(config)) return { ready: false, reason: 'disabled' };
   // 地址排在能力前面：没填地址时那份能力位多半是上一台 Worker 留下的存量，
   // 报「Worker 太旧」会把人指去点一个根本没连上的东西。
   if (!config.workerUrl?.trim()) return { ready: false, reason: 'no-worker-url' };
@@ -455,6 +520,21 @@ export const resolveInstantChatReadiness = async (
     return { ready: false, reason: 'worker-unreachable' };
   }
   return readyWithBundle(await resolveBundleCurrent(config, ensureBundleVersion));
+};
+
+/**
+ * 这一轮会用到小红书、而 Worker 够不着那台小红书服务器吗。
+ *
+ * 「会用到」与本地提示词教小红书的条件一致（角色开关 + 小红书 MCP 配置开着 + 填了地址）。
+ * 上云的工具配置（buildToolConfig）会把够不着的小红书整个去掉，这一轮上云角色就掉了
+ * 这项能力，所以由调用方作为否决、留在本地生成。
+ */
+export const hasWorkerUnreachableXhs = (
+  char: Pick<CharacterProfile, 'xhsEnabled'>,
+  realtimeConfig: RealtimeConfig | undefined,
+): boolean => {
+  const xhs = realtimeConfig?.xhsMcpConfig;
+  return !!(char.xhsEnabled && xhs?.enabled && xhs.serverUrl && !isWorkerReachableUrl(xhs.serverUrl));
 };
 
 /** 只关心「走不走得通」的调用点用这个（设置页的互斥门）。要区分原因走上面那个。 */
@@ -515,6 +595,8 @@ export const sendInstantChatTurn = async (params: {
   signal?: AbortSignal;
   char: CharacterProfile;
   chatMessages: Array<{ role: string; content: unknown }>;
+  /** 本地「实时状态」段在 chatMessages 里的下标；-1 / 不传时 worker 把时效块追加到末尾。 */
+  timelyInsertAt?: number;
   /** 本地生成这一轮会用的凭据（effectiveApi），云端必须用同一份。 */
   api: { baseUrl: string; apiKey: string; model: string };
   /** 本地这一轮会发的采样温度；开思考时本地不发温度，这里也就不传。 */
@@ -530,6 +612,8 @@ export const sendInstantChatTurn = async (params: {
   userProfile: UserProfile;
   groups: GroupProfile[];
   realtimeConfig: RealtimeConfig;
+  /** 这一轮私聊刚算好的召回与门牌，随行的云端快照直接复用。 */
+  palaceRecall?: import('./memoryPalace/smartContext').PreparedPalaceRecall;
   /**
    * 这一轮的情绪评估，一起交给云端跑（提示词模板 + 副 API 凭据）。
    * 不传就是这一轮不评估（角色没开情绪评估 / 本轮跳过）。
@@ -540,6 +624,8 @@ export const sendInstantChatTurn = async (params: {
    * 身上有模块时传；worker 拆信封、落库侧收尾都只认它，不在回程时现算。
    */
   sarModule?: AmsgSarModuleSnapshot;
+  /** 重新生成：这一轮的回复到齐后要换下来的旧消息。 */
+  replacesMessageIds?: number[];
 }): Promise<InstantChatSendResult> => {
   const supersedes = getInstantChatPending(params.char.id);
   const requestedUuid = crypto.randomUUID();
@@ -560,10 +646,18 @@ export const sendInstantChatTurn = async (params: {
   // meta 跟本地生成那条路对齐（useChatAI 传给 safeFetchJson 的那份），两条路在列表里
   // 长得一样，只多一个云端标记。
   const logMeta = {
+    appId: 'chat',
     appName: '消息',
     charId: params.char.id,
     charName: params.char.name,
     purpose: '聊天回复',
+  };
+  const emotionLogMeta = {
+    appId: 'chat',
+    appName: '消息',
+    charId: params.char.id,
+    charName: params.char.name,
+    purpose: '情绪评估',
   };
   try {
     params.signal?.throwIfAborted();
@@ -572,6 +666,7 @@ export const sendInstantChatTurn = async (params: {
       signal: params.signal,
       char: params.char,
       chatMessages: params.chatMessages,
+      ...(params.timelyInsertAt !== undefined ? { timelyInsertAt: params.timelyInsertAt } : {}),
       api: params.api,
       ...(typeof params.temperature === 'number' ? { temperature: params.temperature } : {}),
       ...(params.maxTokens ? { maxTokens: params.maxTokens } : {}),
@@ -579,6 +674,7 @@ export const sendInstantChatTurn = async (params: {
       userProfile: params.userProfile,
       groups: params.groups,
       realtimeConfig: params.realtimeConfig,
+      ...(params.palaceRecall ? { palaceRecall: params.palaceRecall } : {}),
       ...(params.emotionEval ? { emotionEval: params.emotionEval } : {}),
       ...(params.sarModule ? { sarModule: params.sarModule } : {}),
       ...(supersedes ? { supersedesUuid: supersedes.uuid } : {}),
@@ -590,7 +686,9 @@ export const sendInstantChatTurn = async (params: {
       throw replyAbortError();
     }
     // 先记待收再释放占位（finally），挡板的两个信号无缝交接，不留「都不认」的空窗。
-    setInstantChatPending(params.char.id, uuid, Date.now(), params.char.name);
+    // 顶掉的那一轮要是重新生成，旧回复改由这一轮换下来：组装上下文时已经不带它了。
+    setInstantChatPending(params.char.id, uuid, Date.now(), params.char.name,
+      params.replacesMessageIds ?? supersedes?.replacesMessageIds);
     recordCloudApiCall({
       id: cloudApiCallLogId(uuid),
       route: 'cloud-instant-chat',
@@ -599,12 +697,28 @@ export const sendInstantChatTurn = async (params: {
       messages: params.chatMessages,
       meta: logMeta,
     });
+    if (params.emotionEval) {
+      markEmotionEvalInFlight(uuid);
+      const evalApi = params.emotionEval.api ?? params.api;
+      recordCloudApiCall({
+        id: cloudEmotionApiCallLogId(uuid),
+        route: 'cloud-emotion-eval',
+        baseUrl: evalApi.baseUrl,
+        model: evalApi.model,
+        messages: [...params.chatMessages, { role: 'user', content: params.emotionEval.prompt }],
+        meta: emotionLogMeta,
+      });
+    }
     // 顶掉的那一轮也得收尾：客户端从这一刻起不再等它的回复了（云端把两句合成一次回，
     // 它已经在跑的情况下顶不掉，但那份回复也认不回这条记录）。不收的话它会一直写着
     // 「云端生成中」，直到 5 天后被裁掉。
     if (supersedes) {
       settleCloudApiCall({ id: cloudApiCallLogId(supersedes.uuid), ok: true, superseded: true });
+      if (consumeEmotionEvalInFlight(supersedes.uuid)) {
+        settleCloudApiCall({ id: cloudEmotionApiCallLogId(supersedes.uuid), ok: true, superseded: true });
+      }
     }
+    noteInstantChatRound();
     return { ok: true, uuid };
   } catch (error: any) {
     if (params.signal?.aborted) {
@@ -612,21 +726,46 @@ export const sendInstantChatTurn = async (params: {
       await ActiveMsgClient.cancelTask(requestedUuid).catch(() => {});
       throw error;
     }
-    // 只报失败、只有事件名（跟送达端那几条同一条口径）：失败原因里带着 HTTP 状态和
-    // 上游报文，不进上报。用户侧同一时刻已经有明确的报错提示，这里只记「发生过」。
-    trackEvent('即时对话发送失败');
-    // 没交上去的这一轮同样进记录：界面上那句报错关掉就没了，而日志里留得住——
-    // 交不上去往往跟这次要发的东西有多大有关，输入构成就在这条记录里。
-    recordCloudApiCall({
-      id: `cloud-send-failed-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-      route: 'cloud-instant-chat',
-      baseUrl: params.api.baseUrl,
-      model: params.api.model,
-      messages: params.chatMessages,
-      meta: logMeta,
-      sendFailed: true,
+    // 用户没同意这家服务商：没有东西发出去过，不是发送失败。不报失败事件，轮数（分母）和失败轮数都不计，
+    // 也不进「API 调用记录」，与本机直发被拦下时一致。
+    if (!isProviderConsentDeclined(error)) {
+      // 只报失败、只有事件名（跟送达端那几条同一条口径）：失败原因里带着 HTTP 状态和
+      // 上游报文，不进上报。用户侧同一时刻已经有明确的报错提示，这里只记「发生过」。
+      trackEvent('即时对话发送失败');
+      noteInstantChatRound();
+      noteInstantChatFailure();
+      // 没交上去的这一轮同样进记录：界面上那句报错关掉就没了，而日志里留得住——
+      // 交不上去往往跟这次要发的东西有多大有关，输入构成就在这条记录里。
+      recordCloudApiCall({
+        id: `cloud-send-failed-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        route: 'cloud-instant-chat',
+        baseUrl: params.api.baseUrl,
+        model: params.api.model,
+        messages: params.chatMessages,
+        meta: logMeta,
+        sendFailed: true,
+      });
+      if (params.emotionEval) {
+        const evalApi = params.emotionEval.api ?? params.api;
+        recordCloudApiCall({
+          id: `cloud-emotion-send-failed-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          route: 'cloud-emotion-eval',
+          baseUrl: evalApi.baseUrl,
+          model: evalApi.model,
+          messages: [...params.chatMessages, { role: 'user', content: params.emotionEval.prompt }],
+          meta: emotionLogMeta,
+          sendFailed: true,
+        });
+      }
+    }
+    const formattedErr = formatUnknownError(error, '即时对话发送失败');
+    appendInstantTraceEntry({
+      ts: new Date().toISOString(),
+      event: 'instant-chat-send-failed',
+      charId: params.char.id,
+      reason: redactRelayTokensInText(formattedErr).slice(0, 240),
     });
-    return { ok: false, error: error?.message || String(error) };
+    return { ok: false, error: formattedErr };
   } finally {
     params.signal?.removeEventListener('abort', stopSending);
     if (inFlightSends.get(params.char.id) === sendToken) inFlightSends.delete(params.char.id);
@@ -640,22 +779,45 @@ export const sendInstantChatTurn = async (params: {
  * 痕迹（`amsgToolTrace`）都挂在末条上。补收路径拿到的是同一份（账本存的就是推送信封
  * 的副本），所以推送丢了也照样补得上。
  *
- * 云端回传的用量只有**最后一次**模型调用那一份——带工具的一轮会连着调好几次模型，
- * 中间几次的数在云端就没留下。跑过工具就把这笔标成「只算末轮」，让用户知道这个数字
- * 偏小，别拿它去跟账单对齐。
+ * 当前 Worker 通过 amsgModelCalls 回传每次模型请求的独立用量与续答原因；第一条替换
+ * 挂起记录，后续调用各记一条。旧 Worker 没有逐次明细时保留原有整轮记录并提示更新，
+ * 不能根据工具数量猜测每次请求的 Token。
  */
-export const settleInstantChatApiLog = (uuid: string, metadata?: Record<string, any> | null): void => {
+export const settleInstantChatApiLog = async (uuid: string, metadata?: Record<string, any> | null): Promise<void> => {
   const num = (value: unknown): number | undefined =>
     (typeof value === 'number' && Number.isFinite(value) ? value : undefined);
   const usage = metadata?.amsgUsage;
   const toolTrace = metadata?.amsgToolTrace;
-  settleCloudApiCall({
+  const hasToolTrace = Array.isArray(toolTrace) && toolTrace.length > 0;
+  const { parseModelCalls } = await import('./amsgApiCallRecords');
+  const calls = parseModelCalls(metadata?.amsgModelCalls);
+  if (calls) {
+    const { settleInstantModelCalls } = await import('./amsgApiCallLog');
+    await settleInstantModelCalls(uuid, calls, metadata ?? undefined);
+  } else settleCloudApiCall({
     id: cloudApiCallLogId(uuid),
     ok: !isReplyStopped(uuid),
     promptTokens: num(usage?.promptTokens),
     completionTokens: num(usage?.completionTokens),
-    tokensPartial: Array.isArray(toolTrace) && toolTrace.length > 0,
+    tokensPartial: metadata?.amsgUsageComplete === true ? false : hasToolTrace,
+    cloudUsageAggregated: hasToolTrace,
   });
+  if (metadata?.amsgEmotionPending === true) return;
+  if (consumeEmotionEvalInFlight(uuid)) {
+    const emotionUsage = metadata?.amsgEmotionUsage;
+    settleCloudApiCall({
+      id: cloudEmotionApiCallLogId(uuid),
+      ok: !isReplyStopped(uuid) && !metadata?.amsgEmotionError,
+      promptTokens: num(emotionUsage?.promptTokens),
+      completionTokens: num(emotionUsage?.completionTokens),
+    });
+  }
+};
+
+/** 晚投情绪评估在旁路补落或轮询超时收尾时，结清对应的云端情绪评估记录。 */
+export const settleLateCloudEmotionEvalLog = (uuid: string | null | undefined, ok: boolean): void => {
+  if (!consumeEmotionEvalInFlight(uuid)) return;
+  settleCloudApiCall({ id: cloudEmotionApiCallLogId(uuid!), ok: ok && !isReplyStopped(uuid) });
 };
 
 // ─── 推送丢了的兜底：拉服务端消息账本 ───
@@ -707,23 +869,6 @@ export const outboxPushToInbox = (
   };
 };
 
-/**
- * 补收的时效窗口：比这更早落账的条目不再往聊天流里放，直接销账。
- *
- * 两个理由。一是**噪音**：隔太久才补上来的「早上好」既尴尬又打断当下的对话，
- * 而这条路本来是为「推送刚刚丢了」准备的，正常补收都在几十秒到几分钟内完成。
- * 二是**接上账本这一刻的存量**：账本从建表起就在攒行，而客户端是这一版才开始销账的，
- * 头一次拉会把历史积压一次性倒出来——不掐时效的话，那些早就落过库的老消息会因为
- * 超出近史去重的查询窗口而重新上屏。
- *
- * 定在两天而不是一天：真实场景里用户是「周五晚上丢了一条，周日才想起来打开」，
- * 一天的窗口连隔夜加一个白天都盖不住，人还没意识到丢了消息，唯一的副本就已经在
- * 上一次开 App 时被销掉了。两天能盖住「隔一夜 + 第二天想起来」这个最常见的节奏。
- *
- * 超窗的那些不会无声无息地消失，见 OutboxDrainResult.staleDropped。
- */
-export const OUTBOX_BACKFILL_MAX_AGE_MS = 48 * 60 * 60 * 1000;
-
 export interface OutboxDrainResult {
   /** 写进收件箱、等着冲刷落库的条数。 */
   written: number;
@@ -735,126 +880,21 @@ export interface OutboxDrainResult {
    * 名单对一次，光看 written 会把被拦下的也算成补回来了。
    */
   writtenIds: string[];
-  /** 不走聊天流、当场就能销账的 messageId（太老的、不进聊天流的那几类）。 */
+  /** 已在本地持久化，或不进入聊天流、可以当场销账的 messageId。 */
   ackNow: string[];
   /** 这一趟从账本上读到的全部条目。调用方按轮次下结论时要看它。 */
   entries: AmsgOutboxEntry[];
-  /**
-   * 这一趟里**因为超出时效窗口**被销掉的聊天内容条数。
-   *
-   * 单独数出来，是因为这一档跟 ackNow 里其它几类的性质完全不同：思维链、工具请求
-   * 那些本来就不该进聊天流，销掉不损失任何东西；而这一档是**用户本该收到、现在
-   * 永久拿不回来的消息**。混在一起的话，「开一次 App 就把唯一的副本销掉了」这件事
-   * 从头到尾没有任何一处说得出口——用户后来去点「找回没收到的消息」，只会看到
-   * 一句「账本上没有漏收的消息，这条链路是通的」。
-   */
+  /** 保留调用方的返回结构；补收不再按年龄丢弃正文，恒为 0。 */
   staleDropped: number;
 }
 
-/**
- * 「这台设备已经接上服务端账本」的标记。
- *
- * 账本是服务端从建表那一刻起就在攒的，而销账是客户端这一版才有的能力。所以**第一次**
- * 拉账本时上面躺着的并不是「我丢了的消息」，而是这套机制生效之前积累下来的存量——
- * 当成补收放进聊天流的话，用户会被自己这段时间收过的消息重放一遍（定时问候、多段
- * 回复全部再来一次）。时效窗口挡不住这一档：存量的年龄本来就在窗口之内。
- *
- * 所以首次接管那一趟只做一件事：**存量整批销账，一条都不往聊天流里放**。销干净了才
- * 记这个标记，下一趟起才按正常补收处理。
- */
+/** 旧版的接管标记只保留作升级记录，不再决定消息是否补收。 */
 export const AMSG_OUTBOX_ADOPTED_LS_KEY = 'amsg2_outbox_adopted_v1';
-
-const hasAdoptedOutbox = (): boolean => {
-  try {
-    return !!localStorage.getItem(AMSG_OUTBOX_ADOPTED_LS_KEY);
-  } catch {
-    // 存储读不出来（隐私模式 / 存储关停）时按**已接管**处理：这一档下标记永远也写不
-    // 进去，当成未接管的话每一趟都会把当趟条目整批销掉，补收就永久失效了——推送真丢
-    // 的时候一条都补不回来，比偶尔多倒一次存量严重得多。
-    return true;
-  }
-};
 
 const markOutboxAdopted = (): void => {
   try {
     localStorage.setItem(AMSG_OUTBOX_ADOPTED_LS_KEY, JSON.stringify({ at: Date.now() }));
-  } catch { /* 写不进去就下次再接管一遍，反正存量已经销掉了 */ }
-};
-
-/**
- * 首次接管：账本上的存量整批销账、不进聊天流。
- *
- * 两类例外照常走补收：
- *   - 用户**此刻正等着的那几轮**（taskUuid 跟待收记录对得上）：那是刚刚发生的事，不是
- *     历史积压——否则第一次接管恰好赶上用户发消息时，那一轮的回复会被当存量销掉，用户
- *     等来的是一句「回复没能取回」。
- *   - **后台任务的结果**（`messageKind: 'result'`）：它们本来就是靠补收到达的（不弹通知
- *     的结果上游只落账本、不发推送），跟存量一起销掉的话，云端跑完的门牌整理会一声不响
- *     地蒸发。而且它们不进聊天流，没有「重放一遍」这回事——首次接管要防的是刷屏，不是
- *     数据落地。换设备 / 重装 PWA / 清过 localStorage 的用户走的正是这条路。
- *
- * 销账成功才记标记。没销干净就这一趟什么都不做、也不记标记：没销掉的条目下次还会
- * 拉回来，那时仍按接管处理。反过来（先记标记再销账）一旦销账失败，剩下的存量下一趟
- * 就会被当成补收倒进聊天流，正是这里要防的那件事。
- */
-const adoptOutboxBacklog = async (entries: AmsgOutboxEntry[]): Promise<OutboxDrainResult> => {
-  const awaitedUuids = new Set(listInstantChatPendings().map((pending) => pending.uuid));
-  const isAwaited = (entry: AmsgOutboxEntry) => !!entry.taskUuid && awaitedUuids.has(entry.taskUuid);
-  const isResult = (entry: AmsgOutboxEntry) => entry.push?.messageKind === 'result';
-  const keep = (entry: AmsgOutboxEntry) => isAwaited(entry) || isResult(entry);
-  const backlogIds = entries.filter((entry) => !keep(entry)).map((entry) => entry.messageId);
-
-  if (backlogIds.length > 0) {
-    try {
-      await ActiveMsgClient.ackOutboxMessages(backlogIds);
-    } catch (error) {
-      console.warn(`${HEADER} 账本存量没销干净，这一趟先不接管（下次重来）`, error);
-      return { written: 0, writtenIds: [], ackNow: [], entries, staleDropped: 0 };
-    }
-  }
-  markOutboxAdopted();
-  console.log(`${HEADER} 第一次接上云端账本：存量 ${backlogIds.length} 条直接销账，不往聊天流里放`);
-
-  // 上面整批销掉的存量走的是 ackOutboxMessages，不经过 backfillOutboxEntries，所以
-  // 不会计进 staleDropped——那批是「这台设备接上账本之前的历史」，不是「本该收到却
-  // 过期了」，报给用户只会让人以为刚丢了一堆消息。
-  return { ...await backfillOutboxEntries(entries.filter(keep)), entries };
-};
-
-/**
- * 这条账本行对应的消息，本地聊天记录里是不是已经有了。
- *
- * 判据跟冲刷那侧的落库去重是同一条：每条落库气泡都继承 `metadata.activeMsg2.messageId`
- * （见 activeMsgRuntime.flushInboxToChatImpl 里的 isAlreadyPersisted）。两处各留一份是
- * 因为这个模块不能反过来 import activeMsgRuntime（会成环，见文件头），改判据时两边一起改。
- *
- * 近史查询按角色缓存：一趟补收里同一个角色常常有好几条要核对。查不出来就按「本地没有」
- * 处理——这一档只决定要不要跟用户说「拿不回来了」，宁可多说一次也别把丢消息说成没事。
- */
-const isPushAlreadyInChat = async (
-  push: Record<string, any>,
-  cache: Map<string, Set<string>>,
-): Promise<boolean> => {
-  const charId = push?.metadata?.charId;
-  const messageId = push?.messageId;
-  if (typeof charId !== 'string' || !charId) return false;
-  if (typeof messageId !== 'string' || !messageId) return false;
-  let ids = cache.get(charId);
-  if (!ids) {
-    try {
-      const recent = await DB.getRecentMessagesByCharId(charId, 200);
-      ids = new Set(
-        recent
-          .map((m: any) => m?.metadata?.activeMsg2?.messageId)
-          .filter((id: unknown): id is string => typeof id === 'string' && !!id),
-      );
-    } catch (error) {
-      console.warn(`${HEADER} 核对本地聊天记录失败，这条按「本地没有」处理`, { charId, error });
-      ids = new Set<string>();
-    }
-    cache.set(charId, ids);
-  }
-  return ids.has(messageId);
+  } catch { /* 补收不依赖这份标记，localStorage 不可用也继续落库。 */ }
 };
 
 /**
@@ -873,12 +913,29 @@ const backfillOutboxEntries = async (
   entries: AmsgOutboxEntry[],
 ): Promise<Omit<OutboxDrainResult, 'entries'>> => {
   const now = Date.now();
+  const localCharIds = listUserSpaces().length > 1 ? new Set((await DB.getAllCharacters()).map(c => c.id)) : null;
   const ackNow: string[] = [];
   const writtenIds: string[] = [];
   let written = 0;
-  let staleDropped = 0;
-  // 超龄行核对本地聊天记录时用的近史缓存，一趟补收内每个角色只查一次。
+  // 每个角色只扫一次完整历史，不受最近 200 条和记忆归档水位影响。
+  // 核对失败就让本次补收失败，不能把“读不到本地”当作“从未收到”而重放。
+  const candidatesByChar = new Map<string, string[]>();
+  for (const entry of entries) {
+    const push = entry.push || {};
+    if ((push.messageKind ?? 'content') !== 'content') continue;
+    const charId = push.metadata?.charId;
+    if (typeof charId !== 'string' || !charId) continue;
+    const candidates = candidatesByChar.get(charId) ?? [];
+    candidates.push(entry.messageId);
+    candidatesByChar.set(charId, candidates);
+  }
   const persistedIdsByChar = new Map<string, Set<string>>();
+  for (const [charId, ids] of candidatesByChar) {
+    // Other users' messages still enter the shared durable inbox. Their own page
+    // will deduplicate and run the unchanged chat pipeline when that space opens.
+    if (localCharIds && !localCharIds.has(charId)) continue;
+    persistedIdsByChar.set(charId, await DB.findPersistedActiveMessageIds(charId, ids));
+  }
   // 收件箱里已经躺着的那些，各自是什么时候到这台设备的。
   //
   // 补收拉回来的这批，跟 Service Worker 直送进收件箱的那批是同一批消息、同一个主键，
@@ -902,11 +959,9 @@ const backfillOutboxEntries = async (
     const push = entry.push || {};
     const kind = typeof push.messageKind === 'string' ? push.messageKind : 'content';
     if (kind === 'result') {
-      // 聊天那道两天的时效窗刻意不套在结果上：结果晚到本来就是常态（正是为此才上云的），
-      // 隔一天回来照样该落地，跟「隔一天才弹出来的报错」不是一回事。
-      // 但「多晚算太晚」得有人管——账本留 28 天，换设备 / 重装 PWA 的用户第一次接上账本
+      // 结果的有效期由对应处理器判断。账本留 28 天，换设备 / 重装 PWA 的用户第一次接上账本
       // 会把老结果一次性拉回来。这里不替各种产物定规矩，只把账本上记的时间原样交给认领
-      // 它的那一方，由它按自己的语义判（门牌整理的上限见 PLATE_RESULT_MAX_AGE_MS）。
+      // 它的那一方，由它按自己的语义判（旧格式门牌整理见 memoryPalace/roomPlateCloud.ts）。
       if (await dispatchAmsgResult(push, { createdAt: entry.createdAt })) ackNow.push(entry.messageId);
       continue;
     }
@@ -914,17 +969,7 @@ const backfillOutboxEntries = async (
       ackNow.push(entry.messageId);
       continue;
     }
-    if (entry.createdAt > 0 && now - entry.createdAt > OUTBOX_BACKFILL_MAX_AGE_MS) {
-      // 超龄不等于用户没收到。账本行躺到超龄，最常见的成因恰恰是**消息早就送达了**，
-      // 只是收尾那笔销账是 fire-and-forget（锁屏 / 切后台就被掐断），账一直挂着没销。
-      // 所以先拿 messageId 去本地聊天记录里核对一遍：找得到就只是补一次销账，既不算
-      // 「拿不回来了」，也不该弹那句「已经拿不回来了」的红字——用户明明看过这条消息。
-      if (await isPushAlreadyInChat(push, persistedIdsByChar)) {
-        ackNow.push(entry.messageId);
-        continue;
-      }
-      // 数出来交给调用方说给用户听：这一销，这条消息就永久没了（见 staleDropped）。
-      staleDropped += 1;
+    if (kind === 'content' && persistedIdsByChar.get(push.metadata?.charId)?.has(entry.messageId)) {
       ackNow.push(entry.messageId);
       continue;
     }
@@ -951,10 +996,7 @@ const backfillOutboxEntries = async (
   }
 
   if (written > 0) console.log(`${HEADER} 从云端账本补收 ${written} 条（推送多半是丢了）`);
-  if (staleDropped > 0) {
-    console.warn(`${HEADER} 账本上有 ${staleDropped} 条超出补收窗口，只销账不上屏（这些消息拿不回来了）`);
-  }
-  return { written, writtenIds, ackNow, staleDropped };
+  return { written, writtenIds, ackNow, staleDropped: 0 };
 };
 
 /**
@@ -964,8 +1006,8 @@ const backfillOutboxEntries = async (
  * 客户端不再需要拿最近几条聊天记录去反推。读失败照常抛——「没读成」和「读到了、
  * 里面确实没有」是两个结论，调用方要拿它下判决时只能认后者。
  *
- * 头一次拉走的是另一条路（见 adoptOutboxBacklog）：那一趟账本上装的是存量，不是
- * 「我丢了的消息」。
+ * 首次和后续补收走同一条路：已落库的按完整历史去重，未收到的继续保存；
+ * 服务端仍保留的正文不会因为首次接管或年龄被丢弃。
  *
  * 调用方拿到 written > 0 之后要自己 flush 一次收件箱（见文件头注：不在这里 flush
  * 是为了避免和 activeMsgRuntime 成环）。要跟用户报「补回了几条」的，还得拿 writtenIds
@@ -973,26 +1015,68 @@ const backfillOutboxEntries = async (
  */
 export const drainOutbox = async (
   options?: {
-    /**
-     * 头一趟也把存量当「我丢了的消息」补收（默认 false = 走 adoptOutboxBacklog 整批销账）。
-     *
-     * 只给用户手点的那次补收用：自动路径分不清存量里哪些是真丢的、哪些是当时收到了只是
-     * 客户端还不会销账，倒出来就是重放；而用户是察觉到「消息没来」才去点那个按钮的，
-     * 这个判断他自己做得了。按补收处理之后照样记下接管标记，后面回到自动路径。
-     */
+    /** 兼容原调用方；首次补收如今默认恢复存量，此选项不再改变行为。 */
     treatBacklogAsMissed?: boolean;
   },
 ): Promise<OutboxDrainResult> => {
   const entries = await ActiveMsgClient.listOutboxEntries();
-  if (!hasAdoptedOutbox()) {
-    if (!options?.treatBacklogAsMissed) return await adoptOutboxBacklog(entries);
-    markOutboxAdopted();
+  const result = await backfillOutboxEntries(entries);
+  markOutboxAdopted();
+  return { ...result, entries };
+};
+
+/** 这一段是不是末段。段号缺失（单段消息 / 旧 worker）当末段处理。 */
+export const isFinalSegment = (metadata: Record<string, any> | null | undefined): boolean => {
+  const index = Number(metadata?.messageIndex);
+  const total = Number(metadata?.totalMessages);
+  return !Number.isFinite(total) || total <= 1 || (Number.isFinite(index) && index >= total);
+};
+
+/** 云端重新生成的回复到齐了，换下旧回复。这一轮只做了动作、没有留下新回复时旧的照留。 */
+const settleCloudReroll = async (charId: string, uuid: string, replaces: number[]): Promise<void> => {
+  try {
+    if ((await listRoundMessages(charId, uuid)).some(row => row.role === 'assistant')) await deleteReplacedReplies(charId, replaces);
+    else releaseReplacedReplies(charId);
+  } catch (error) {
+    console.error(`${HEADER} 重新生成的回复已落库，核对时出错，旧回复一并保留`, { charId, uuid, error });
+    releaseReplacedReplies(charId);
   }
-  return { ...await backfillOutboxEntries(entries), entries };
+  window.dispatchEvent(new CustomEvent('active-msg-progress', { detail: { charId } }));
+};
+
+/**
+ * 末段已经落库：销账，并做完只该做一次的收尾。返回 false = 这一轮早就销过账了，什么都没做。
+ * 收到末段时、末段重复送达时（上次落库后没来得及销账就被关掉）、点名发现回复其实已到齐时都走这里，
+ * 靠销账保证同一轮只收一次尾。
+ */
+export const settleInstantRound = async (
+  charId: string, uuid: string, metadata?: Record<string, any> | null,
+): Promise<boolean> => {
+  const pending = getInstantChatPending(charId);
+  if (pending?.uuid !== uuid) return false;
+  // 先记到本页再销账：销账那一刻起停止不再生效，旧回复也不会在换下来之前闪回界面。
+  const replaces = pending.replacesMessageIds;
+  if (replaces) holdReplacedReplies(charId, replaces);
+  clearInstantChatPending(charId);
+  if (replaces) await settleCloudReroll(charId, uuid, replaces);
+  // 「API 调用记录」里那笔（发出去时记的）在这里补完：用量挂在末条推送上。
+  if (!metadata?.amsgModelCalls) await settleInstantChatApiLog(uuid, metadata);
+  // 随这一轮上云的「任务被作废」回执到这里才真的销账。发出时（worker 回 202）
+  // 只是记账：202 仅表示受理，那一轮要是整个失败了，回执得留着下轮重新注入，
+  // 否则角色永远不知道自己许过的那条排程已经没了。认 uuid，上一轮迟到的结论
+  // 不许销新一轮的账。
+  void settleInstantChatExpiredNotices(charId, uuid);
+  // Only the matching final, persisted instant-chat reply can sign.
+  // A failed collection update must never replay a delivered bubble.
+  await import('./desktopPet/stickerDelivery')
+    .then(m => m.receiveCloudStickerPacks(charId, uuid))
+    .catch(error => console.warn(`${HEADER} 专属表情仍待收，下次私聊回复时重试`, { charId, error }));
+  return true;
 };
 
 /**
  * 这一轮收尾成「没等到回复」：销账 + 在聊天流里留一条说明。
+ * 动手前先看聊天记录：末段已经在里面的，回复其实到齐了，只是上次落库后没来得及销账，按成功收尾。
  *
  * 只在云端给了明确结论之后调（任务行已失败 / 行没了而 outbox 里也没有），所以这里
  * 不再去 cancel 那条任务——失败的行不会再跑，没了的行也没什么可取消的。
@@ -1013,10 +1097,24 @@ export const failInstantChatPending = async (
   reason?: string,
 ): Promise<void> => {
   if (getInstantChatPending(charId)?.uuid !== uuid) return;
+  let landed: Awaited<ReturnType<typeof listRoundMessages>> | null = null;
+  try { landed = await listRoundMessages(charId, uuid); }
+  catch (error) { console.warn(`${HEADER} 核对这一轮有没有落库时出错，已到的部分不动`, { charId, uuid, error }); }
+  // 读库期间可能已经收到末段，或用户又发了一条
+  const pending = getInstantChatPending(charId);
+  if (pending?.uuid !== uuid) return;
+  const finalRow = landed?.find(row => row.role === 'assistant' && isFinalSegment(row.metadata));
+  if (finalRow) {
+    void import('./friendFeedEmotion').then(m => m.settleFriendFeedCloudTask(charId, uuid, true)).catch(() => {});
+    await settleInstantRound(charId, uuid, finalRow.metadata);
+    announceEmotionDone(charId);
+    return;
+  }
   if (!clearInstantChatPending(charId)) return;
   // 这一轮随 chat 段上云的作废回执跟着作废：没销账 = 还是「未告知」，下一轮会重新
   // 注入。销掉的话角色永远不知道那条任务被作废过，聊天里许下的承诺就这么没了。
   discardInstantChatExpiredNotices(charId, uuid);
+  void import('./friendFeedEmotion').then(m=>m.settleFriendFeedCloudTask(charId,uuid,false)).catch(()=>{});
   // 「情绪更新中」那盏灯也在这里熄。
   //
   // 平时它的熄灭信号搭在最后一条回复的推送上（metadata.amsgEmotionDone，见
@@ -1030,16 +1128,24 @@ export const failInstantChatPending = async (
   // 只报失败、只有事件名：云端点名说这一轮没成（或回复取不回来）。这一格涨起来说明
   // 云端生成或推送链路在掉队，比用户来报「一直在输入」早得多。
   trackEvent('即时对话云端任务失败');
+  // 同一 uuid 不会重复计：上面先核对再销账（同步、中间没有 await），第二次进来已经对不上了。
+  noteInstantChatFailure();
   // 「API 调用记录」里那笔挂着的也收尾，否则它会一直写着「云端生成中」直到被裁掉。
   settleCloudApiCall({ id: cloudApiCallLogId(uuid), ok: false });
+  if (consumeEmotionEvalInFlight(uuid)) {
+    settleCloudApiCall({ id: cloudEmotionApiCallLogId(uuid), ok: false });
+  }
   try {
+    // 重新生成没成：旧回复留着，只到了一部分的新回复撤掉。
+    if (pending.replacesMessageIds && landed) await DB.deleteMessages(landed.map(message => message.id));
     await DB.saveMessage({
       charId,
       role: 'system',
       type: 'text',
+      metadata: { replyFailure: true },
       content: reason
-        ? `[即时对话没能完成：${reason}。可以重新发一次。]`
-        : '[即时对话没能完成：云端已处理这条消息，但回复没能取回（推送和云端副本都没拿到）。可以重新发一次。]',
+        ? `[即时对话未完成：${reason}。请重新发送。]`
+        : '[即时对话未完成：云端已处理此消息，但无法取回回复（推送和云端副本均未收到）。请重新发送。]',
     });
     window.dispatchEvent(new CustomEvent('active-msg-progress', { detail: { charId } }));
   } catch (error) {
@@ -1047,21 +1153,32 @@ export const failInstantChatPending = async (
   }
 };
 
+/** 这一轮云端回复已经落库的消息。 */
+export const listRoundMessages = async (charId: string, uuid: string) =>
+  (await DB.getMessagesByCharId(charId)).filter(message => (message.metadata as any)?.activeMsg2?.taskUuid === uuid);
+
+/** 停止后界面上算「看见过」、要留下的消息。重新生成的一轮留旧回复，新的一句都不留。 */
+const keptOnStop = (pending: AmsgInstantChatPending): Set<number> | undefined =>
+  pending.replacesMessageIds ? new Set() : getReplyDisplayIds(pending.charId);
+
 /** Stop locally first; a failed remote request must never let late content reappear. */
 export const stopInstantChat = async (charId: string): Promise<void> => {
   const pending = getInstantChatPending(charId);
   if (!pending) return;
-  const visibleIds = getReplyDisplayIds(charId);
+  const visibleIds = keptOnStop(pending);
   markReplyStopped(pending.uuid);
   clearInstantChatPending(charId);
   discardInstantChatExpiredNotices(charId, pending.uuid);
+  void import('./friendFeedEmotion').then(m=>m.settleFriendFeedCloudTask(charId,pending.uuid,false)).catch(()=>{});
   announceEmotionDone(charId);
   settleCloudApiCall({ id: cloudApiCallLogId(pending.uuid), ok: false });
+  if (consumeEmotionEvalInFlight(pending.uuid)) {
+    settleCloudApiCall({ id: cloudEmotionApiCallLogId(pending.uuid), ok: false });
+  }
   // Issue cancellation immediately; history reconciliation must not delay the remote abort.
   const cancel = ActiveMsgClient.cancelTask(pending.uuid);
   const keptText = stageStoppedReplyReceipt(charId, pending.uuid, (async () => {
-    const messages = (await DB.getMessagesByCharId(charId)).filter(message =>
-      (message.metadata as any)?.activeMsg2?.taskUuid === pending.uuid);
+    const messages = await listRoundMessages(charId, pending.uuid);
     const kept = messages.filter(message => !visibleIds || visibleIds.has(message.id));
     const unseen = messages.filter(message => visibleIds && !visibleIds.has(message.id));
     if (unseen.length) await DB.deleteMessages(unseen.map(message => message.id));
@@ -1073,4 +1190,44 @@ export const stopInstantChat = async (charId: string): Promise<void> => {
   const results = await Promise.allSettled([cancel, reconcile]);
   const failed = results.find(result => result.status === 'rejected');
   if (failed?.status === 'rejected') throw failed.reason;
+};
+
+/**
+ * 全局总开关关闭时立即收束本机所有正在等待的即时对话轮次：熄灭输入中与情绪灯、结清调用记录、
+ * 清理未展示的分段，返回待尽力取消的远端任务 UUID 列表（不在此处等待网络）。
+ */
+export const abortAllInstantChatPendingsLocally = async (): Promise<string[]> => {
+  const pendings = listInstantChatPendings();
+  if (pendings.length === 0) return [];
+  const uuids: string[] = [];
+  for (const pending of pendings) {
+    const visibleIds = keptOnStop(pending);
+    markReplyStopped(pending.uuid);
+    clearInstantChatPending(pending.charId);
+    discardInstantChatExpiredNotices(pending.charId, pending.uuid);
+    void import('./friendFeedEmotion')
+      .then((m) => m.settleFriendFeedCloudTask(pending.charId, pending.uuid, false))
+      .catch(() => {});
+    announceEmotionDone(pending.charId);
+    settleCloudApiCall({ id: cloudApiCallLogId(pending.uuid), ok: false });
+    if (consumeEmotionEvalInFlight(pending.uuid)) {
+      settleCloudApiCall({ id: cloudEmotionApiCallLogId(pending.uuid), ok: false });
+    }
+    uuids.push(pending.uuid);
+    await stageStoppedReplyReceipt(pending.charId, pending.uuid, (async () => {
+      try {
+        const messages = await listRoundMessages(pending.charId, pending.uuid);
+        const kept = messages.filter((message) => !visibleIds || visibleIds.has(message.id));
+        const unseen = messages.filter((message) => visibleIds && !visibleIds.has(message.id));
+        if (unseen.length) await DB.deleteMessages(unseen.map((message) => message.id));
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('active-msg-progress', { detail: { charId: pending.charId } }));
+        }
+        return kept.map((message) => message.content).join('\n');
+      } catch {
+        return '';
+      }
+    })());
+  }
+  return uuids;
 };

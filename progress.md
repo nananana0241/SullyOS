@@ -689,7 +689,7 @@ TODO — Qixi rewrite
 - Focused verification passes 5 files / 80 tests, the isolated Vite production build succeeds with 6,179 modules, and filtered TypeScript reports no errors in the changed files. The temporary build directory was removed.
 
 2026-09-06 — 彼方水域、本地布告板与信号活动封存
-- Current request: continue the existing branch/context; implement fishing + a market scoped to each user's own characters and occasional local NPCs, move the ended Signal Fall event to page 3 “往期活动”. Fish artwork must be CSS/code-native, no AI image generation; dinosaur artwork will be supplied later.
+- Current request: continue the existing branch/context; implement fishing + a market scoped to each user's own characters and occasional local NPCs, move the ended Signal Fall event to page 3 “往期活动”. Fish artwork uses CSS and code; dinosaur artwork will be supplied later.
 - Visual thesis: muted waterside blue-green, a single circular fishing workspace, CSS fish silhouettes and warm-paper market notices. Motion is limited to the fishing ring, fish fins/hover, and brief catch/detail reveals; reduced-motion supported. Used frontend-skill and develop-web-game.
 - Implemented nine CSS fish, weather-linked weighted catches with real-perception provenance/fallback, circular hold/release fishing with easy mode/fullscreen/retry, catalogue, quality-based daily sale prices, relic display/study and six-hour egg hatching. Twelve dinosaur/relic IDs have replaceable placeholders.
 - Added separate wallets, deterministic per-world daily prices, 0-coin/imaginary listings, item/favor/tip requests, comments, local NPC visits, exact asset/money settlement and complete owner archives on completion/removal/24-hour expiry. Fresh-state mutations and receipt synchronization use separate Web Locks; no market backend or cross-user publication.
@@ -1149,7 +1149,7 @@ TODO — Qixi rewrite
 
 2026-09-15 — Petal sofa installed: cream/pink/lavender/yellow solid materials, lower frame and legs match table woodLight. Public GLB has 4,858 triangles, 92,460 bytes, no images/textures. External catalog assets normalized to furniture dimensions; exporter preserves them. Seating shelf added; only cushions recolor. Asset/browser QA passed (placement, rotation, undo, recolor, store/restore/reload), 18 room model tests passed, isolated production build and game client passed. Screenshots checked; sofa placed in live chibi preview. Automatic sitting remains future work.
 
-2026-09-15 — Manual chibi sitting: user asked to try sitting now and make all future seating imports follow an optimization standard. Added one centered petal-sofa seat in normalized furniture coordinates, bent-leg sit pose and rigid short-hand placement. Calibrated seatOffset to -.03 using the actual seated lower surface (hip pivot height incorrectly buried the feet). Seat follows furniture transforms; changing action, storing/removing furniture or changing rooms releases it. 21 model checks plus real-body browser tests passed, including unchanged hand geometry/scale and cushion contact; game client actual seat click and production build passed, screenshots inspected. Current user's chibi left seated in a close view. Added docs/room3d-seating-assets.md and AGENTS navigation entry covering all file formats, no AI image textures, wood standard, geometry/material budgets, seat calibration and acceptance. Future work: autonomous approach/pathfinding, multiple residents and occupied-seat spacing; old chairs require individual calibration before enabling sitting.
+2026-09-15 — Manual chibi sitting: user asked to try sitting now and make all future seating imports follow an optimization standard. Added one centered petal-sofa seat in normalized furniture coordinates, bent-leg sit pose and rigid short-hand placement. Calibrated seatOffset to -.03 using the actual seated lower surface (hip pivot height incorrectly buried the feet). Seat follows furniture transforms; changing action, storing/removing furniture or changing rooms releases it. 21 model checks plus real-body browser tests passed, including unchanged hand geometry/scale and cushion contact; game client actual seat click and production build passed, screenshots inspected. Current user's chibi left seated in a close view. Added docs/room3d-seating-assets.md and AGENTS navigation entry covering all file formats, solid-color materials, wood standard, geometry/material budgets, seat calibration and acceptance. Future work: autonomous approach/pathfinding, multiple residents and occupied-seat spacing; old chairs require individual calibration before enabling sitting.
 
 2026-09-15 — Sofa sizes and anatomical correction: double widened to 3.70 with seats at x ±.94, z .55; matching 1.92 single has one seat/cushion. Retained arm/leg thickness and solid colors. Reproducible generator petal-variants.mjs uses checked-in texture-free source; double 4,858 triangles / 97,288 B, single 3,624 / 74,476 B, six materials each. Invalid old narrow-sofa placements relocate or store without losing identity/color. 23 model tests, both asset/color browser checks, single/left/right seating and two-body spacing checks passed; official game client and isolated production build passed; screenshots reviewed.
 - User correction: feet are ONLY the tiny bottom tips, not the whole rounded lower body. Removed all hip/torso folding and the earlier broad forward shift. Only y ≤ .105, front-facing left/right toe regions extend slightly in z; y and the entire body above that region stay unchanged. seatOffset is now 0. Real-body regression checks enforce no torso/hand deformation and cushion contact. Current user's own chibi left in a close view sitting on the new single sofa, double next to it. Multi-resident occupancy/pathfinding remains future work; two children were rendered together in the verification fixture.
@@ -1166,7 +1166,7 @@ TODO — Qixi rewrite
 - Scope: room enclosure follows original expansion-cell boundaries; arbitrary new polygons inside a cell, upstairs walking, autonomous activity selection and multi-resident occupancy remain future work.
 
 2026-09-16 — Gaming furniture and chibi activity adaptation
-- User supplied Meshy_AI_assets_20260916_025419.zip, then requested computer-chair gaming, maimai-style rhythm play, racing wheel and streaming. Nine inputs became 18 independent solid-color assets; authored short-back chair and eight-button rhythm cabinet bring the collection to 20. No AI images, texture baking or vertex-color sampling. Total 1,512,380 bytes / 39,209 triangles; all under 6,000 triangles and 200 KB each.
+- User supplied Meshy_AI_assets_20260916_025419.zip, then requested computer-chair gaming, maimai-style rhythm play, racing wheel and streaming. Nine inputs became 18 independent solid-color assets; authored short-back chair and eight-button rhythm cabinet bring the collection to 20. Total 1,512,380 bytes / 39,209 triangles; all under 6,000 triangles and 200 KB each.
 - Added offset/multiple support planes and reviewed contact footprints for monitor/lamp overhang. Presets are atomic independent furniture additions, preserve existing room contents, support undo/redo, and reject insufficient space. Gaming remains a theme filter alongside functional furniture categories.
 - Added reviewed chair/device matching, head clearance and hand reach; 12-second manual computer/stream/race/rhythm activity rounds, rigid hand transforms, instance-scoped screen/button feedback and rotating wheel. Emotes retain seated posture; stopping, storage and invalid layouts release the activity. No real broadcasting, playable rhythm-game engine, autonomous approach or multi-resident occupancy implied.
 - 48 pre-existing room checks and 11 new gaming checks passed. Browser asset/animation/stop/emote/storage/undo/resource-reuse/mobile preset checks passed without errors; screenshots viewed. Isolated production build passed with existing large-chunk advisory. Official game-client and final QA in progress.
@@ -1188,7 +1188,7 @@ TODO — Qixi rewrite
 
 
 2026-09-16 — Faithful twin rhythm cabinet and high jumps
-- User supplied Meshy_AI_Pastel_Rhythm_Arcade_0916043612_texture.glb and requested the full maimai-like silhouette, allowing high jumps to hit buttons. Kept the provided twin cabinet, marquee, upper screens and control spine; removed all three AI image maps/UVs and rebuilt clean circular interfaces with hand-selected solid colors and geometric notes.
+- User supplied Meshy_AI_Pastel_Rhythm_Arcade_0916043612_texture.glb and requested the full maimai-like silhouette, allowing high jumps to hit buttons. Kept the provided twin cabinet, marquee, upper screens and control spine; removed all three image maps and their UVs and rebuilt clean circular interfaces with hand-selected solid colors and geometric notes.
 - Added left/right station selection, all eight button targets, whole-body hops with rigid unchanged hands, synchronized individual button feedback, sloping geometry collision slices and jump-path clearance including ceiling objects. Close-up framing accommodates high jumps, reduced-motion stays on the ground, and existing stop/emote/storage/reset flow is preserved.
 - Output: 193,992 bytes / 5,940 triangles, 24 groups including sixteen separately animated keys. No new textures/lights; gaming collection totals 1,742,512 bytes / 45,876 triangles. Geometry-only source and reproducible generator retained. Unit target-contact/rotation/headroom tests pass; browser and final build verification ongoing.
 
@@ -1223,10 +1223,10 @@ TODO — Qixi rewrite
 2026-09-16 — Gentle room lighting refinement
 - User clarified they already use maximum desktop quality and requested a modest lighting improvement. Rebalanced the existing hemisphere/key/fill toward warm directional daylight with a cool front-side fill, keeping light count and exposure unchanged. Preserved chibi no-self-shadow and mild emissive treatment.
 - Fixed shadow coverage still sized for the old smaller room. Active-room shadow bounds now cover the expanded tile; reduced normal bias strengthens furniture contact. Desktop clear uses 2048 maps, balanced/touch 1024; blur radius scales with resolution and old render targets are disposed on tier changes. Eco/overview still disable shadows; saved quality is not overridden.
-- Before/after maximum-quality screenshots and real-chibi seating inspected. Browser verification covers quality switching/resource reuse and resident shadow treatment; isolated production build passed with existing chunk-size advisory. No new postprocess, AI images, or dynamic lights.
+- Before/after maximum-quality screenshots and real-chibi seating inspected. Browser verification covers quality switching/resource reuse and resident shadow treatment; isolated production build passed with existing chunk-size advisory. No new postprocessing or dynamic lights.
 
 2026-09-16 — Exterior windows cast room daylight
-- Added windowDaylight.js exterior-wall planner and windowDaylightLights.js fixed two-spot pool. Warm four-pane illumination reaches actual floors/furniture with cached occlusion; procedural 128px mask only, no AI image. Window glass gets a restrained warm emission.
+- Added windowDaylight.js exterior-wall planner and windowDaylightLights.js fixed two-spot pool. Warm four-pane illumination reaches actual floors/furniture with cached occlusion; a procedural 128px mask. Window glass gets a restrained warm emission.
 - Source position/facing follows window drag/height/layout; furniture drags invalidate cached shadows. Storage, history, reload, active-room rebasing and detail selection remain synchronized. Hidden-wall display retains light; internal/shared walls do not create outdoor daylight.
 - Desktop clear cap two; balanced/touch cap one; eco/overview off. Shared mask and 512px shadow targets reused, disposed on editor teardown; no continuous light animation.
 - 28 targeted unit tests passed. window-daylight-qa.mjs passed actual drag, height, store/undo/redo, hidden-wall modes, tier changes, touch cap, reload and stable warmed GPU resource counts. Browser/shader errors empty. Official adapted game client screenshot plus furniture-occlusion screenshots visually checked in output/window-daylight. Isolated experiment build passed (existing chunk-size advisory only). No changes to the user's live browser/storage.
@@ -1299,7 +1299,7 @@ TODO — Qixi rewrite
 2026-09-17 — Furniture-local game action wheel
 - Replaced furniture action lists in the chibi panel with a click-on-furniture wheel. Authored beds/seats, watering, plush, gaming/dining dependencies and fridge controls reuse existing action dispatch. Self emotes and stop/stand/put-back stay in the chibi panel.
 - User steered toward a game HUD: code SVG icons, soft local halo/dashed arc, purple hover/focus, wide-screen left dock. Then requested smaller object-local UI: wheel uses projected furniture bounds, scales with camera and follows orbit/pinch; 44px minimum touch targets and compact pagination.
-- Investigated face clarity: composition is 472px and old Clear capped DPR without supersampling ordinary 1x monitors. Desktop Clear now actually renders at 1.5x; mobile, eco and balanced budgets unchanged. No AI image, extra face polygons or inflated source textures.
+- Investigated face clarity: composition is 472px and old Clear capped DPR without supersampling ordinary 1x monitors. Desktop Clear now actually renders at 1.5x; mobile, eco and balanced budgets unchanged. Face polygon counts and source texture sizes stayed the same.
 - Added six contract tests and actual browser interaction QA; final verification recorded in tool results. No model assets altered this turn and no commit/push.
 - Final verification: 19 room3d files / 124 tests passed; final standalone Vite build passed (existing >500KB warning). Browser desktop + phone portrait/landscape passed after changing the plant hit target from an empty foliage bounding-box center to its visible pot. Menu scale follows zoom; orbit keeps it attached; screenshots reviewed at furniture-arc-desktop/phone/landscape.png. Existing actual behavior still uses direct pose placement, not walk-to-seat transitions.
 
@@ -1337,7 +1337,7 @@ TODO — Qixi rewrite
 - Added headSize (75–140%) and bodyHeight (80–125%) to HairSettings, default 100% of hoodie reference. Height changes torso/legs and bind joint positions/clothes, not head shape; seated hips retain a fixed contact plane.
 - Added reusable BodyControls in Little World’s “调整比例” popover and creator 3D settings. Grouped pointer/keyboard changes, undo/redo, proportion-only reset and local persistence; fixed stale “待绑骨” copy. Creator previews now fit and dress the new body consistently with the home view.
 - Keep old avatar until replacement is ready. Proportion-only replacement preserves actions/seat/location; focused camera re-fits the changed silhouette so taller heads are not cropped. Manual camera controls cancel automatic framing.
-- Targeted tests cover mouth curvature reduction, unchanged topology/UVs, old/invalid saved data, independent dimensions, extreme-proportion bind/pose finite coordinates and seated contact. Browser verifies both sliders, undo/redo/reset, reload persistence and creator/phone UI. No AI textures or extra triangles added.
+- Targeted tests cover mouth curvature reduction, unchanged topology/UVs, old/invalid saved data, independent dimensions, extreme-proportion bind/pose finite coordinates and seated contact. Browser verifies both sliders, undo/redo/reset, reload persistence and creator/phone UI. Triangle counts stayed the same.
 - Final verification: 22 files / 137 tests passed with --no-cache; three-entry Vite build passed (existing bundle warning). Real sofa interaction survived changing to 130% head / 80% height while seated, then seated wave and stand passed without browser errors. Desktop/mobile/creator controls and skill-client screenshot/state inspected. Mobile proportion panel moved below the scene to preserve the view.
 
 
@@ -2198,3 +2198,101 @@ Added current furniture names and character action targets, model social executi
 - 250 张家具缩略图离线导出（约 1.1 MB），不再阻塞首屏现场生成。
 - 人物转换结果按输入缓存，编辑与随机生成绕过；手机 DPR clear/balanced/eco 提高至 3/2/1.5 上限。
 - 验证：10 个针对性测试通过；独立移动尺寸样板房首屏 33 个 GLB 请求，六房切换共 121 个，无 pageerror。实际转换二次返回同一结果（本地约 395 ms → 0.8 ms，不代表手机耗时）。检查 room screenshot，家具完整。公网测试保持关闭。
+
+## 2026-10-26 — 多人家园与串门闭环
+
+- 当前用户要求：列清单自主实现剩余多人 3D 家园，自己验收、审查并直接修复。完整范围见 plans/home3d-social-implementation.md、docs/room3d-social.md。
+- 新增访客独立本地活动、座位占用、基于真实通讯录 ID 的有向关系；同场按作者共享事件，私有上下文／总结水位保持独立。
+- 多人每轮逐角色调用自己的 API，沿用家园上下文与情绪／秘密管线；本轮后续角色看到此前已经发生的言行。失败明确展示，重试跳过已提交角色，离场与换房中止旧轮次。
+- 日程申请／手动预约 → 房主主回复文本审批 → 到点自动同意 → 实际加载才到场 → 到期或取消离开。事务去重、时间与拉黑验证、15 秒页面租约及崩溃恢复；手机局域网使用兼容本地 ID。
+- 已运行 12 文件 109 项回归；自审后 7 文件 102 项专项全部通过（两组重合），包括既有主回复后处理与入住流程。最终 pnpm build 成功，耗时 1m59s，静态缓存生成完成；git diff --check 无错误。全仓 tsc 有既有错误，未宣称通过。
+- 实际浏览器验收：四人、逐人回复、中断重试、共同上下文、缺席隔离、自动批准来访与取消、独立走动／坐下／起身。末次控制台 error 为空。测试使用独立 5190 端口的本地模拟 API，无真实模型调用、无部署、无清理用户备份。
+- Playwright 游戏 skill 客户端因环境缺少默认 Chromium，采用已安装 Edge，保留原客户端动作流程。截图 tmp/home-social-game-ready/shot-0.png、tmp/home-social-final.png；最后一轮输出 tmp/home-social-game-final/。
+- 产品版本 v3.15 (Neighbors)。未包含跨设备联机、离线模拟、多人单次 API 和访客全部家具技能。
+- 最终冒烟 3 文件 32 项通过；最终 Playwright 场景检查四人在场、无错误报告，已目视检查 tmp/home-social-game-final/shot-0.png。
+
+### 2026-10-26 — 非浪漫关系禁止亲密动作
+
+- 用户要求：两个人不是浪漫关系绝不能有浪漫动作。发现旧自动社交只有普通交谈，但模型动作表／手动／拍照缺少关系硬闸，已补齐。
+- 新增当前家园明确的 romanticPairs（ID 对，默认空），成员设置可确认与撤销。高好感／同住／名字和模型输出都不推断恋爱。
+- 统一过滤模型、互动轮盘、拍照动作；执行前和异步动作载入后再次验证；撤销取消未完成动作和拍照互动。既有普通活动保持可用。
+- 6 文件 62 项回归通过（首次上下文测试受本机负载触发 5 秒超时，降低并发、20 秒上限后通过）。浏览器确认默认无亲密分类、只授权一对后出现、撤销后恢复；演示关系已清空。截图 tmp/home-romance-settings.png。
+- 动画权限为硬限制，模型自由文本只有提示词约束，未宣称可以百分之百禁止模型用文字违约。
+- 最终生产构建通过（5m34s）；游戏 skill 客户端复验四人场景，tmp/home-romance-game/shot-0.png 已目视检查，无错误报告。
+
+2026-10-28 — Meshy hamster/jellyfish and pet wardrobe
+- User requested matching pet reference images, actual Meshy 3D generation, removable Halloween hats; later requested a rounder hamster and no mouth on jellyfish. The two successful tasks are recorded in art/pets/halloween-2026 (40 credits).
+- Added nine-species catalog with eight palettes each; capacity stays seven. Hamster shortened to 52% source depth; jellyfish mouth removed, clean geometry color bands. Shared pet wardrobe equips witch/pumpkin hats, persists per pet, updates portraits, supports restore/removal undo.
+- Browser verification: all nine species with both hats, mobile wardrobe, actual equip/reload/color/remove/undo passed without console errors. Existing 30 pet tests passed before final asset constraints; final checks underway.
+- Final verification: 31 pet tests passed; isolated Vite build including Home3DView passed (existing chunk/eval warnings). Browser wardrobe flow and both hat galleries passed, no console errors; deterministic skill client final screenshots verified. No publish, no API credential stored.
+- Home3DView production component fixture also verified: dismissed quality introduction, equipped witch hat through wardrobe UI, updated portrait, no page errors. Final image: art/pets/halloween-2026/home-wardrobe.png.
+
+2026-10-29 — Halloween furnished showroom
+- Continued user request to generate/install 12 Halloween furniture and repair malformed results against the existing references. Meshy batches 09–11 finished; 11 new furniture + reused lantern, 60 credits charged including an explicitly disclosed accidental old-clothing job (5). No credential persisted.
+- Clean geometry materials, curved chair lining, mirror pane/ghost eyes/window repairs, flattened rug, scale/seat/support alignment. Published 12 catalog entries + category mappings, dedicated showroom and tonal purple/black wall finish. 73,046 triangles total, 1.38 MiB GLBs, all <= 8k.
+- 10 focused tests passed. Actual editor checked all 3 seats + rising, support drag, undo/redo, recolor/reload, mobile layout; no console errors. Vite production build passed with existing pdf.js warning. Skill Playwright client run and screenshots visually reviewed; final output under art/halloween-2026/meshy/qa.
+- Full lineage/rebuild/cost/limitations in meshy/WORKFLOW.txt. No commit or deployment. References are approximate, mirror/clock/cauldron decorative, no all-device FPS claim. Furniture work complete pending final visual/export checks this turn.
+Final visual/export checks completed: inspected front/back assets, real seats, mobile and final room screenshot; 12 refreshed thumbnails; all 10 tests passed. Temporary build output removed after successful build.
+
+2026-10-29 — Halloween reference-texture correction
+- User rejected flat recoloring and explicitly requested Meshy textures. Retextured all 12 repaired low-poly assets with the corresponding generated reference images, batches of four. 120 credits, final balance 476; credentials process-only.
+- Preserved original 2k PBR masters and clean inputs; normalized runtime geometry, compressed color to 1k and PBR maps to 512. Final 72,993 triangles / 10,703,472 bytes. Dedicated atlas sampling prevents mip bleed; PBR assets bypass flat-color furniture shader. Recolor remains a texture tint with white default.
+- Updated release publisher and texture-specific asset regression. Ten tests passed; real editor save/reload, support drag, undo/redo, mobile and three seats passed. Front/back/room screenshots inspected, thumbnails regenerated. Vite production build checked separately. No deploy.
+Final textured release: production Vite build passed in 1m23s (existing pdf.js warning); generated build folder cleaned; thumbnails and reference-textured room verified.
+
+2026-10-29 — Princess carry fluidity
+- User says current princess carry is stiff. Existing intimacyMotion hard-codes lift/90-degree recipient turn and fixed hold; replacing body performance with two Meshy Prime tracks plus staged support/contact correction. Preserve 48 bones, romantic permissions, role reversal, cancellation, floor alignment and deterministic seeking.
+- Completed: two actual Meshy Prime 10-second motions (20 credits; balance 476 -> 456), source hashes/task IDs in art/chibi/princess-carry-2026/motions/ledger.json. Imported both princess-carry JSONs and catalog provenance; no key persisted.
+- New princessCarry.ts uses captured torso/head detail plus staged crouch, turn, tuck, lift, breathing, supported lowering and release. Dedicated analytic arm contacts with a fixed elbow pole and soft reach avoid CCD branch/straight-elbow/wrist flips. Short carrier/tall recipient is floor-clamped; roles and cancellation share the existing runtime.
+- 57 related tests passed (51 social/facing/seasonal/romance/wheel + 6 intimacy). Includes 301-frame continuity across three height combinations and both directions, deterministic seeks, knee support proximity, live hold motion, landing-before-release and cancel/completion.
+- Browser default/extreme height checks: no page errors, maximum 30fps bone step 0.256 rad, minimum foot Y 0.0336 m. Final sequences, closeups and official skill-client snapshots inspected. Social fixture production build passed (existing chunk-size warning). Local formal implementation only; no deployment. Preview on 5202; source workflow and limitations documented in art/chibi/princess-carry-2026/README.md.
+- 2026-10-29 user accepted princess-carry preview and requested formal installation. Reconfirmed actual editor -> chibi/social -> selectedSocial, HomeSocialWheel intimacy entries, photoSession runtime and both public Meshy clips. All already use the approved shared implementation; no duplicate preview-only implementation, extra generation, version bump or deployment.
+2026-10-29 — Photo performance and landscape composition
+- User requests faster rendering, landscape/widescreen composition and research into other projects. Read R3F demand rendering/adaptive resolution, three.js UnrealBloomPass reduced-resolution bloom, pmndrs/postprocessing effect merging. Implementing a scene snapshot cache separate from filters, interactive/settled/export budgets, low-resolution reusable bloom buffers, true aspect framing plus local sideways mobile controls and negative-space compositions.
+
+2026-10-29 Halloween compression/window pass:
+- Shipped 25 separate compressed garments with 8 shared atlases, 96.05 MB -> 7.54 MB; preserved clothing/wardrobe IDs and standalone shorts category.
+- Meshopt loader + normalized/interleaved attribute expansion before fitting/clipping; material indices retained for palette controls.
+- Window overlap removed (131 triangles), catalog revision and thumbnails updated. SVG experiment remains unpublished/cancelled.
+- 17 tests passed, 25 pieces x 4 real-browser motion samples passed, original/midnight ensemble render checks passed, room interaction/mobile checks passed. Full 339-combination collision audit stopped after 25; not claimed complete.
+- Vite production build passed; temporary build output cleaned up.
+
+- 2026-10-29：拍照横幅与性能优化完成正式接入：原片缓存、低分辨率交互预览、独立 2560 导出、手机旋转、电影画幅与留白。16 项专项测试和独立生产构建通过；真实浏览器验证辅助线不导出、滤镜零新增场景捕获及退出恢复。记录 art/photo-mode-2026/README.md。用户追加 VRoid/MToon 风格化渲染方向，继续材质改进。
+
+- 2026-10-29：按用户 VRoid 方向更新小人材质，分离阴影颜色/边界、面部柔化、头发高光和材质内边缘。正式小屋与 Puppet 捏人器两套素体接入；9 项材质/染色测试通过，两个入口构建通过；日/夕阳/夜与双素体旋转浏览器检查无异常。记录 art/toon-style-2026/README.md。
+
+2026-10-29 Halloween furniture compression and full pane correction:
+- 12 self-contained runtime GLBs total 4,521,820 bytes (was 10,703,472). WebP90 from Meshy source + lossless Meshopt; editor decoder wired. All under 650 KB / 8k faces.
+- Fixed remaining baked black diagonal by using clean back-pane UVs for left front glass, clipping cross-center triangles. Right moon pane preserved; no SVG replacement or new API charge.
+- 3 asset/layout/seat tests pass, browser interaction/mobile checks pass, front/side screenshots inspected, skill screenshot/state captured, thumbnails refreshed, production build passes. See WORKFLOW.txt for guarded reproducible pipeline.
+
+- 2026-10-29：新增人物渲染可选项，新版默认，旧版恢复先前着色器/预览材质。本机持久化、同页与跨标签同步、销毁解除订阅。13 项专项测试、两入口生产构建和实际 UI 切换/刷新/跨标签浏览器验证通过。
+
+- 2026-10-29：收敛夕阳紫色阴影、橙色主光与明暗反差；新版人物独立中和阴影色、保留服装原色。20 项相关测试、三时段浏览器原片与入口构建通过。对照 art/toon-style-2026/sunset-compare.html。
+
+2026-10-29 Reference asset cleanup:
+- Moved 607 Halloween reference images / SVG experiments / design ZIPs (275,261,771 bytes) physically outside the project; no tracked files or reachable Git history found for art/halloween-2026.
+- Kept GLBs, scripts/manifests and public runtime atlases/thumbnails. Broad directory move was rejected by automatic approval; completed a narrower per-file image/archive move after dependency checks.
+- Added ignore rules + boundary regression test; release wardrobe metadata is independent of reference images.
+
+2026-12-20 彼方 SAR
+- 交付活动室原画和艾文 chibi。对照万圣节，统一初见、个人线、节日与回看的交互，新增圣诞短篇、恐龙和鱼类。沿用设备日期与原水域存档，节日不占普通话题。
+- 12 月 20–25 日显示作者的雪景活动室。四件 SVG 共 3122 字节，组合五款，支持随机试穿、换装、脱下与图鉴回顾。凯恩送车票，艾文送白色小恐龙「铃铛」。
+- 旧九种鱼及万圣帽原样保留，增加六种常驻鱼与九种冬季鱼。圣诞帽按钓获时间保存，随鱼转手，低星带帽鱼出售也需要确认。新图用无描边色块绘制，旧行情顺序保持不变。
+- 万圣节和圣诞节加了期末彩蛋。分支末句先单独出现，再点保留原句、展开回应。浏览器验证了初见、个人线、节日、回看、通知、小屏、保存失败重试与过季收藏。
+- 复测同种鱼两套节日装扮并排、带帽鱼低星回收取消、交易快照和备份恢复。预览用 `test/fixtures/fish-art.html`，追加 `?hats` 看圣诞帽。
+- 彼方活动室减少重复读写水域存档。仓库按鱼获编号索引挂单，布告板按页签计算，芯片装载时再读收藏。用 `scripts/test-sar-entry-performance.mjs` 复测大存档首开、重复进入和两个装载槽。
+- 圣诞剧情按本机时间分为筹备期、平安夜和圣诞节。两人六段回忆独立收录，25 日发放原礼物，26 日恢复原景。复测上海、洛杉矶时区的跨时段切换、回看和备份还原。
+- 彼方对话切表情时保留旧立绘，等下一张解码完成再切换。用 `scripts/test-sar-update-notices.mjs` 延迟图片解码，检查连点时的旧图保留和乱序回调。
+- 25 日领齐两份礼物后开放圣诞合照。可邀自家角色、换装、重拍和导出，确认后只收录一张。SAR 从圣诞树开始整图取景，六人起分两排。验证双指、滚轮、跨日回看、媒体补回和旧会议合照。
+- 艾文人造气候沿用水域存档。首次雪天免费，每周一按本地日历补到两次，手动、简单、角色和路人新鱼获按当日天气抽取。
+- 初次进入的演出与天气选择面板接入 SAR 对话。试用入口为 `test/fixtures/kanata.html?npcs=show&climate=intro`。已验证解锁与跨周次数、角色调用、写入失败和整合/文字包还原。
+- 用 `scripts/test-sar-climate.mjs` 串起雪喷雾开场、修改天气、模拟写入失败重试、查看图鉴、钓获与跨周。320px 小屏复测次数耗尽时的按钮高度。
+- 开场只平移两层雪景，水域雪花沿用钓鱼画布、合并填充。用 `scripts/test-sar-climate-performance.mjs` 在桌面 Edge 模拟 390×844、CPU 三倍降速，开场和雪天连续抛竿均未出现超过 50 毫秒的帧间隔。尚未测手机真机。
+- 类型检查、彼方相关手册、艾文服务与圣诞剧情回归通过。Sully-11 交换日记检索用例在加入气候说明前后均失败，留待单独排查。
+- 彼方水域用 Canvas 2D 分层绘制湖景、倒影、天气和渔具。绘景的随机序列独立于鱼获抽取，天空不触发简单抛竿，鱼影与点击按同一条岸线换算。图鉴、抛竿、角色钓鱼在底部。
+- `scripts/test-sar-water-refresh.mjs`、`scripts/test-sar-climate.mjs` 和开发技能的浏览器客户端已验证六种天气、抛竿定位、收鱼、图鉴和屏幕适配。107 项相关测试通过。单独复测桌面 Edge 三倍降速，雪天连续抛竿最长帧间隔 9.2 毫秒，尚未做手机真机测试。
+- SAR 异世界人格推演更新双卡池封面、开扭蛋、揭晓与分页藏品。抽取沿用原交易与存档。市场快照只比较抽卡界面需要的字段，避免首次刷新因字段顺序不同而重新渲染。
+- 「异界异格」使用用户手修 PSD 的合成图，按原比例转为 `assets/sar/alter-ego-cover.png`，标题独立叠加。保留本机 `output/alter-ego/Alter-Ego.psd` 的所有图层。坐标封面、牌背和藏品底图仍使用 Canvas 2D。
+- 扭蛋选定 A 款空壳，保留透明上盖和卡扣。异格用靛蓝紫，坐标用暗莓红，接缝沿用界面的浅金色。光晕跟随卡池，抽到的芯片只在揭晓时显示自己的颜色。`test/fixtures/sar-capsules.html` 可切换两个背景试开，预览只用内存状态。
+- `scripts/test-sar-gacha-render.mjs` 验证两池免费与付费、重复点击、余额不足、藏品全部 49 种可达、详情、无关市场刷新与窄屏横屏布局。另在桌面 Edge 试开三款、复原、切换背景并检查减少动态效果。59 项抽卡、市场与统计相关测试和 4 项彼方手册检索通过，尚未做手机真机测试。

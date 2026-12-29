@@ -1,5 +1,8 @@
 import type { CharacterProfile, Message } from '../types';
 import { DB } from './db';
+import { sortMessagesChronologically } from './dateHistory';
+import { getReplacedReplyIds } from './chatReplyReplacement';
+import { getReliableMemoryPalaceHighWaterMark } from './memoryPalace/highWaterMark';
 
 export const CONTEXT_RANGE_POLICY_VERSION = 1;
 export const DEFAULT_MANUAL_CONTEXT_LIMIT = 500;
@@ -97,7 +100,7 @@ const chronologicalPrivateMessages = <T extends Pick<Message, 'id' | 'groupId'>>
  * - 用户断点只能 >= 最大范围起点；
  * - 最终起点永远取两者中更大的 id，绝不会越过最大范围向旧消息扩张。
  */
-const computeContextRangeFromRefs = <T extends Pick<Message, 'id' | 'groupId'>>(
+export const computeContextRangeFromRefs = <T extends Pick<Message, 'id' | 'groupId'>>(
     sourceMessages: T[],
     char: CharacterProfile,
     hwm: number,
@@ -157,23 +160,31 @@ export const computeContextRangeSnapshot = (
 export const loadCharacterContextRange = async (
     char: CharacterProfile,
     onTiming?: (stage: string, ms: number) => void,
+    beforeId?: number,
 ): Promise<ContextRangeSnapshot> => {
     let started = performance.now();
     await DB.ensureHomeContextMessages(char.id);
     onTiming?.("家园历史同步检查", Math.round(performance.now()-started));
     started = performance.now();
-    const hwm = getMemoryPalaceHighWaterMarkForContext(char.id);
     const mode = resolveContextRangeMode(char);
+    const localHwm = getMemoryPalaceHighWaterMarkForContext(char.id);
+    const hwm = mode === 'adaptive' && localHwm === 0
+        ? await getReliableMemoryPalaceHighWaterMark(char.id)
+        : localHwm;
+    // 正在重新生成的那一轮旧回复还在库里，但对模型来说已经不算数了。
+    const replaced = new Set(getReplacedReplyIds(char.id));
     const sourceMessages = mode === 'adaptive'
         ? (await DB.getMessagesFromId(char.id, hwm + 1)).messages
         : await DB.getRecentMessagesByCharId(
             char.id,
-            clampManualContextLimit(char.contextLimit),
+            clampManualContextLimit(char.contextLimit) + replaced.size,
             true,
+            beforeId,
         );
     onTiming?.('读取范围内原文', Math.round(performance.now()-started));
     started = performance.now();
-    const snapshot = computeContextRangeSnapshot(sourceMessages, char, hwm);
+    const snapshot = computeContextRangeSnapshot(
+        sourceMessages.filter(m => (beforeId === undefined || m.id < beforeId) && !replaced.has(m.id)), char, hwm);
     onTiming?.('计算上下文边界', Math.round(performance.now()-started));
     return snapshot;
 };
@@ -190,10 +201,21 @@ export const loadCharacterContextMessages = async (
     return (await loadCharacterContextRange(char)).messages;
 };
 
+/**
+ * 和这个角色最近一次往来的时间，没有返回 undefined。includeProcessed：已经归档进记忆宫殿的也算。
+ * 按时间取，不按编号：见面的云端回复晚到时编号最大，时间却在它自己那一轮；晚到的不会超过几条，多读几条再比。
+ */
+export const readLastMessageAt = async (charId: string, includeProcessed = false): Promise<number | undefined> =>
+    sortMessagesChronologically(await DB.getRecentMessagesByCharId(charId, 20, includeProcessed)).at(-1)?.timestamp;
+
 /** 浏览界面只判断可见性，不加载聊天正文；沿用同一断点失效与范围规则。 */
 export const loadCharacterContextMessageIds = async (char: CharacterProfile, candidates: Pick<Message, 'id'>[]): Promise<Set<number>> => {
-    const hwm = getMemoryPalaceHighWaterMarkForContext(char.id);
-    if (resolveContextRangeMode(char) === 'adaptive') {
+    const mode = resolveContextRangeMode(char);
+    const localHwm = getMemoryPalaceHighWaterMarkForContext(char.id);
+    const hwm = mode === 'adaptive' && localHwm === 0
+        ? await getReliableMemoryPalaceHighWaterMark(char.id)
+        : localHwm;
+    if (mode === 'adaptive') {
         // 自适应没有条数窗口：只验证断点是否仍是该角色水位线后的私聊消息。
         // 不为几十条动态扫描几万条原文。
         const requested = positiveMessageId(char.contextUserStartMessageId);

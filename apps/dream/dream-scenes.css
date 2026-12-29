@@ -1,0 +1,124 @@
+/* 演出的暗部跟着纸色走，亮部留给车灯、碎片和玻璃的反光。 */
+.dream-stage {
+    --ds-dark:#070b1e; --ds-tone:#858ccc; --ds-light:#fff4d9; --ds-spark:#ff9367;
+    --density:.83;
+}
+.dream-stage[data-world=tide] {
+    --shade:#071a23; --wash:#336267; --mist:#98c2b4; --accent:#ffcc9b;
+    --ds-dark:#09121e; --ds-tone:#77a8aa; --ds-light:#e9ffe9; --ds-spark:#ff6a31;
+}
+.dream-stage[data-world=static] {
+    --shade:#110f25; --wash:#443e69; --mist:#878ac4; --accent:#e0ddff;
+    --ds-dark:#09091c; --ds-tone:#938abc; --ds-light:#e3e6ff; --ds-spark:#bacaff;
+}
+.dream-stage[data-world=cinema] { --ds-dark:#230f21; --ds-tone:#b76872; --ds-spark:#ff8c39; --ds-light:#ffdcad; }
+.dream-stage[data-world=paper] { --ds-dark:#4e3b33; --ds-tone:#ad8364; --ds-light:#ffffe9; --ds-spark:#b53621; --density:.49; }
+.dream-stage[data-world=bloom] { --ds-dark:#4b3d5b; --ds-tone:#846b97; --ds-light:#fff8f4; --ds-spark:#a21f54; --density:.51; }
+.dream-stage[data-world=tide][data-paper="2"] { --wash:#1b4b5a; --ds-tone:#5a99ab; --mist:#ddcc96; }
+.dream-stage[data-world=static][data-paper="1"] { --wash:#453362; --ds-tone:#a786c6; --mist:#c4a2cf; }
+.dream-stage[data-world=night][data-paper="1"] { --wash:#373b5a; --ds-tone:#8ea0b0; --mist:#d4a68a; }
+
+.ds-layers,.ds-frame,.ds-shot,.ds-camera,.ds-camera svg { position:absolute; inset:0; width:100%; height:100%; pointer-events:none; }
+.ds-layers { z-index:-1; overflow:hidden; }
+.ds-frame {
+    --power:var(--density);
+    overflow:hidden;
+    contain:strict;
+}
+.ds-frame[data-current=false] {
+    visibility:hidden; opacity:0;
+    transition:opacity .36s ease-out, visibility 0s linear .36s;
+}
+.ds-shot { animation:ds-light-in .36s ease-out; }
+.ds-frame[data-first=true] .ds-shot { animation:none; }
+.ds-frame[data-current=false] .ds-shot { animation-play-state:paused; }
+@keyframes ds-light-in { from { opacity:0; } }
+.dream-stage[data-opening=left] .ds-frame[data-scene=pools] { scale:-1 1; }
+.ds-frame[data-scene=feathers] .ds-camera { transform:translate(-4%,10%) scale(-.81,.81); }
+.ds-frame[data-scene=signal] { --power:calc(var(--density)*.76); }
+.ds-frame[data-scene=pools] { --power:calc(var(--density)*1.07); }
+[data-theme=reflection] [data-close=true] .ds-camera { scale:-1 1; }
+[data-theme=loop] [data-close=true] .ds-camera { scale:1 -1; }
+[data-theme=vanish] .ds-frame[data-close=true] { opacity:calc(var(--density)*.16); }
+.dream-stage[data-eclipse] .ds-layers { transition:opacity .45s; }
+.dream-stage .dt-print,.dream-stage .dp-scrap:is([data-kind=diary],[data-kind=message])[data-form="4"] { text-shadow:none; }
+
+/* 霓虹、窗灯与反光由静态画面提供，淡入期间不再逐帧重算全屏滤镜。 */
+.ds-frame[data-scene=gates] .ds-distance,.ds-frame[data-scene=hall] .ds-distance { opacity:.56; }
+.ds-distance { opacity:var(--power); }
+.ds-frame[data-scene=feathers] { --power:.91; }
+.ds-ripple { opacity:.53; }
+.ds-frame {
+    --source:var(--ds-light);
+    --glow-x:72%; --glow-y:27%; --ray:122deg;
+    --luminance:.36;
+}
+.ds-shot::before,.ds-shot::after { content:""; position:absolute; inset:-6%; pointer-events:none; }
+.ds-shot::before {
+    background:radial-gradient(ellipse 65% 36% at var(--glow-x) var(--glow-y),var(--ds-tone),transparent);
+}
+.ds-shot::after {
+    opacity:var(--luminance);
+    background:
+        radial-gradient(ellipse 7% 3% at var(--glow-x) var(--glow-y),var(--source),transparent),
+        radial-gradient(ellipse 42% 1% at var(--glow-x) var(--glow-y),var(--source),transparent),
+        radial-gradient(ellipse 43% 24% at var(--glow-x) var(--glow-y),var(--source),transparent 77%),
+        linear-gradient(var(--ray), transparent 31%,var(--ds-tone) 39%,transparent 42% 44%,var(--ds-tone) 45%,transparent 47%);
+}
+
+.ds-frame:is([data-scene=hall],[data-scene=shards],[data-scene=pendulum]) {
+    --ds-hot:#ecf5ff; --ds-halo:#a1b4ff;
+}
+.ds-frame:is([data-scene=rain],[data-scene=signal]) {
+    --ds-hot:#defffb; --ds-halo:#9ef7ec;
+}
+.ds-frame[data-scene=carriage] { --glow-x:21%; --glow-y:23%; --ray:68deg; }
+.ds-frame[data-scene=hall] { --glow-x:72%; --glow-y:26%; --ray:42deg; --luminance:.32; }
+.ds-frame[data-scene=film] { --glow-x:84%; --glow-y:32%; --source:var(--ds-spark); }
+.ds-frame[data-scene=pools] { --glow-x:26%; --glow-y:35%; --source:#ffcf91; --ray:29deg; }
+.ds-frame[data-scene=gates] { --glow-x:50%; --glow-y:59%; --ray:115deg; --luminance:.42; }
+.ds-frame[data-scene=relay] { --glow-x:29%; --source:#ffcca6; }
+.ds-frame[data-scene=rain] { --glow-y:71%; }
+.ds-frame[data-scene=signal] { --glow-y:66%; --glow-x:24%; }
+.ds-frame[data-scene=orbit] { --glow-x:26%; --ray:56deg; }
+.ds-frame[data-scene=pendulum] { --glow-y:68%; }
+.ds-frame[data-scene=feathers] { --glow-x:82%; --glow-y:57%; --luminance:.25; }
+.ds-frame[data-scene=shards] { --ray:32deg; }
+.ds-frame[data-scene=rubber] { --glow-x:14%; }
+.ds-pane {
+    position:absolute; inset:0; z-index:-1; pointer-events:none; width:100%; height:100%;
+    opacity:.57;
+}
+.dream-stage:is([data-world=bloom],[data-world=paper]) .ds-pane { opacity:.55; }
+.dream-stage .ds-layers::before {
+    content:""; position:absolute; inset:0;
+    background:radial-gradient(ellipse 58% 31% at 52% 49%,color-mix(in srgb,var(--shade) 40%,transparent),transparent),
+        radial-gradient(ellipse 93% 65%,transparent 53%,color-mix(in srgb,var(--shade) 52%,transparent));
+}
+.dream-stage .dream-focus .dt-print { background:none; color:var(--ink); clip-path:none; padding:0; }
+.dream-stage .dp-scrap[data-kind=line] .dt-snips > span,.dream-stage .dream-focus .dt-snips > span { text-shadow:0 1px 5px var(--shade); }
+.dream-stage .dp-scrap[data-kind=line][data-form="4"] { border:0; letter-spacing:.19em; }
+.dream-stage .dp-scrap[data-kind=line] .dt-print { background:none; color:var(--accent); clip-path:none; padding:0; }
+.dream-stage[data-world=tide] .st-sky::after { opacity:.35; }
+
+/* 只给新字一次入场，原位的字始终能往回翻。 */
+.dream-compose > [data-entrance=circle] { --entry:ds-circle; }
+.dream-compose > [data-entrance=slide] { --entry:ds-slide; }
+.dream-compose > [data-entrance=flip] { --entry:ds-flip; }
+.dream-compose > [data-entrance=surface] { --entry:ds-surface; }
+.dream-compose > [data-entrance=return] { --entry:ds-return; }
+.dream-compose > [data-entrance=lift] { --entry:ds-lift; }
+.dream-compose > [data-entrance=zoom] { --entry:ds-focus; }
+.dream-compose > [data-entrance=open] { --entry:ds-open; }
+.dream-compose > [data-entrance=tune] { --entry:ds-tune; }
+.dream-compose > [data-entrance=breathe] { --entry:ds-breathe; }
+@keyframes ds-circle { from { rotate:16deg; translate:-12% 26px; opacity:0; } }
+@keyframes ds-slide { from { translate:27% 0; opacity:0; } }
+@keyframes ds-flip { from { scale:-.67 1; opacity:0; } 40% { opacity:.2; } }
+@keyframes ds-surface { from { opacity:0; scale:1 .24; translate:0 26px; } }
+@keyframes ds-return { from { translate:-42% 1px; opacity:0; } 53% { translate:5% 0; } }
+@keyframes ds-lift { from { opacity:0; translate:0 54px; rotate:6deg; } }
+@keyframes ds-focus { from { scale:.31; opacity:0; } }
+@keyframes ds-open { from { scale:.36 1; opacity:0; } }
+@keyframes ds-tune { from { translate:10% 0; opacity:.06; } 34% { translate:-4% 0; } 53% { translate:1.5% 0; } }
+@keyframes ds-breathe { from { scale:1.29; opacity:0; } }

@@ -18,9 +18,11 @@ import {
     HandbookPage, HandbookFragment, HandbookLayout, LayoutPlacement, LayoutRole,
 } from '../types';
 import { DB } from './db';
-import { safeResponseJson, extractJson } from './safeApi';
+import { loadCharacterContextMessages } from './chatContextRange';
+import { safeFetchJson, extractJson } from './safeApi';
 import { ContextBuilder } from './context';
 import { getLocalDayRange } from './localDate';
+import { injectMemoryPalace } from './memoryPalace/pipeline';
 
 // 局部 seedFloat — composePageLayout 用 (不引用 components/ 避免 utils → components 反向依赖).
 // FNV-1a + xorshift, 与 paper.tsx 里同名函数行为一致.
@@ -455,8 +457,11 @@ ${transcriptParts.join('\n\n')}
 
 直接输出 JSON 数组。`;
 
+    const activeChars = perChar.filter(p => p.totalLines > 0);
+    const soleChar = activeChars.length === 1 ? activeChars[0] : undefined;
+
     try {
-        const response = await fetch(`${apiConfig.baseUrl.replace(/\/+$/, '')}/chat/completions`, {
+        const data = await safeFetchJson(`${apiConfig.baseUrl.replace(/\/+$/, '')}/chat/completions`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiConfig.apiKey}` },
             body: JSON.stringify({
@@ -465,12 +470,13 @@ ${transcriptParts.join('\n\n')}
                 temperature: 0.8,
                 max_tokens: 12000,
             }),
+            __sullyFixedOutputLimit: true,
+        }, 0, 0, {
+            appId: 'handbook',
+            appName: '手账',
+            ...(soleChar ? { charId: soleChar.charId, charName: soleChar.charName } : {}),
+            purpose: '日记手账生成',
         });
-        if (!response.ok) {
-            console.error('[Handbook/UserDiary] API error:', response.status);
-            return { page: null, placements: [], totalUserMsgs, perChar };
-        }
-        const data = await safeResponseJson(response);
         let raw: string = data.choices?.[0]?.message?.content || '';
         raw = raw.trim();
         if (raw.length < 4) return { page: null, placements: [], totalUserMsgs, perChar };
@@ -544,7 +550,10 @@ export async function generateLifestreamPage(
     //   /user profile/impression(完整含 likes/triggers/comfort/changes)
     //   /refinedMemories/activeMemoryMonths 详细日志/memoryPalace/buff
     //   是聊天系统在用的 source of truth,改它会自动跟进
-    const characterContextInput = { char, user: userProfile, includeDetailedMemories: true };
+    // 召回结果只挂在本次请求的副本上：角色对象上不存召回，也不能读别处留下的旧值。
+    const recallChar = { ...char, memoryPalaceInjection: '', roomPlatesInjection: '' };
+    await injectMemoryPalace(recallChar, undefined, undefined, userProfile.name);
+    const characterContextInput = { char: recallChar, user: userProfile, includeDetailedMemories: true };
 
 
     // ─── 1b. 说话样本抽取/模仿指令已移除 (用户要求: 会被中转站内容审查当成"复制模型输出"拦截) ──
@@ -676,21 +685,23 @@ text 里允许少量 markdown 语法,渲染时会变成对应的视觉效果:
 直接输出 JSON 数组。`;
 
     try {
-        const response = await fetch(`${apiConfig.baseUrl.replace(/\/+$/, '')}/chat/completions`, {
+        const data = await safeFetchJson(`${apiConfig.baseUrl.replace(/\/+$/, '')}/chat/completions`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiConfig.apiKey}` },
             body: JSON.stringify({
                 model: apiConfig.model,
-                messages: (await ContextBuilder.buildCharacterRequest(characterContextInput, [{ role: 'user', content: prompt }])),
+                messages: (await ContextBuilder.buildCharacterRequest({ ...characterContextInput, scene: 'apps.handbook' }, [{ role: 'user', content: prompt }])),
                 temperature: 0.85,
                 max_tokens: 12000,
             }),
+            __sullyFixedOutputLimit: true,
+        }, 0, 0, {
+            appId: 'handbook',
+            appName: '手账',
+            charId: char.id,
+            charName: char.name,
+            purpose: '生活流手账生成',
         });
-        if (!response.ok) {
-            console.error('[Handbook/Lifestream] API error:', response.status, char.name);
-            return { page: null, placements: [] };
-        }
-        const data = await safeResponseJson(response);
         let raw: string = data.choices?.[0]?.message?.content || '';
         raw = raw.trim();
         if (raw.length < 4) return { page: null, placements: [] };

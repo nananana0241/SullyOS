@@ -6,8 +6,8 @@
  */
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useOS } from '../../context/OSContext';
-import { useMusic, musicApi } from '../../context/MusicContext';
-import { C, Sparkle, MizuHeader, BokehBg } from './MusicUI';
+import { useMusic, musicApi, normalizeCookie } from '../../context/MusicContext';
+import { C, Sparkle, MizuHeader, BokehBg, FIELD_BORDER } from './MusicUI';
 import { trackEvent } from '../../utils/analytics';
 
 type Mode = 'qr' | 'phone' | 'manual';
@@ -26,7 +26,7 @@ const NeteaseLoginPanel: React.FC<Props> = ({ onBack, onLoggedIn }) => {
   /* ── 扫码 ── */
   const [qrKey, setQrKey] = useState('');
   const [qrImg, setQrImg] = useState('');
-  const [qrStatus, setQrStatus] = useState<'idle' | 'waiting' | 'scanned' | 'expired' | 'done'>('idle');
+  const [qrStatus, setQrStatus] = useState<'idle' | 'waiting' | 'scanned' | 'expired' | 'failed' | 'done'>('idle');
   const pollRef = useRef<number | null>(null);
 
   const stopPoll = () => {
@@ -61,7 +61,7 @@ const NeteaseLoginPanel: React.FC<Props> = ({ onBack, onLoggedIn }) => {
             const m = cookie.match(/MUSIC_U=([^;]+)/i);
             const musicU = m ? m[1] : '';
             if (!musicU) {
-              addToast('登录信息没拿全，请重试。', 'error');
+              addToast('登录信息不完整，请重试。', 'error');
               return;
             }
             onLoggedIn(`MUSIC_U=${musicU}`);
@@ -69,7 +69,8 @@ const NeteaseLoginPanel: React.FC<Props> = ({ onBack, onLoggedIn }) => {
         } catch { /* transient — 下次再试 */ }
       }, 2500);
     } catch (e: any) {
-      setQrStatus('idle');
+      // 停在失败态并给重试按钮；回到 idle 会让界面一直显示「准备中」转圈
+      setQrStatus('failed');
       addToast(`扫码失败：${e.message}`, 'error');
     }
   }, [cfg, addToast, onLoggedIn]);
@@ -112,7 +113,7 @@ const NeteaseLoginPanel: React.FC<Props> = ({ onBack, onLoggedIn }) => {
   }, [phone, cfg, addToast]);
 
   const doLogin = useCallback(async () => {
-    if (!phone || !captcha) { addToast('手机号和验证码都要填', 'error'); return; }
+    if (!phone || !captcha) { addToast('请填写手机号和验证码', 'error'); return; }
     setLoggingIn(true);
     try {
       const r = await musicApi.loginCellphone(cfg, phone, captcha);
@@ -124,7 +125,7 @@ const NeteaseLoginPanel: React.FC<Props> = ({ onBack, onLoggedIn }) => {
       const m = cookie.match(/MUSIC_U=([^;]+)/i);
       const musicU = m ? m[1] : '';
       if (!musicU) {
-        addToast('登录信息没拿全，请重试。', 'error');
+        addToast('登录信息不完整，请重试。', 'error');
         return;
       }
       trackEvent('用手机号验证码登录网易云');
@@ -138,28 +139,30 @@ const NeteaseLoginPanel: React.FC<Props> = ({ onBack, onLoggedIn }) => {
 
   /* ── 手动 Cookie ── */
   const [manualCookie, setManualCookie] = useState('');
+  const [showManualCookie, setShowManualCookie] = useState(false);
 
   const statusText: Record<string, string> = {
     idle: '准备中...', waiting: '请用网易云 App 扫描上方二维码',
     scanned: '已扫描，请在手机上确认', expired: '二维码已过期，请刷新',
+    failed: '二维码获取失败，请检查网络后重试',
     done: '登录中...',
   };
 
   return (
-    <div className="flex flex-col h-full relative"
+    <div className="sully-side-inset flex flex-col h-full relative"
       style={{ background: `linear-gradient(180deg, #ffffff 0%, ${C.bg} 50%, ${C.bgDeep} 100%)` }}>
       <BokehBg />
       <MizuHeader title="登录网易云" onBack={onBack} />
 
       {/* Mode switcher */}
-      <div className="mx-4 mt-3 flex items-center gap-1 shizuku-glass rounded-full p-1 relative z-10">
+      <div className="mx-4 mt-3 flex short-kb:hidden items-center gap-1 shizuku-glass rounded-full p-1 relative z-10">
         {([
           { k: 'qr' as const, label: '扫码' },
           { k: 'phone' as const, label: '手机号' },
           { k: 'manual' as const, label: 'Cookie' },
         ]).map(t => (
-          <button key={t.k} onClick={() => setMode(t.k)}
-            className="flex-1 py-1.5 rounded-full text-[11px] tracking-wider transition-all"
+          <button key={t.k} onClick={() => { setMode(t.k); setShowManualCookie(false); }}
+            className="flex-1 py-1.5 rounded-full text-xs tracking-wider transition-all"
             style={{
               background: mode === t.k ? `linear-gradient(135deg, ${C.primary}, ${C.accent})` : 'transparent',
               color: mode === t.k ? 'white' : C.muted,
@@ -169,7 +172,7 @@ const NeteaseLoginPanel: React.FC<Props> = ({ onBack, onLoggedIn }) => {
         ))}
       </div>
 
-      <div className="flex-1 overflow-y-auto px-4 py-4 relative z-10 shizuku-scrollbar">
+      <div className="flex-1 overflow-y-auto px-4 py-4 short-kb:py-1 relative z-10 shizuku-scrollbar">
         {/* ── 扫码 ── */}
         {mode === 'qr' && (
           <div className="flex flex-col items-center">
@@ -180,25 +183,29 @@ const NeteaseLoginPanel: React.FC<Props> = ({ onBack, onLoggedIn }) => {
               ) : (
                 <div className="w-48 h-48 rounded-xl flex items-center justify-center"
                   style={{ background: C.glass }}>
-                  <span className="w-5 h-5 border-2 rounded-full animate-spin"
-                    style={{ borderColor: `${C.faint}40`, borderTopColor: C.primary }} />
+                  {qrStatus === 'failed' ? (
+                    <span className="text-2xl" style={{ color: C.faint }}>!</span>
+                  ) : (
+                    <span className="w-5 h-5 border-2 rounded-full animate-spin"
+                      style={{ borderColor: `${C.faint}40`, borderTopColor: C.primary }} />
+                  )}
                 </div>
               )}
               <div className="absolute -top-1 -right-1"><Sparkle size={12} color={C.glow} delay={0} /></div>
               <div className="absolute -bottom-1 -left-1"><Sparkle size={10} color={C.sakura} delay={0.7} /></div>
             </div>
             <div className="mt-4 text-center">
-              <div className="text-[11px] tracking-wide" style={{ color: C.primary }}>
+              <div className="text-xs tracking-wide" style={{ color: C.primary }}>
                 {statusText[qrStatus]}
               </div>
-              {qrStatus === 'expired' && (
+              {(qrStatus === 'expired' || qrStatus === 'failed') && (
                 <button onClick={startQr}
-                  className="mt-3 px-4 py-1.5 rounded-full text-[10px] text-white"
+                  className="mt-3 px-4 py-1.5 rounded-full text-xs text-white"
                   style={{ background: `linear-gradient(135deg, ${C.primary}, ${C.accent})` }}>
-                  刷新二维码
+                  {qrStatus === 'failed' ? '重试' : '刷新二维码'}
                 </button>
               )}
-              <div className="text-[9px] mt-2 italic max-w-[220px] mx-auto" style={{ color: C.faint }}>
+              <div className="text-xs mt-2 italic max-w-[260px] mx-auto" style={{ color: C.muted }}>
                 打开网易云 App → 我的 → 右上角扫一扫
               </div>
             </div>
@@ -209,30 +216,30 @@ const NeteaseLoginPanel: React.FC<Props> = ({ onBack, onLoggedIn }) => {
         {mode === 'phone' && (
           <div className="space-y-3 max-w-[320px] mx-auto">
             <div className="rounded-2xl p-3 shizuku-glass">
-              <div className="text-[10px] mb-1.5 tracking-wider" style={{ color: C.muted }}>手机号 (仅中国)</div>
+              <div className="text-xs mb-1.5 tracking-wider" style={{ color: C.muted }}>手机号 (仅中国)</div>
               <input
                 className="w-full rounded-xl px-3 py-2 outline-none text-sm shizuku-glass"
-                style={{ color: C.text }}
+                style={{ color: C.text, border: FIELD_BORDER }}
                 placeholder="13800138000"
                 value={phone} onChange={e => setPhone(e.target.value.replace(/\D/g, '').slice(0, 11))}
                 inputMode="numeric"
               />
             </div>
             <div className="rounded-2xl p-3 shizuku-glass">
-              <div className="text-[10px] mb-1.5 tracking-wider flex justify-between" style={{ color: C.muted }}>
+              <div className="text-xs mb-1.5 tracking-wider flex justify-between" style={{ color: C.muted }}>
                 <span>验证码</span>
                 <button
                   onClick={sendCaptcha}
                   disabled={sending || cooldown > 0}
-                  className="text-[10px] disabled:opacity-40"
-                  style={{ color: C.accent }}
+                  className="relative before:absolute before:-inset-x-2 before:-top-[18px] before:-bottom-1.5 before:content-[''] text-xs disabled:opacity-40"
+                  style={{ color: C.primary }}
                 >
                   {sending ? '发送中...' : cooldown > 0 ? `${cooldown}s 后重发` : '获取验证码'}
                 </button>
               </div>
               <input
                 className="w-full rounded-xl px-3 py-2 outline-none text-sm shizuku-glass tracking-widest"
-                style={{ color: C.text }}
+                style={{ color: C.text, border: FIELD_BORDER }}
                 placeholder="6 位验证码"
                 value={captcha} onChange={e => setCaptcha(e.target.value.replace(/\D/g, '').slice(0, 6))}
                 inputMode="numeric"
@@ -246,8 +253,8 @@ const NeteaseLoginPanel: React.FC<Props> = ({ onBack, onLoggedIn }) => {
             >
               <span className="relative z-10">{loggingIn ? '登录中...' : '登录'}</span>
             </button>
-            <div className="text-[9px] text-center italic" style={{ color: C.faint }}>
-              账号密码登录走同一个接口，把密码填在验证码位置也可以（少数老账号）
+            <div className="text-xs leading-relaxed text-center italic" style={{ color: C.muted }}>
+              少数旧账号支持密码登录，可在验证码处填写密码
             </div>
           </div>
         )}
@@ -256,23 +263,37 @@ const NeteaseLoginPanel: React.FC<Props> = ({ onBack, onLoggedIn }) => {
         {mode === 'manual' && (
           <div className="space-y-3 max-w-[320px] mx-auto">
             <div className="rounded-2xl p-3 shizuku-glass">
-              <div className="text-[10px] mb-1.5 tracking-wider" style={{ color: C.muted }}>MUSIC_U Cookie</div>
-              <textarea
-                className="w-full rounded-xl px-3 py-2 outline-none text-[10px] shizuku-glass"
-                rows={4}
-                style={{ color: C.text, fontFamily: 'monospace', resize: 'none' }}
+              <div className="flex items-center justify-between mb-1.5">
+                <div className="text-xs tracking-wider" style={{ color: C.muted }}>MUSIC_U Cookie</div>
+                {manualCookie ? (
+                  <button type="button" onClick={() => setShowManualCookie(v => !v)} className="relative before:absolute before:-inset-x-2 before:-top-[18px] before:-bottom-1.5 before:content-[''] text-xs underline" style={{ color: C.primary }}>
+                    {showManualCookie ? '隐藏' : '显示'}
+                  </button>
+                ) : null}
+              </div>
+              <input
+                type={showManualCookie ? 'text' : 'password'}
+                name="netease-music-cookie"
+                autoComplete="new-password"
+                spellCheck={false}
+                className="w-full rounded-xl px-3 py-2.5 outline-none text-xs shizuku-glass"
+                style={{ color: C.text, fontFamily: 'monospace', border: FIELD_BORDER }}
                 placeholder="MUSIC_U=xxx... 或直接粘贴 cookie 值"
                 value={manualCookie}
-                onChange={e => setManualCookie(e.target.value)}
+                onChange={e => {
+                  const next = e.target.value;
+                  setManualCookie(next);
+                  if (!next) setShowManualCookie(false);
+                }}
               />
-              <div className="text-[9px] mt-1.5 italic" style={{ color: C.faint }}>
+              <div className="text-xs leading-relaxed mt-1.5 italic" style={{ color: C.muted }}>
                 music.163.com 登录 → F12 → Application → Cookies → 复制 MUSIC_U
               </div>
             </div>
             <button
               onClick={() => {
-                const v = manualCookie.trim(); if (!v) return;
-                const final = v.toUpperCase().startsWith('MUSIC_U=') ? v : `MUSIC_U=${v}`;
+                const final = normalizeCookie(manualCookie);
+                if (!final) return;
                 trackEvent('手动粘贴 Cookie 登录网易云');
                 onLoggedIn(final);
               }}

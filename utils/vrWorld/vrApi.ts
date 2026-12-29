@@ -6,8 +6,11 @@
  * 指定一份 API（与聊天 App 共用同一批已保存的预设 os_api_presets，但选择独立）。
  * 不设则由调用用途决定：角色回复跟随角色默认再回退全局，系统任务继续使用全局。同时记录每次调用，方便对账。
  */
-import type { APIConfig } from '../../types';
+import type { APIConfig, DialogueApiConfig } from '../../types';
+import { isBlankApiSlot, resolveEffectiveSlot } from '../apiSlots';
+import { pickDialogueApi } from '../characterApi';
 import { DB } from '../db';
+import { copyMissingLegacyRows, type LegacyDocument } from '../legacyDocumentMigration';
 
 export interface VRApiCall {
     ts: number;
@@ -42,31 +45,46 @@ export interface VRApiCall {
 // 旧版本曾把数据放在 localStorage，这里做一次性迁移到 IndexedDB。
 const OLD_API_KEY = 'vr_world_api';
 const OLD_LOG_KEY = 'vr_world_api_log';
-let migrated = false;
-async function migrateOnce(): Promise<void> {
-    if (migrated) return;
-    migrated = true;
-    try {
-        const oldApi = localStorage.getItem(OLD_API_KEY);
-        if (oldApi) { await DB.saveVRApiConfig(JSON.parse(oldApi)); localStorage.removeItem(OLD_API_KEY); }
-        const oldLog = localStorage.getItem(OLD_LOG_KEY);
-        if (oldLog) { await DB.setVRApiLog(JSON.parse(oldLog)); localStorage.removeItem(OLD_LOG_KEY); }
-    } catch { /* ignore */ }
+export async function migrateLegacyVRApi(): Promise<void> {
+    const items: LegacyDocument[] = [];
+    for (const key of [OLD_API_KEY, OLD_LOG_KEY]) {
+        const raw = localStorage.getItem(key);
+        if (!raw) continue;
+        try {
+            const value = JSON.parse(raw);
+            if (key === OLD_API_KEY && value && typeof value === 'object' && !Array.isArray(value)) {
+                items.push({ key, raw, row: { id: 'api', config: value } });
+            } else if (key === OLD_LOG_KEY && Array.isArray(value)) {
+                items.push({ key, raw, row: { id: 'apilog', entries: value.slice(0, 120) } });
+            }
+        } catch { /* 保留解析失败的原文，仍可迁移另一个键 */ }
+    }
+    await copyMissingLegacyRows('vr_settings', items);
 }
 
-/** 彼方独立 API；null = 由调用方按角色回复 / 系统任务规则选择。 */
+/** 读取 IndexedDB 中保存的彼方原始 API 槽位（保留 presetId / presetFp，供设置面板展示绑定态）。 */
+export async function getRawVRApiSlot(): Promise<DialogueApiConfig | null> {
+    await migrateLegacyVRApi();
+    const raw = (await DB.getVRApiConfig()) as DialogueApiConfig | null;
+    if (!raw || isBlankApiSlot(raw)) return null;
+    return pickDialogueApi(raw);
+}
+
+/** 彼方独立 API（实时解析所绑预设最新值）；null = 由调用方按角色回复 / 系统任务规则选择。 */
 export async function getVRApi(): Promise<APIConfig | null> {
-    await migrateOnce();
-    return (await DB.getVRApiConfig()) as APIConfig | null;
+    const raw = await getRawVRApiSlot();
+    const resolved = resolveEffectiveSlot(raw);
+    return resolved ? (resolved as APIConfig) : null;
 }
 
-export async function setVRApi(cfg: APIConfig | null): Promise<void> {
-    await DB.saveVRApiConfig(cfg ?? null);
+export async function setVRApi(cfg: APIConfig | DialogueApiConfig | null): Promise<void> {
+    const normalized = cfg && !isBlankApiSlot(cfg) ? pickDialogueApi(cfg) : null;
+    await DB.saveVRApiConfig(normalized);
     try { window.dispatchEvent(new CustomEvent('vr-api-changed')); } catch { /* ignore */ }
 }
 
 export async function getVRApiLog(): Promise<VRApiCall[]> {
-    await migrateOnce();
+    await migrateLegacyVRApi();
     return (await DB.getVRApiLog()) as VRApiCall[];
 }
 

@@ -52,7 +52,7 @@ const makeMagpie = (
     };
 };
 
-export function createQixiBridgeFallback(memoryBundle: QixiMemoryBundle, userName = 'User'): QixiBridgeBundle {
+export function createQixiBridgeFallback(memoryBundle: QixiMemoryBundle, userName = '对方'): QixiBridgeBundle {
     const usable = memoryBundle.evidence.slice(0, 8);
     const userEvidence = usable.filter((_, index) => index % 2 === 0);
     const charEvidence = usable.filter((_, index) => index % 2 === 1);
@@ -97,7 +97,7 @@ export function normalizeQixiBridgeBundle(
     return createQixiBridgeFallback(memoryBundle, userName);
 }
 
-export function parseQixiBridge(raw: string, _memoryBundle: QixiMemoryBundle, userName = 'User'): QixiBridgeBundle | null {
+export function parseQixiBridge(raw: string, _memoryBundle: QixiMemoryBundle, userName = '对方'): QixiBridgeBundle | null {
     const parsed = parseQixiJsonObject(raw, ['userMagpies', 'charMagpies']);
     if (!parsed) return null;
     const asList = (value: unknown): any[] => Array.isArray(value)
@@ -187,5 +187,5 @@ export async function prepareQixiBridge(
 ): Promise<QixiBridgeBundle> {
     if (memoryBundle.bridge) return normalizeQixiBridgeBundle(memoryBundle.bridge, memoryBundle, user.name);
     if (memoryBundle.source === 'fallback') return createQixiBridgeFallback(memoryBundle, user.name);
-    throw new Error('Part 2 缺少随 Part 1 后半段生成的记忆鹊，请重新生成 Part 1。');
+    throw new Error('缺少上一阶段生成的记忆鹊，请重新生成上一阶段的内容。');
 }

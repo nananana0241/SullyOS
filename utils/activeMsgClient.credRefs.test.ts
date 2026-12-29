@@ -16,10 +16,13 @@ const { reiClient } = vi.hoisted(() => ({
   reiClient: {
     init: vi.fn(),
     putClientState: vi.fn(),
+    syncClientState(entries: any): any { return this.putClientState(entries); },
     getCapabilities: vi.fn(),
     putLlmCredentials: vi.fn(),
     deleteLlmCredentials: vi.fn(),
-    _encrypt: vi.fn(),
+    encryptPayload: vi.fn(),
+    getKnownServerFeatures: (): string[] | null => null,
+    setServerFeatures: () => {},
   },
 }));
 vi.mock('@rei-standard/amsg-client', () => ({ ReiClient: vi.fn(() => reiClient) }));
@@ -43,7 +46,10 @@ vi.mock('./activeMsgStore', () => ({
   },
 }));
 
-import { ActiveMsgClient } from './activeMsgClient';
+import { ActiveMsgClient, requireAnthropicWorker } from './activeMsgClient';
+import { ActiveMsgStore } from './activeMsgStore';
+import { requestStartupUpdateCheck, STARTUP_UPDATE_CHECK_STORAGE_KEY } from './amsgAutoUpdateTrigger';
+import { AMSG_BUNDLE_VERSION } from './amsgBundleVersion';
 import { forgetAllCredIds } from './amsgLlmCredentials';
 import { clearInstantChatPending } from './amsgInstantChat';
 import { ChatPrompts } from './chatPrompts';
@@ -81,14 +87,18 @@ beforeEach(() => {
   postedBodies = [];
   scheduleResponses = [{ status: 200, body: { success: true, data: { uuid: 'remote-uuid', status: 'pending' } } }];
   globalConfig.llmCredentialsSupported = true;
+  delete globalConfig.anthropicMessagesSupported;
+  delete globalConfig.anthropicMessagesWorkerUrl;
+  delete globalConfig.initializedAt;
+  localStorage.removeItem(STARTUP_UPDATE_CHECK_STORAGE_KEY);
   forgetAllCredIds();
   reiClient.init.mockReset().mockResolvedValue(undefined);
   reiClient.putClientState.mockReset().mockResolvedValue({ success: true });
   reiClient.putLlmCredentials.mockReset().mockResolvedValue({ success: true, data: { upserted: 1 } });
   reiClient.deleteLlmCredentials.mockReset().mockResolvedValue({ success: true, data: { deleted: 3 } });
   reiClient.getCapabilities.mockReset().mockResolvedValue({ serverVersion: '2.6.0-next.17', features: [] });
-  reiClient._encrypt.mockReset().mockImplementation(async (json: string) => {
-    capturedPayloads.push(JSON.parse(json));
+  reiClient.encryptPayload.mockReset().mockImplementation(async (payload: unknown) => {
+    capturedPayloads.push(JSON.parse(JSON.stringify(payload)));
     return { iv: 'iv', authTag: 'tag', encryptedData: 'enc' };
   });
   vi.spyOn(DB, 'getRecentMessagesByCharId').mockResolvedValue([] as any);
@@ -112,19 +122,79 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+it('原生接口只提交给已确认支持且地址一致的 Worker，OpenAI 不受新门槛影响', async () => {
+  await expect(requireAnthropicWorker(['https://api.test/v1/chat/completions'])).resolves.toBeUndefined();
+  await expect(requireAnthropicWorker(['https://api.anthropic.com/v1/messages'])).rejects.toThrow('尚未就绪');
+  globalConfig.anthropicMessagesSupported=true;
+  globalConfig.anthropicMessagesWorkerUrl='https://other-worker.test';
+  await expect(requireAnthropicWorker(['https://api.anthropic.com/v1/messages'])).rejects.toThrow('尚未就绪');
+  globalConfig.anthropicMessagesWorkerUrl=globalConfig.workerUrl;
+  await expect(requireAnthropicWorker(['https://api.anthropic.com/v1/messages'])).resolves.toBeUndefined();
+});
+
+it('旧 Worker 的存量内联任务不会被更新成它不支持的原生凭据', async () => {
+  const update=vi.spyOn(ActiveMsgClient,'updatePendingTasksRemote');
+  await expect(ActiveMsgClient.refreshCharPendingAiTaskCredentials({char:CHAR,config:{enabled:true,tasks:[]},apiConfig:{...API,baseUrl:'https://api.anthropic.com',apiType:'anthropic'},tasks:[{taskUuid:'legacy',mode:'auto'} as any],remoteTasks:[{uuid:'legacy'}]})).rejects.toThrow('尚未就绪');
+  expect(update).not.toHaveBeenCalled();expect(reiClient.putLlmCredentials).not.toHaveBeenCalled();
+});
+
+it('新版冷启动自动更新 Worker 后复查原生能力，无需用户重连', async () => {
+  globalConfig.initializedAt=1;
+  vi.spyOn(ActiveMsgStore,'saveGlobalConfig').mockImplementation(async patch => Object.assign(globalConfig,patch) as any);
+  const connect=vi.spyOn(ActiveMsgClient,'connect');
+  let upgraded=false;
+  const network=vi.fn(async (url: string) => {
+    if (String(url).endsWith('/self-update')) {
+      upgraded=true;
+      return Response.json({success:true,data:{message:'updated'}});
+    }
+    expect(String(url)).toContain('/config-check');
+    return Response.json({success:true,data:{workerVersion:upgraded?AMSG_BUNDLE_VERSION:'old',instantTick:true,anthropicMessages:upgraded}});
+  });
+  vi.stubGlobal('fetch',network);
+  expect(await requestStartupUpdateCheck(Date.now(),'native-update-test')).toBe('updated');
+  expect(globalConfig.anthropicMessagesSupported).toBe(true);
+  expect(network).toHaveBeenCalledTimes(3);
+  await expect(requireAnthropicWorker(['https://api.anthropic.com/v1/messages'])).resolves.toBeUndefined();
+  expect(network).toHaveBeenCalledTimes(3);
+  expect(connect).not.toHaveBeenCalled();
+});
+
+it('自动部署晚于启动探测时，首次原生请求自动纠正旧的不支持结果', async () => {
+  globalConfig.anthropicMessagesSupported=false;
+  globalConfig.anthropicMessagesWorkerUrl=globalConfig.workerUrl;
+  vi.spyOn(ActiveMsgStore,'saveGlobalConfig').mockImplementation(async patch => Object.assign(globalConfig,patch) as any);
+  const network=vi.fn(async()=>Response.json({success:true,data:{workerVersion:AMSG_BUNDLE_VERSION,instantTick:true,anthropicMessages:true}}));
+  vi.stubGlobal('fetch',network);
+  await expect(requireAnthropicWorker(['https://api.anthropic.com/v1/messages'])).resolves.toBeUndefined();
+  await expect(requireAnthropicWorker(['https://api.anthropic.com/v1/messages'])).resolves.toBeUndefined();
+  expect(network).toHaveBeenCalledTimes(1);
+});
+
+it('登记凭据被拒时带出云端包在 cause 里的错误码，供调用方分流', async () => {
+  reiClient.putLlmCredentials.mockResolvedValue({
+    success: false,
+    error: { code: 'INTERNAL_ERROR', message: '服务器内部错误', cause: { code: 'CLOUD_OWNER_RETIRED', message: 'retired' } },
+  });
+  await expect(ActiveMsgClient.putLlmCredentials([{
+    credId: 'char:char-x/chat',
+    value: { apiUrl: 'https://api.test/v1/chat/completions', apiKey: 'k', primaryModel: 'm' },
+  }])).rejects.toMatchObject({ code: 'CLOUD_OWNER_RETIRED' });
+});
+
 /** 排程 POST 出去的那份任务载荷（云端状态那份没有 messageType，据此认出来）。 */
 const scheduledTask = () => capturedPayloads.filter((p) => p && 'messageType' in p).at(-1);
 /** 传上去的凭据行（扁平化所有批次）。 */
 const putRows = () => reiClient.putLlmCredentials.mock.calls.flatMap(([rows]: any[]) => rows);
 
-const schedule = (config: any = { enabled: true, tasks: [] }, char = CHAR) => ActiveMsgClient.scheduleCharacterTask({
+const schedule = (config: any = { enabled: true, tasks: [] }, char = CHAR, apiConfig: typeof API = API) => ActiveMsgClient.scheduleCharacterTask({
   char,
   config,
   task: { mode: 'auto', firstSendTime: new Date(Date.now() + 3600_000).toISOString(), recurrenceType: 'none' },
   userProfile: { name: '小明' } as any,
   groups: [],
   realtimeConfig: {} as any,
-  apiConfig: API,
+  apiConfig,
 });
 
 describe('排程任务的凭据', () => {
@@ -411,5 +481,107 @@ describe('删凭据行', () => {
     reiClient.putLlmCredentials.mockClear();
     await schedule();
     expect(reiClient.putLlmCredentials).toHaveBeenCalledTimes(1);
+  });
+});
+
+// 回归守卫（T1–T3）：定时类云端生成与本地私聊用同一套采样温度、输出上限和思考参数。
+// 不传温度时上游会落到供应商默认值；输出上限曾读 2.0 设置里单独那一项；思考参数一项都不带，
+// 靠请求体参数开思考的渠道到点就没有心象。
+describe('排程任务的模型参数与本地私聊一致', () => {
+  it('温度与输出上限跟随 API 设置（默认 0.85 / 8000），不读 2.0 设置里的 maxTokens', async () => {
+    await schedule({ enabled: true, tasks: [], maxTokens: 120 });
+    expect(scheduledTask()).toMatchObject({ temperature: 0.85, maxTokens: 8000 });
+    expect(scheduledTask()).not.toHaveProperty('llmExtraBody');
+
+    await schedule(undefined, { ...CHAR, dialogueApi: { baseUrl: 'https://role.example/v1', apiKey: 'k', model: 'm', temperature: 0.4, maxTokens: 3000 } });
+    expect(scheduledTask()).toMatchObject({ temperature: 0.4, maxTokens: 3000 });
+  });
+
+  it('开了思考过程展示：带思考三件套、不带温度（与本地同一个门）', async () => {
+    await schedule(undefined, { ...CHAR, showThinkingChain: true });
+    const task = scheduledTask();
+    expect(task).not.toHaveProperty('temperature');
+    expect(task.maxTokens).toBe(8000);
+    expect(task.llmExtraBody).toEqual({
+      thinking: { type: 'enabled', budget_tokens: 4000 },
+      reasoning_effort: 'medium',
+      extra_body: { thinking: { type: 'enabled', budget_tokens: 4000 } },
+    });
+  });
+
+  it('Gemini 在 2.0 开着时让步：不带思考参数，温度照传', async () => {
+    await schedule(undefined, { ...CHAR, showThinkingChain: true, dialogueApi: { baseUrl: 'https://g.example/v1', apiKey: 'k', model: 'gemini-2.5-pro' } });
+    expect(scheduledTask()).toMatchObject({ temperature: 0.85 });
+    expect(scheduledTask()).not.toHaveProperty('llmExtraBody');
+  });
+
+  it('改了 API 设置后刷新存量任务时，模型参数一起改成新值', async () => {
+    const update = vi.spyOn(ActiveMsgClient, 'updatePendingTasksRemote').mockResolvedValue({ updated: 1, failed: [] });
+    await ActiveMsgClient.refreshCharPendingAiTaskCredentials({
+      char: { ...CHAR, showThinkingChain: true }, config: CHAR.activeMsg2Config, apiConfig: { ...API, temperature: 0.3, maxTokens: 4000 },
+      tasks: [{ taskUuid: 'u1', mode: 'auto' } as any], remoteTasks: [{ uuid: 'u1', credRefs: { chat: `char:${CHAR_ID}/chat` } }],
+    });
+    expect(update.mock.calls[0][1]).toMatchObject({
+      temperature: null,
+      maxTokens: 4000,
+      // 思考预算不超过输出上限的一半（见 dialogueLlmParams.thinkingBudgetFor）
+      llmExtraBody: { reasoning_effort: 'medium', thinking: { type: 'enabled', budget_tokens: 2000 } },
+    });
+  });
+});
+
+// 回归守卫（T7）：定时类到点也跑情绪评估，副 API 凭据走 credRefs.emotion 那一行。
+describe('排程任务带上情绪评估的副 API 引用', () => {
+  const EMO_CHAR = { ...CHAR, scheduleFeatureEnabled: true, emotionConfig: { enabled: true } };
+  const EMO_API = { ...API, emotionApi: { baseUrl: 'https://eval.example/v1', apiKey: 'sk-eval', model: 'eval-mini' } };
+
+  it('开了情绪评估：任务带 emotion 引用，那一行先登记好', async () => {
+    await schedule(undefined, EMO_CHAR, EMO_API);
+    expect(scheduledTask().credRefs).toEqual({ chat: `char:${CHAR_ID}/chat`, emotion: `char:${CHAR_ID}/emotion` });
+    expect(putRows().find((r: any) => r.credId === `char:${CHAR_ID}/emotion`)?.value)
+      .toEqual({ apiUrl: 'https://eval.example/v1/chat/completions', apiKey: 'sk-eval', primaryModel: 'eval-mini' });
+  });
+
+  it('没开情绪评估：只带聊天引用', async () => {
+    await schedule();
+    expect(scheduledTask().credRefs).toEqual({ chat: `char:${CHAR_ID}/chat` });
+  });
+});
+
+// 定时类的模型名跟即时对话同一条 -thinking 后缀规则：chat 这一行只有定时类在用，后缀就写在这一行。
+describe('chat 凭据行的模型名带思考后缀', () => {
+  const RELAY = { baseUrl: 'https://relay.example/v1', apiKey: 'k', model: 'claude-sonnet-4' };
+  const chatRow = () => putRows().find((r: any) => r.credId === `char:${CHAR_ID}/chat`);
+
+  it('中转 + claude 系 + 开了思考 → 带 -thinking', async () => {
+    await schedule(undefined, { ...CHAR, showThinkingChain: true, dialogueApi: RELAY });
+    expect(chatRow().value.primaryModel).toBe('claude-sonnet-4-thinking');
+  });
+
+  it('没开思考或原生 Anthropic → 保留原模型名', async () => {
+    await schedule(undefined, { ...CHAR, dialogueApi: RELAY });
+    expect(chatRow().value.primaryModel).toBe('claude-sonnet-4');
+    reiClient.putLlmCredentials.mockClear();
+    forgetAllCredIds();
+    globalConfig.anthropicMessagesSupported = true;
+    globalConfig.anthropicMessagesWorkerUrl = globalConfig.workerUrl;
+    await schedule(undefined, { ...CHAR, showThinkingChain: true, dialogueApi: { ...RELAY, baseUrl: 'https://api.anthropic.com/v1/messages', apiType: 'anthropic' } });
+    expect(chatRow().value.primaryModel).toBe('claude-sonnet-4');
+  });
+});
+
+// #7 内联凭据（老 Worker）的任务：primaryModel 也带思考后缀，和 llmExtraBody 对齐。
+describe('内联凭据任务的模型名', () => {
+  const RELAY = { baseUrl: 'https://relay.example/v1', apiKey: 'k', model: 'claude-sonnet-4' };
+  it('排程与凭据刷新都写带后缀的模型名', async () => {
+    globalConfig.llmCredentialsSupported = false;
+    await schedule(undefined, { ...CHAR, showThinkingChain: true, dialogueApi: RELAY });
+    expect(scheduledTask().primaryModel).toBe('claude-sonnet-4-thinking');
+    const update = vi.spyOn(ActiveMsgClient, 'updatePendingTasksRemote').mockResolvedValue({ updated: 1, failed: [] });
+    await ActiveMsgClient.refreshCharPendingAiTaskCredentials({
+      char: { ...CHAR, showThinkingChain: true, dialogueApi: RELAY }, config: CHAR.activeMsg2Config, apiConfig: API,
+      tasks: [{ taskUuid: 'u1', mode: 'auto' } as any], remoteTasks: [{ uuid: 'u1' }],
+    });
+    expect(update.mock.calls[0][1]).toMatchObject({ primaryModel: 'claude-sonnet-4-thinking' });
   });
 });

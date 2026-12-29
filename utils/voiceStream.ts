@@ -1,3 +1,6 @@
+import { formatUnknownError } from './errorSelfCheck';
+import { summarizeHtmlErrorBody } from './networkFailureDiagnosis';
+
 /** Streaming audio primitives shared by chat, calls and reading. */
 export interface VoiceCue { text: string; start: number; end: number; voiceId?: string }
 export const VOICE_SAMPLE_RATE = 24000;
@@ -13,8 +16,14 @@ export async function readVoiceJsonStream(
   signal?: AbortSignal,
 ): Promise<void> {
   throwIfVoiceAborted(signal);
-  if (!response.ok) throw new Error(`ElevenLabs (${response.status}): ${(await response.text()).slice(0, 300)}`);
-  if (!response.body) throw new Error('当前环境没有返回音频流');
+  if (!response.ok) {
+    const raw = await response.text().catch(() => '');
+    const detail = /^\s*<(?:!doctype|html|head|body)\b/i.test(raw)
+      ? summarizeHtmlErrorBody(raw).headline
+      : (() => { try { return formatUnknownError(JSON.parse(raw), ''); } catch { return raw.trim(); } })();
+    throw new Error(`ElevenLabs (${response.status}): ${(detail || raw).slice(0, 300)}`);
+  }
+  if (!response.body) throw new Error('当前环境未返回音频流');
   if (response.headers.get('content-type')?.startsWith('audio/')) {
     await response.body.cancel().catch(() => {});
     throw new Error('语音代理未返回时间戳数据，请更新 ElevenLabs 代理后重试');
@@ -125,7 +134,7 @@ export class PcmVoicePlayer {
   async resume(): Promise<void> {
     if (this.stopped) throw new DOMException('语音已停止', 'AbortError');
     await this.context.resume();
-    if (this.context.state !== 'running') throw new DOMException('请点播放以允许音频输出', 'NotAllowedError');
+    if (this.context.state !== 'running') throw new DOMException('请点击播放以允许音频输出', 'NotAllowedError');
   }
 
   push(bytes: Uint8Array): void {

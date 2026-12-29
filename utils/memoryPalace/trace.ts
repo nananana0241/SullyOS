@@ -11,7 +11,7 @@ import type { ConversationEngagementAnalysis } from './conversationEngagement';
  * 任何会改变召回输出含义的实现都要升级这个版本。
  * Trace 不依赖构建 commit：同一 commit 做 A/B 时仍能看出实际跑的是哪代管线。
  */
-export const RECALL_PIPELINE_VERSION = 'context-m3.2';
+export const RECALL_PIPELINE_VERSION = 'context-m3.3';
 
 export const DEFAULT_MEMORY_PALACE_FEATURE_FLAGS: MemoryPalaceFeatureFlags = Object.freeze({
     recallRouter: false,
@@ -23,17 +23,20 @@ export const DEFAULT_MEMORY_PALACE_FEATURE_FLAGS: MemoryPalaceFeatureFlags = Obj
 export type RecallEntryPoint =
     | 'chat_app'
     | 'home_3d'
+    | 'companion'
     | 'collaboration'
     | 'emotion_eval'
     | 'proactive_chat'
     | 'vr_world'
     | 'world_home'
+    /** 群聊成员发言前的召回：交互式分析照做，但不写私聊的召回回执、不推进私聊的谈话状态。 */
+    | 'group_chat'
     | 'chat_payload'
     | 'direct';
 
 /** Direct conversation surfaces share recall and conversational guidance. */
 export const isChatConversationEntry = (entry?: RecallEntryPoint): boolean =>
-    entry === 'chat_app' || entry === 'home_3d';
+    entry === 'chat_app' || entry === 'home_3d' || entry === 'companion';
 
 export type RecallOutcome =
     | 'success'
@@ -151,7 +154,7 @@ interface SafeRuntimeConfigSnapshot {
     remoteVector: { enabled: boolean; initialized: boolean };
 }
 
-function fnv1a32Hex(input: string): string {
+export function fnv1a32Hex(input: string): string {
     let hash = 0x811c9dc5;
     for (let i = 0; i < input.length; i += 1) {
         hash ^= input.charCodeAt(i);

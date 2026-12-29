@@ -17,6 +17,7 @@ import { DB } from '../../utils/db';
 import { fetchRemoteByRoom } from '../../utils/memoryPalace/supabaseVector';
 import { ROOM_SLOTS, ROOM_META, roomDisplayName } from './roomTemplates';
 import { safeFetchJson, extractContent, extractJson } from '../../utils/safeApi';
+import { withReasoningEffort } from '../../utils/reasoningEffort';
 import type {
   DiveMode, DiveLLMRequest, DiveLLMResponse, DiveChoice,
   DiveDialogue, DiveBuffValues, DiveBuff, DiveResult, BuffType,
@@ -89,6 +90,14 @@ export async function fetchSlotMemories(
     .sort((a, b) => b.score - a.score)
     .slice(0, limit)
     .map(s => s.node);
+}
+
+/**
+ * 潜行的记忆直接按房间查库放进 prompt，不走通用召回；
+ * 这里把角色对象上可能残留的召回结果清掉，免得别处的旧召回混进来。
+ */
+function withoutPalaceRecall(charContext: Omit<CharacterContextInput, 'scene'>): Omit<CharacterContextInput, 'scene'> {
+  return { ...charContext, char: { ...charContext.char, memoryPalaceInjection: '', roomPlatesInjection: '' } };
 }
 
 // ─── Prompt 构建 ─────────────────────────────────────────
@@ -295,7 +304,7 @@ function salvageDialoguesFromText(raw: string): Array<{ speaker: 'character' | '
 export async function callDiveLLM(
   req: DiveLLMRequest,
   apiConfig: APIConfig,
-  charContext: CharacterContextInput,
+  charContext: Omit<CharacterContextInput, 'scene'>,
 ): Promise<DiveLLMResponse> {
   const prompt = buildDivePrompt(req, '');
 
@@ -309,16 +318,17 @@ export async function callDiveLLM(
       },
       body: JSON.stringify({
         model: apiConfig.model,
-        messages: (await ContextBuilder.buildCharacterRequest(charContext, [{ role: 'user', content: prompt }])),
+        messages: (await ContextBuilder.buildCharacterRequest({ ...withoutPalaceRecall(charContext), scene: 'apps.memoryDive' }, [{ role: 'user', content: prompt }])),
         temperature: 0.8,
         // 中文散文 + JSON 包装极吃 token，给足余量，避免在字符串中间被截断
         max_tokens: 8000,
         // 让兼容 OpenAI 的后端强制返回 JSON；不支持的后端会忽略此字段
         response_format: { type: 'json_object' },
       }),
+      __sullyFixedOutputLimit: true,
     },
     2, // 最多重试 2 次（覆盖瞬时 5xx / 网络抖动）
-    0, { appName: '记忆潜行', purpose: '探访生成' },
+    0, { appName: '记忆潜行', charId: req.charId, charName: req.charName, purpose: '探访生成' },
   );
 
   const content = extractContent(data);
@@ -840,9 +850,10 @@ function salvageTruncatedRoomScript(raw: string): any | null {
 export async function planRoomVisit(
   params: PlanRoomParams,
   apiConfig: APIConfig,
-  charContext: CharacterContextInput,
+  charContext: Omit<CharacterContextInput, 'scene'>,
   remoteConfig?: RemoteVectorConfig,
-  ): Promise<{ script: RoomScript; memoryTexts: string[] }> {
+  signal?: AbortSignal,
+): Promise<{ script: RoomScript; memoryTexts: string[] }> {
   const memories = await fetchRoomMemories(params.charId, params.room, 8, remoteConfig);
   const memoryTexts = memories.map(m => m.content);
   const prompt = buildRoomScriptPrompt(params, memoryTexts, '');
@@ -857,15 +868,18 @@ export async function planRoomVisit(
       },
       body: JSON.stringify({
         model: apiConfig.model,
-        messages: (await ContextBuilder.buildCharacterRequest(charContext, [{ role: 'user', content: prompt }])),
+        messages: (await ContextBuilder.buildCharacterRequest({ ...withoutPalaceRecall(charContext), scene: 'apps.memoryDive' }, [{ role: 'user', content: prompt }])),
         temperature: 0.85,
         // 3 beats × 3 choices × (line+reaction+narrator) + intro/close 容易超，
         // 给足余量避免被 max_tokens 截断
         max_tokens: 20000,
         response_format: { type: 'json_object' },
       }),
+      signal,
+      __sullyFixedOutputLimit: true,
+      __sullyShownInPlace: true,
     },
-    2, 0, { appName: '记忆潜行', purpose: '剧本生成' },
+    0, 0, { appName: '记忆潜行', charId: params.charId, charName: params.charName, purpose: '剧本生成' },
   );
 
   const content = extractContent(data);
@@ -884,8 +898,7 @@ export async function planRoomVisit(
   }
 
   if (!script) {
-    const preview = (content || '').slice(0, 200).replace(/\s+/g, ' ');
-    throw new Error(`房间剧本解析失败: ${preview || '(空响应)'}`);
+    throw new Error(content ? '房间剧本的格式有误。请重新召回。' : '模型返回内容为空。请重新召回。', { cause: `正文 ${(content || '').length} 字` });
   }
   return { script, memoryTexts };
 }
@@ -907,7 +920,7 @@ interface EmitDiveEmotionParams {
   diveBuffs: DiveBuffValues;
   /** 走过的房间，按顺序 */
   visitedRooms: MemoryRoom[];
-  /** 情绪 API（来自 emotionConfig.api，未配置时由调用方回退到主 apiConfig） */
+  /** 情绪 API（全局 apiConfig.emotionApi，未配置时由调用方回退到主 apiConfig） */
   api: APIConfig;
 }
 
@@ -1016,14 +1029,14 @@ export async function emitDiveEmotion(params: EmitDiveEmotionParams): Promise<vo
           'Content-Type': 'application/json',
           'Authorization': `Bearer ${params.api.apiKey || 'sk-none'}`,
         },
-        body: JSON.stringify({
+        body: JSON.stringify(withReasoningEffort({
           model: params.api.model,
           messages: [{ role: 'user', content: prompt }],
           temperature: 0.85,
           stream: false,
-        }),
+        }, params.api)),
       },
-      2, 0, { appName: '记忆潜行', purpose: '情绪结算' },
+      2, 0, { appName: '记忆潜行', charId: params.charProfile.id, charName: params.charProfile.name, purpose: '情绪结算' },
     );
 
     const raw = data?.choices?.[0]?.message?.content || '';
@@ -1067,14 +1080,11 @@ export async function emitDiveEmotion(params: EmitDiveEmotionParams): Promise<vo
 
     const sanitized = sanitizeDiveBuffs(result.buffs);
 
-    const updated: CharacterProfile = {
-      ...params.charProfile,
-      activeBuffs: sanitized,
-      buffInjection: result.injection || '',
-    };
-    await DB.saveCharacter(updated);
+    // 请求期间角色的其他资料可能已改，只写情绪这两项
+    const buffInjection = result.injection || '';
+    await DB.saveCharacterEmotion(params.charProfile.id, sanitized, buffInjection);
     window.dispatchEvent(new CustomEvent('emotion-updated', {
-      detail: { charId: params.charProfile.id, buffs: sanitized, source: 'memory-dive' },
+      detail: { charId: params.charProfile.id, buffs: sanitized, buffInjection, source: 'memory-dive' },
     }));
     console.log('🌀 [DiveEmotion] 情绪已发射:', sanitized.map(b => b.label).join(', ') || '(空)');
   } catch (e: any) {

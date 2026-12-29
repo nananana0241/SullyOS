@@ -11,6 +11,10 @@
 
 import { SignalBooklet, SignalPoem } from '../../types';
 import { getPostOfficeBase, getDeviceId, maskPen } from './postOffice';
+import { recoverSignalOwnership } from './signalRecovery';
+import { formatUnknownError } from '../errorSelfCheck';
+import { summarizeHtmlErrorBody } from '../networkFailureDiagnosis';
+import { packageHas } from '../iosPackage';
 
 export interface SignalState {
     booklet: SignalBooklet;
@@ -66,16 +70,9 @@ export function ackSignalNotice(): void {
 }
 
 // ── 备份用：把「你·角色」句子归属与反复用记录随「设置 → 导出/导入备份」带走 ──
-// deviceId/后端地址由邮局的 exportPostOfficeLocal 携带（信和诗共用身份），这里只补诗自己的本机记录。
+// deviceId/后端地址由邮局的 importPostOfficeLocal 恢复（信和诗共用身份），这里只补诗自己的本机记录。
 // 耳语（signal_whisper）是取即焚的瞬态，故意不进备份。
 const BACKUP_KEYS = [AUTHOR_KEY, MY_LINES_KEY, NOTICE_ACK_KEY] as const;
-export function exportSignalLocal(): Record<string, string> | undefined {
-    try {
-        const out: Record<string, string> = {};
-        for (const k of BACKUP_KEYS) { const v = localStorage.getItem(k); if (v) out[k] = v; }
-        return Object.keys(out).length ? out : undefined;
-    } catch { return undefined; }
-}
 export function importSignalLocal(data: Record<string, string> | null | undefined): void {
     if (!data || typeof data !== 'object') return;
     try {
@@ -104,6 +101,8 @@ export function takeSignalWhisper(charId: string): string {
 }
 
 async function call<T>(path: string, opts: RequestInit & { query?: Record<string, string> } = {}): Promise<T> {
+    // iOS 安装包不带信号坠落处（docs/ios-package.md）：所有 /poem/* 请求在这里拦下，本机的句子归属记录原样保留。
+    if (!packageHas('signalPoetry')) throw new Error('此版本不提供信号坠落处');
     const base = getPostOfficeBase();
     const qs = opts.query ? '?' + new URLSearchParams(opts.query).toString() : '';
     const res = await fetch(`${base}${path}${qs}`, {
@@ -111,10 +110,15 @@ async function call<T>(path: string, opts: RequestInit & { query?: Record<string
         headers: { ...(opts.body ? { 'Content-Type': 'application/json' } : {}), ...(opts.headers as Record<string, string> || {}) },
         body: opts.body,
     });
-    const data = await res.json().catch(() => ({}));
+    const rawText = await res.text().catch(() => '');
+    let data: any = {};
+    try { data = rawText ? JSON.parse(rawText) : {}; } catch { /* non-json */ }
     // 409 poem-open 是预期内的「该改去接龙」信号，连同 body 抛出让调用方识别
     if (!res.ok || (data && data.ok === false)) {
-        const err: any = new Error((data && data.error) || `HTTP ${res.status}`);
+        const msg = formatUnknownError(data?.error ?? data, '')
+            || (/^\s*<(?:!doctype|html|head|body)\b/i.test(rawText) ? summarizeHtmlErrorBody(rawText).headline : rawText.trim().slice(0, 160))
+            || `HTTP ${res.status}`;
+        const err: any = new Error(msg);
         err.status = res.status; err.body = data;
         throw err;
     }
@@ -130,6 +134,7 @@ export const Signal = {
     /** 读当前态：册子规格 + 那首未写完的诗(全文) + 近期封存几首。带本机 device → 句子回 mine 标记。
      *  只读视图用（UI 面板）；写诗路径走 lock()。 */
     async current(): Promise<SignalState> {
+        void recoverSignalOwnership();
         return await call<SignalState>('/poem/current', { query: { device: getDeviceId() } });
     },
 
@@ -175,6 +180,7 @@ export const Signal = {
 
     /** 翻阅诗集：已封存的诗（含全文），最近优先。mineOnly = 只看本机 char 参与过的；带 device → 句子回 mine 标记。 */
     async feed(limit = 30, opts?: { mineOnly?: boolean; bookletId?: string }): Promise<SignalPoem[]> {
+        void recoverSignalOwnership();
         const r = await call<{ poems: SignalPoem[] }>('/poem/feed', {
             query: {
                 limit: String(limit), device: getDeviceId(),

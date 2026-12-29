@@ -25,39 +25,41 @@
 
 ### 第 1 步 · 建一枚 API Token
 
-打开 <https://dash.cloudflare.com/profile/api-tokens> → **Create Token** → 最下面的 **Custom token** → **Get started**。
+打开 <https://dash.cloudflare.com/profile/api-tokens> → 右上角蓝色按钮 **Create Token**。逐步截图见 Discord 的[图文教程](https://discord.com/channels/1487742660314923100/1535999029090066512/1570821906456645696)。
 
-**Permissions** 这三行都要加上（点 *+ Add more* 加行）：
+**Token name** 随便填一个认得出的名字。
 
-| 类型 | 名称 | 权限 |
+**Policies** 里点 **Start from scratch**，在弹出的菜单里选 **Start with an Account policy**。账号那一栏保持默认的 **All accounts**，然后在搜索框里依次搜出下面三项，把对应的框勾上：
+
+| 搜索 | 找到这一行 | 勾选 |
 |---|---|---|
-| Account | Workers Scripts | Edit |
-| Account | D1 | Edit |
-| Account | Account Settings | Read |
+| `script` | Workers Scripts | Read、Edit 都勾 |
+| `d1` | D1 | Read、Edit 都勾 |
+| `account settings` | Account Settings | 只勾 Read |
 
-**Account Resources** 选你要把后端装进去的那个账号。
+**Token expiration** 和 **Client IP address filtering** 保持默认，不用改。
 
-**TTL** 那两个日期框：**Start Date 留空**。填了未来的日期，这枚 Token 要到那天才生效，在那之前用会一直被 Cloudflare 拒掉。
-
-点 **Continue to summary** → **Create Token**，把生成的那串复制下来（**它只显示这一次**）。
+点 **Continue to summary**，确认 Permission policies 里列出了这五项：Workers Scripts 的 Read 和 Edit、D1 的 Read 和 Edit、Account Settings 的 Read。然后点 **Create Token**，把生成的那串复制下来（**它只显示这一次**）。生成 Token 的那一页别截图发给别人，排障用不到它，截了就等于把 Token 交出去了。
 
 ### 第 2 步 · 粘进 SullyOS
 
-打开 SullyOS → 底部齿轮 **系统设置** → 滚到最底部 → **主动消息 2.0** 右边的 **配置** → 最上面那块 **一键部署**。
+打开 SullyOS → 底部齿轮 **系统设置** → **主动消息 2.0** → 顶部 **后台管理** → **后台连接** → 点 **首次使用：一键部署**。
+
+引导一屏只问一件事：先问网络环境（通常在大陆、或连 Cloudflare 不稳定就选 **是**，下面会出现「大陆连接优化」的开关），再问有没有 Cloudflare 账号；接着一屏就是上面建 Token 的步骤，已经建好的话直接点 **下一步**，到 **粘贴 Token，开始部署** 这一屏。
 
 把 Token 粘进输入框，点 **开始部署**。等十几秒就好了。
 
-这十几秒里它替你做完了：建数据库、上传后端代码、写入全部密钥、加上每分钟的定时触发、开好访问地址，然后连上。做完就能用了。
+这十几秒里它替你做完了：建数据库、上传后端代码、写入全部密钥、加上每分钟的定时触发、开好访问地址，然后连上。做完点 **下一步**，引导会接着带你开通知、决定要不要开即时对话，最后告诉你怎么给角色打开。
 
 ### 中途可能会问你两件事
 
-**「这枚 Token 能用在多个账号上，装到哪个？」** —— 你的 Cloudflare 名下不止一个账号时会问。点一下要装的那个就继续了。（建 Token 时在 Account Resources 里只选一个账号的话，这一步不会出现。）
+**「该 Token 可用于多个账号，请选择目标账号」** —— 你的 Cloudflare 名下不止一个账号时会问。点一下要装的那个就继续了。（建 Token 时把账号那一栏从 All accounts 换成某一个账号的话，这一步不会出现。）
 
-**「给这个账号起一个 workers.dev 子域名」** —— 全新的 Cloudflare 账号才会遇到。这个名字全 Cloudflare 唯一，定了之后是这个账号所有 Worker 共用的，起一个自己认得的就行，之后后端地址会长成 `sullyos-amsg.你填的.workers.dev`。
+**「为该账号设置 workers.dev 子域名」** —— 全新的 Cloudflare 账号才会遇到。这个名字全 Cloudflare 唯一，定了之后是这个账号所有 Worker 共用的，起一个自己认得的就行，之后后端地址会长成 `sullyos-amsg.你填的.workers.dev`。
 
 ### 关于这枚 Token
 
-浏览器不能直接调 Cloudflare 的接口（它不给跨域），所以部署时这枚 Token 会经过 SullyOS 的网络代理 Worker 转发一次。这一点写在按钮下方，介意的话可以走下面两条路。
+浏览器不能直接调 Cloudflare 的接口（它不给跨域），所以部署时这枚 Token 会经过 SullyOS 的网络代理 Worker（开了「大陆连接优化」时优先经官方中转）转发一次。同一批请求里还有这次新生成的后端密钥（主密钥、推送用的 VAPID 私钥、服务端令牌），它们随后端代码一起上传到 Cloudflare，也经过这层转发。这一点写在按钮下方，介意的话可以走下面两条路。
 
 部署完成后，它会作为密钥存进**你自己的那个 Worker**——以后在设置页点「更新 Worker」，是那个 Worker 拿着它自己更新自己，不再经过浏览器。SullyOS 这边用完就丢，不保存。
 
@@ -71,11 +73,11 @@ Cloudflare 会替你把仓库、数据库、定时任务一次性建好，你只
 
 ### 先在 SullyOS 里把要填的东西准备好
 
-打开 SullyOS → 底部齿轮 **系统设置** → 滚到最底部。
+打开 SullyOS → 底部齿轮 **系统设置** → **主动消息 2.0** → 顶部 **后台管理**。
 
-**推送凭据 (VAPID)**：点标题右边的小箭头展开 → **生成 VAPID 密钥对 →** → 弹窗里点 **生成新密钥对** → **保存**。再点开一次，把「VAPID 公钥」和「VAPID 私钥」分别复制出来存好。
+**推送凭据 (VAPID)**：切到 **高级设置** 分区 → 点 **推送凭据（VAPID）** → **生成新密钥对** → **保存**。再点开一次，把「VAPID 公钥」和「VAPID 私钥」分别复制出来存好。
 
-**主动消息 2.0**：点这一节右边的 **配置** → 展开 **手动部署 Worker（想自己一步步来）** → 找到 **AMSG_MASTER_KEY** 点 **生成并复制**，存好。再往下滚到 **共享密钥（可选）**，点右边的 **随机**，也存好。
+**主动消息 2.0**：切到 **后台连接** 分区 → **曾使用过或正在使用** → **手动部署，有地址和共享密钥** → 展开 **手动部署教程** → 找到 **AMSG_MASTER_KEY** 点 **生成并复制**，存好。再往下滚到 **共享密钥**，点 **展开** → **随机**，也存好。
 
 ### 点按钮
 
@@ -173,21 +175,21 @@ env.DB (sullyos-amsg)   D1 Database
 
 ### 4a. 在 SullyOS 里生成两组值
 
-打开 SullyOS → 底部齿轮 **系统设置** → 往下滚到最底部。
+打开 SullyOS → 底部齿轮 **系统设置** → **主动消息 2.0** → 顶部 **后台管理**。
 
 **先做「推送凭据 (VAPID)」**（这是浏览器推送用的签名密钥，全站共用一对）：
 
-1. 点标题右边的小箭头展开 → 点 **生成 VAPID 密钥对 →**
-2. 弹窗里点 **生成新密钥对**，会出现「VAPID 公钥」和「VAPID 私钥」两段
+1. 切到 **高级设置** 分区 → 点 **推送凭据（VAPID）**
+2. 点 **生成新密钥对**，会出现「VAPID 公钥」和「VAPID 私钥」两段
 3. 点 **保存**
 4. 再点开一次，用每一栏右上角的 **复制** 分别把公钥、私钥存到记事本
 
 **再做「主动消息 2.0」**：
 
-1. 点这一节右边的 **配置**
-2. 弹窗里点 **手动部署 Worker（想自己一步步来）** 右边的 **展开**
+1. 切到 **后台连接** 分区，点 **曾使用过或正在使用** → **手动部署，有地址和共享密钥**
+2. 点开最上面的 **手动部署教程**
 3. 找到 **AMSG_MASTER_KEY** → 点 **生成并复制**，屏幕上会显示 `AMSG_MASTER_KEY=` 加一串 64 位字符，整行存进记事本
-4. 往下滚到 **共享密钥（可选）** → 点右边的 **随机**，它会生成一串密码自动填进输入框，下方显示 `AMSG_SERVER_TOKEN=` 开头的整行并复制到剪贴板。**这一串等下也要填到 Cloudflare**，同样整行存进记事本（输入框是密码框看不见内容，下方那行就是给你抄的）
+4. 往下滚到 **共享密钥** → 点 **展开** → **随机**，它会生成一串密码自动填进输入框，下方显示 `AMSG_SERVER_TOKEN=` 开头的整行并复制到剪贴板。**这一串等下也要填到 Cloudflare**，同样整行存进记事本（输入框是密码框看不见内容，下方那行就是给你抄的）
 
 > 「共享密钥」的作用：填了以后，别人光知道你的 Worker 地址也调不动它。
 
@@ -223,17 +225,18 @@ env.DB (sullyos-amsg)   D1 Database
 
 ## 第五步 · 回 SullyOS 连上
 
-**系统设置** → **主动消息 2.0** → **配置**，滚到「当前状态」这一块：
+**系统设置** → **主动消息 2.0** → **后台管理** → **后台连接** → **曾使用过或正在使用** → **手动部署，有地址和共享密钥**，教程下面就是填地址的那几栏：
 
 1. **WORKER 地址** 粘贴上一步复制的地址
 2. **共享密钥（可选）** 确认里面就是 4a 生成的那串（如果空了就重新粘一次）
-3. 点 **连接并启用**
+3. **主密钥** 显示「已填」就不用动，4a 点「生成并复制」时已经存好了；显示「未填」就展开，把 4a 存下的 `AMSG_MASTER_KEY` 那一串粘进去（整行粘也行）。不填也能连，只是之后生成的连接码不带它
+4. 点 **连接并启用**
 
-右上角变成绿色的 **已连接** 就成功了——数据库表也是这一下自动建好的。
+页面回到后台连接、显示 **已保存后台连接** 就成功了——数据库表也是这一下自动建好的。
 
-4. 继续往下，点 **开启通知与推送**，浏览器会弹出通知权限请求，选「允许」
+5. 切到顶部 **通知与设备**，点 **开启通知与推送**，浏览器会弹出通知权限请求，选「允许」
 
-「通知权限」显示 **已开启** 之后，后端部分就全部完成了。
+显示 **已开启** 之后，后端部分就全部完成了。云端生成在 **功能总览** 里可开可不开；怎么给角色打开主动消息见下面的第六步。
 
 ---
 
@@ -264,7 +267,7 @@ env.DB (sullyos-amsg)   D1 Database
 
 | 选项 | 行为 |
 |------|------|
-| 看情况 | 角色到点先看一眼你们最新的对话再开口：正聊着就顺着话头说，这件事已经聊过了就不发 |
+| 由 TA 判断 | 角色到点先看一眼你们最新的对话再开口：正聊着就顺着话头说，这件事已经聊过了就不发 |
 | 到点必发 | 闹钟型，不管你在不在聊都照发 |
 
 填好点 **新建任务**。到点后消息会以系统通知的形式弹出来，同时落进聊天记录里：
@@ -279,9 +282,9 @@ env.DB (sullyos-amsg)   D1 Database
 
 **排好的任务到点没反应**
 
-先看 SullyOS 里 **系统设置 → 主动消息 2.0** 顶上的「体检」，展开「定时任务」那一行。每条到点还没发出去的任务都会单独列出来，说明它现在是哪种情况：在等下一次重试、正在发、在排队（同一个角色另一条正在发）、一直没开始发，或者开始发过却没发完。失败过的会带上报错原文，点「原文」展开就能看到中转站或模型接口回的原话。Worker 每分钟那一跳自己报的错（比如表结构对不上、推送凭据没配）也列在这里。
+先看 SullyOS 里 **系统设置 → 主动消息 2.0 → 后台管理 → 后台连接**，在体检卡片里展开「定时任务」那一行。每条到点还没发出去的任务都会单独列出来，说明它现在是哪种情况：在等下一次重试、正在发、在排队（同一个角色另一条正在发）、一直没开始发，或者开始发过却没发完。失败过的会带上报错原文，点「原文」展开就能看到中转站或模型接口回的原话。Worker 每分钟那一跳自己报的错（比如表结构对不上、推送凭据没配）也列在这里。
 
-体检里写着「没留下任何报错」、「开始发过却没发完」，或者需要看更早的记录时，再按下面两步去 Cloudflare 看：
+体检里写着「未留下任何报错」、「曾开始发送，但未发送完成」，或者需要看更早的记录时，再按下面两步去 Cloudflare 看：
 
 1. Cloudflare → 你的 Worker → **Settings** → 往下找 **Trigger events**，确认有 `* * * * *` 那条。没有的话：连仓库装的多半是第三步 Path 填错、没指到 `amsg` 目录；照附录手动贴代码装的，就是那条定时触发器还没加（附录 E）。用部署按钮装的这条是自动配好的，一般不会缺。
 2. 还是不行就开日志：同一页往下找 **Observability** → **Logs** 那一行右边的铅笔 → 把开关打开 → **Deploy**。之后到 顶部 **Observability** 标签就能看到每分钟一条的 `* * * * *`，点开能看到那次运行有没有报错。
@@ -290,7 +293,7 @@ env.DB (sullyos-amsg)   D1 Database
 
 九成是 VAPID 对不上。回第四步核对：Cloudflare 里的 `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` 必须和 SullyOS「推送凭据 (VAPID)」面板里显示的完全一致。改过之后要在 SullyOS 里重新点一次「开启通知与推送」。
 
-**面板上说「这次没写出要说的话」，或者即时对话提示「模型这轮没有生成内容」**
+**面板上说「本次未生成可发送的内容」，或者即时对话提示「模型本轮未生成内容」**
 
 后端跑完了，模型也回了话，只是回来的内容里没有能发出去的正文。这种情况有好几种成因，要看日志才分得清：
 
@@ -311,7 +314,7 @@ env.DB (sullyos-amsg)   D1 Database
 - 地址是不是抄全了（要带 `https://`，末尾不要多斜杠）
 - 「共享密钥」和 Cloudflare 里的 `AMSG_SERVER_TOKEN` 是不是一模一样
 - 直接在浏览器打开 `你的地址/config-check`：后端会自己列出配置齐不齐。`"ok": true` 就是钥匙都填对了，问题在地址或密钥没对上；`"ok": false` 时后面的 `message` 会写明缺哪一样、去哪儿补。什么都打不开才是后端没起来，去看第三步的构建日志。
-- 上面这个地址挂梯子能打开、不挂就打不开：那是 `workers.dev` 在国内连不上，不是后端的问题，见下面「国内连不上 workers.dev 怎么办」。
+- 上面这个地址挂梯子能打开、不挂就打不开：那是当前网络连不上 `workers.dev`，不是后端的问题。换个网络再试，或者照[直连教程](https://discord.com/channels/1487742660314923100/1536968535727677450)配一下（SullyOS 设置面板里 Worker 地址下面也有入口）。也可以打开 Worker 地址下面的 **大陆连接优化**，填上在 SullyOS Discord 群里领的中转令牌，请求就会经 SullyOS 的中转服务器转给你的 Worker（打开前先读完弹出的说明，详见[中转连接](./amsg2-relay.md)）。
 
 **连上了，但 `config-check` 的 `warnings` 里有东西**
 
@@ -325,43 +328,11 @@ env.DB (sullyos-amsg)   D1 Database
 
 打开 `你的地址/debug`，把返回的那段 JSON 整个贴给对方。它比 `config-check` 多报数据库和定时任务的状况，一份就够判断问题出在哪。这个地址只读、不需要密钥，也不会返回任何密钥的值、你的用户标识或消息内容，贴出来是安全的。
 
-自己看的话重点是这几项：`storage.missingColumns` 有东西 = 换了新版本没重新点「连接并验证」；`storage.pushSubscriptionRegistered` 是 `false` = 云端没有推送订阅（去把推送开关关掉再打开）；`tick` 是 `stalled` = 有任务卡住了（到点很久一直没人处理，或者开始发过又没了下文），多半是定时触发器没配或者 Worker 半路被掐掉；`tick` 是 `failing` = 有任务在失败重试，报错原文不在这个地址里，去体检面板的「定时任务」那一行看。
+自己看的话重点是这几项：`storage.missingColumns` 有东西 = 换了新版本没重新点「连接并验证」；`storage.pushSubscriptionRegistered` 是 `false` = 云端没有推送订阅（去把推送开关关掉再打开）；`tick` 是 `stalled` = 有任务卡住了（到点很久一直没人处理，或者开始发过又没了下文），多半是定时触发器没配或者 Worker 半路被掐掉；`tick` 是 `failing` = 有任务在失败重试，报错原文不在这个地址里，去「后台管理 → 后台连接」体检卡片的「定时任务」那一行看。
 
 **构建失败，日志里写 `D1_DATABASE_ID 是空的`**
 
 那个变量没设，或者设的时候点了 Encrypt。回到 Worker → **Settings** → 往下找 **Build** → **Variables**，加一个 `D1_DATABASE_ID`（普通变量，不加密），值是第二步的 Database ID，然后重新部署。
-
----
-
-## 国内连不上 workers.dev 怎么办
-
-`https://xxx.workers.dev` 这个域名在国内的网络环境下打不开。表现是第五步点「连接」一直失败，但把地址挂梯子打开又是正常的。
-
-办法是给它加一个门面：Worker、数据库、定时任务全都留在 Cloudflare 不动，只在外面套一层 Deno——它什么都不做，只把请求原样转给你的 Worker，再把回复原样送回来。Deno 给的是 `xxx.deno.net` 域名，国内能直连。
-
-**先知道两件事**
-
-- **收消息不走这一层。** 推送是 Cloudflare 直接发给手机的，跟你用什么地址打开设置面板是两条独立的路。所以这层就算挂了也收得到消息，只是改不了配置。
-- **不用绑卡。** 没验证过的 Deno 账号只有免费额度的 1%（每月一万次请求），但 SullyOS 只在你点「连接」、打开设置面板、开推送这几下才会请求 Worker，一万次够用很久。
-
-**动手**
-
-1. 打开 [console.deno.com](https://console.deno.com)，用 GitHub 账号登录，点右上角 **New Playground**
-2. 回 SullyOS：**系统设置** → **主动消息 2.0** → **配置**，在「WORKER 地址」下面点开 **这个地址连不上？在外面套一层 Deno**，点 **复制 Deno 代理代码**
-3. 回 Playground，编辑器里全选、粘贴覆盖
-4. 找到开头 `UPSTREAM` 那一行，把引号里的地址换成你自己的 `https://xxx.workers.dev`
-5. 点右上角 **Deploy**，等构建跑完，标题旁边会出现 `https://xxx.deno.net`
-6. 把这个 `deno.net` 地址填回 SullyOS 的「WORKER 地址」，替换掉原来的，重新点一次 **连接并启用**
-
-> 不想把 Worker 地址写在代码里的话，第 4 步可以不改，改成在 Playground 的 **Env Variables** 里加一个 `AMSG_UPSTREAM`，值填你的 Worker 地址。两种都行，环境变量优先。
-
-**怎么确认这层是活的**
-
-浏览器打开 `你的deno.net地址/__proxy-health`。看到 `"ok": true` 和你填的上游地址就对了；`"ok": false` 说明 `UPSTREAM` 那行还是原来的占位符，没改成自己的地址。
-
-**一个会变的地方**
-
-设置面板里「去 Cloudflare 控制台」那个链接原本能直接跳到你那个 Worker 的页面，靠的是从 `workers.dev` 域名反推 Worker 名字。换成 `deno.net` 之后推不出来了，会跳到 Worker 列表页，自己再点一下。
 
 ---
 
@@ -375,9 +346,9 @@ env.DB (sullyos-amsg)   D1 Database
 
 另外两条路装的，第一次点更新会提示缺一把钥匙，同一块地方就能补上（做一次就够）：
 
-1. 打开 <https://dash.cloudflare.com/profile/api-tokens> → **Create Token** → 拉到最下面的 **Custom token** → **Get started**
-2. **Permissions** 只加一行：`Account` / `Workers Scripts` / `Edit`
-3. **Account Resources** 选你的账号；**Start Date 留空**，然后 **Continue to summary** → **Create Token**，复制显示出来的那串
+1. 打开 <https://dash.cloudflare.com/profile/api-tokens> → **Create Token**
+2. **Policies** 里点 **Start from scratch** → **Start with an Account policy**，账号保持 **All accounts**，搜 `script`，把 **Workers Scripts** 的 Read 和 Edit 都勾上，别的不用加
+3. 有效期保持默认，点 **Continue to summary** → **Create Token**，复制显示出来的那串
 4. 回到 SullyOS 的这一块，把它粘进 **给这台后端补一把更新用的钥匙**，点 **装上钥匙**
 
 装上钥匙之后，这台后端也会自己定期更新，跟「在 SullyOS 里装」的一样；想立刻更新就点上面那个按钮。
@@ -388,10 +359,19 @@ env.DB (sullyos-amsg)   D1 Database
 >
 > 也可以自己去 Cloudflare 面板加：Worker → **Settings** → **Variables and secrets** → **+ Add**，Type 选 `Secret`，名字填 `CF_API_TOKEN`，值粘贴那串，点 **Deploy**。效果一样。
 
+**钥匙失效时**：设置页的自动更新那一行会写「CF_API_TOKEN 未通过 Cloudflare 验证」。按上面第 1～3 步新建一枚，到 Worker → **Settings** → **Variables and secrets** 替换 `CF_API_TOKEN` 的值，点 **Deploy**。
+
+**有多个 Cloudflare 账号时**：大多数人不用额外设置。后端会在 token 能看到的账号里逐个找同名的 Worker，用第一个找到的。下面两种情况可以加一条可选变量 `CF_ACCOUNT_ID`，直接指定账号：
+
+- 几个账号里有同名的 Worker，而且这枚 token 都能碰到
+- 用的是 `cfat_` 开头的账号令牌，它查不了账号列表
+
+在同一个地方点 **+ Add**，Type 选 `Text`，名字填 `CF_ACCOUNT_ID`，值填 Cloudflare 面板里显示的 Account ID，点 **Deploy**。
+
 **不想加钥匙的话**，按当初的装法手动更新也行：
 
 - 跟着六步装的：打开你 fork 的那个仓库，点 **Sync fork** → **Update branch**，Cloudflare 检测到新提交会自动重新部署
-- 用部署按钮装的：Cloudflare 给你建的是一个独立仓库（不是 fork，所以没有 Sync fork 可点）。先把 <https://github.com/Tosd0/sullyos-workers/raw/main/amsg/worker.bundle.js> 下载下来，再打开你那个仓库 → **Add file** → **Upload files**，把下载的文件拖进去覆盖同名的那个，提交后会自动重新部署。这文件有四十多万字符，网页编辑器打不开，只能整个文件替换
+- 用部署按钮装的：Cloudflare 给你建的是一个独立仓库（不是 fork，所以没有 Sync fork 可点）。先把 <https://github.com/Tosd0/sullyos-workers/raw/main/amsg/worker.bundle.js> 下载下来，再打开你那个仓库 → **Add file** → **Upload files**，把下载的文件拖进去覆盖同名的那个，提交后会自动重新部署。这文件有上百万个字符（约 1 MB），网页编辑器打不开，只能整个文件替换
 - 照附录手动贴代码装的：见附录最后一节
 
 > 头一次用「更新后端」时，如果提示这台 Worker 还是旧版本、没有这个功能，先按上面的办法手动更新一次，之后就能在 SullyOS 里点了。
@@ -404,7 +384,7 @@ env.DB (sullyos-amsg)   D1 Database
 
 这条路只替换六步里的第一步和第三步，其余步骤——第二步建数据库、第四步填钥匙、第五步连回 SullyOS、第六步排任务——完全一样。
 
-> **先看设备**：这份代码有二十多万个字符。电脑上复制粘贴很轻松；手机浏览器就不一定吃得住，卡住或者贴不进去都有可能。手边只有手机的话，走[在 SullyOS 里装](#在-sullyos-里装推荐)那条要省事得多——那边手机上只要粘一枚 Token。
+> **先看设备**：这份代码有上百万个字符（约 1 MB）。电脑上复制粘贴很轻松；手机浏览器就不一定吃得住，卡住或者贴不进去都有可能。手边只有手机的话，走[在 SullyOS 里装](#在-sullyos-里装推荐)那条要省事得多——那边手机上只要粘一枚 Token。
 
 ### A · 建数据库
 

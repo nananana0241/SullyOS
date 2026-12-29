@@ -1,14 +1,17 @@
 /**
- * 方形「正在播放」组件 — 用于桌面第二页的风车布局
+ * 方形「正在播放」组件 — 桌面上占 2×2 格的音乐组件
  * — 全局 Music Context 驱动，点击跳到 Music App。
- * — 填满父容器（由父的 aspect-square 约束成方形）。
+ * — 填满父容器（桌面把它放进一个居中的正方形区域）。
  */
 import React from 'react';
+import { isSpecialHome } from '../../utils/homeWidgetPage';
 import { Play, Pause, SkipBack, SkipForward } from '@phosphor-icons/react';
 import { isPaperWallpaper, useOS } from '../../context/OSContext';
-import { useMusic } from '../../context/MusicContext';
+import { useMusic, useMusicProgress } from '../../context/MusicContext';
 import { AppID } from '../../types';
 import { useBlobRefUrl } from '../../utils/blobRef';
+import { parseColorLuminance } from '../../utils/blurPolicy';
+import { tapArea } from '../chat/tapArea';
 
 const formatTime = (sec: number) => {
   if (!isFinite(sec) || sec < 0) sec = 0;
@@ -19,9 +22,11 @@ const formatTime = (sec: number) => {
 
 const NowPlayingSquareWidget: React.FC<{ contentColor: string }> = ({ contentColor }) => {
   const { openApp, theme } = useOS();
-  const { current, playing, progress, duration, togglePlay, nextSong, prevSong } = useMusic();
+  const { current, playing, duration, togglePlay, nextSong, prevSong } = useMusic();
+  const { progress } = useMusicProgress();
   const acnh = theme.skin === 'animalcrossing'; // 动森：奶油卡片 + 薄荷进度
-  const paper = theme.skin !== 'animalcrossing' && theme.skin !== 'mobilegame' && theme.skin !== 'tamagotchi' && isPaperWallpaper(theme.wallpaper);
+  const board = isSpecialHome(theme.skin);
+  const paper = !board && !acnh && isPaperWallpaper(theme.wallpaper);
 
   const pct = duration > 0 ? (progress / duration) * 100 : 0;
   const hasSong = !!current;
@@ -76,10 +81,12 @@ const NowPlayingSquareWidget: React.FC<{ contentColor: string }> = ({ contentCol
 
         {/* 控件：圆形 AC 按钮 */}
         <div className="flex items-center justify-center gap-3">
+          {/* 组件的字号、结构供组件样式选用；点按范围由图标后的透明块扩大，不占位 */}
           <button aria-label="Previous" onClick={handlePrev} onMouseDown={stopProp} disabled={!hasSong}
             className="w-7 h-7 rounded-full flex items-center justify-center active:scale-90 transition disabled:opacity-30"
             style={{ background: '#fff', border: '2px solid #e0d6c0', color: '#725d42' }}>
             <SkipBack size={12} weight="fill" />
+            {tapArea('-ml-[26px] -mr-[14px] w-10 min-w-10')}
           </button>
           <button aria-label={playing ? 'Pause' : 'Play'} onClick={handlePlay} onMouseDown={stopProp}
             className="w-9 h-9 rounded-full flex items-center justify-center active:scale-95 transition"
@@ -90,6 +97,7 @@ const NowPlayingSquareWidget: React.FC<{ contentColor: string }> = ({ contentCol
             className="w-7 h-7 rounded-full flex items-center justify-center active:scale-90 transition disabled:opacity-30"
             style={{ background: '#fff', border: '2px solid #e0d6c0', color: '#725d42' }}>
             <SkipForward size={12} weight="fill" />
+            {tapArea('-ml-[26px] -mr-[14px] w-10 min-w-10')}
           </button>
         </div>
       </div>
@@ -98,7 +106,14 @@ const NowPlayingSquareWidget: React.FC<{ contentColor: string }> = ({ contentCol
 
   // 浅色系变体（外观设置可切换）：白卡 + 深字，给不喜欢深色玻璃卡的用户。
   const light = !!theme.nowPlayingWidgetLight;
-  const palette = paper
+  const darkCardInk = (parseColorLuminance(contentColor) ?? 0) >= 0.5 ? contentColor : '#f5f2fa';
+  const palette = board ? {
+        textColor: 'var(--board-ink)', cardBg: 'var(--board-control)',
+        cardBorder: '1px solid var(--board-line)', cardShadow: 'var(--board-shadow)',
+        coverOpacity: 0.13, idleGlow: 'none', thumbBg: 'var(--board-tint)',
+        thumbBorder:'1px solid var(--board-line)', trackBg: 'var(--board-tint)',
+        playBg:'var(--board-accent)', playColor:'var(--board-glow)',
+      } : paper
     ? {
         textColor: '#4b4136',
         cardBg: 'rgba(224,221,215,0.38)',
@@ -130,7 +145,7 @@ const NowPlayingSquareWidget: React.FC<{ contentColor: string }> = ({ contentCol
         playColor: '#ffffff',
       }
     : {
-        textColor: contentColor,
+        textColor: darkCardInk,
         cardBg: 'rgba(20,18,24,0.82)',
         cardBorder: '1px solid rgba(255,255,255,0.14)',
         cardShadow: '0 8px 30px rgba(0,0,0,0.22), inset 0 1px 0 rgba(255,255,255,0.07)',
@@ -141,7 +156,7 @@ const NowPlayingSquareWidget: React.FC<{ contentColor: string }> = ({ contentCol
         thumbBg: 'rgba(255,255,255,0.1)',
         thumbBorder: '1px solid rgba(255,255,255,0.18)',
         trackBg: 'rgba(255,255,255,0.15)',
-        playBg: contentColor,
+        playBg: darkCardInk,
         playColor: 'rgba(20,18,24,0.95)',
       };
 
@@ -219,8 +234,8 @@ const NowPlayingSquareWidget: React.FC<{ contentColor: string }> = ({ contentCol
             style={{
               height: `${h * 1.2}px`,
               background: 'currentColor',
-              animation: playing ? `pulse ${1.2 + (i * 0.1)}s ease-in-out infinite` : 'none',
-              animationDelay: `${i * 70}ms`,
+              // 延迟写进 animation 简写里：简写和 animationDelay 混用时，每次切换播放 React 都会报样式冲突警告
+              animation: playing ? `pulse ${1.2 + (i * 0.1)}s ease-in-out ${i * 70}ms infinite` : 'none',
             }}
           />
         ))}
@@ -255,6 +270,7 @@ const NowPlayingSquareWidget: React.FC<{ contentColor: string }> = ({ contentCol
             disabled={!hasSong}
           >
             <SkipBack size={14} weight="fill" />
+            {tapArea('-ml-[27px] -mr-[13px] w-10 min-w-10')}
           </button>
           <button
             aria-label={playing ? 'Pause' : 'Play'}
@@ -277,6 +293,7 @@ const NowPlayingSquareWidget: React.FC<{ contentColor: string }> = ({ contentCol
             disabled={!hasSong}
           >
             <SkipForward size={14} weight="fill" />
+            {tapArea('-ml-[27px] -mr-[13px] w-10 min-w-10')}
           </button>
         </div>
       </div>

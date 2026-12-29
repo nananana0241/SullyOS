@@ -19,8 +19,11 @@ import {
     type FeishuDiaryPreview,
 } from './realtimeFetchCore';
 import { formatFeishuWriteFailure } from './feishuDiagnostics';
+import { formatUnknownError } from './errorSelfCheck';
+import { summarizeHtmlErrorBody } from './networkFailureDiagnosis';
 import {
     fetchWeatherWithFallback,
+    normalizeFreeWeatherSource,
     generateWeatherAdvice as generateWeatherAdviceCore,
     checkSpecialDates as checkSpecialDatesCore,
     clearGeocodeCache,
@@ -55,7 +58,10 @@ export interface RealtimeConfig {
     userHolidays?: UserHolidayConfig;
     // 天气配置
     weatherEnabled: boolean;
-    weatherApiKey: string;  // OpenWeatherMap API Key（可选；留空走免 key 的 Open-Meteo）
+    weatherApiKey: string;  // OpenWeatherMap API Key（可选；留空走所选免费源）
+    weatherFreeSourceMigration?: 1;
+    weatherFreeSource?: import('./weatherSources').FreeWeatherSource;
+    weatherCities?: Record<string, string>; // Per-character override; missing/blank inherits weatherCity.
     weatherCity: string;    // 城市名 (如 "北京"、"Beijing"，Open-Meteo 支持中文)
 
     // 新闻配置
@@ -98,6 +104,8 @@ export interface RealtimeConfig {
 export const defaultRealtimeConfig: RealtimeConfig = {
     weatherEnabled: false,
     weatherApiKey: '',
+    weatherFreeSource: 'wttr',
+    weatherFreeSourceMigration: 1,
     weatherCity: 'Beijing',
     newsEnabled: false,
     newsApiKey: '',
@@ -121,14 +129,14 @@ export const defaultRealtimeConfig: RealtimeConfig = {
 };
 
 // 缓存
-let weatherCache: { data: WeatherData | null; timestamp: number } = { data: null, timestamp: 0 };
+const weatherCache = new Map<string, {data: WeatherData; timestamp: number}>();
 let newsCache: { data: NewsItem[]; timestamp: number } = { data: [], timestamp: 0 };
 
 
 export const RealtimeContextManager = {
 
     /**
-     * 获取天气信息。填了 OpenWeatherMap key 优先走 OWM，失败或没填 key 时回落免费的 Open-Meteo。
+     * 获取天气信息。OWM（有 key 时）→ 所选免费源 → 另一免费源，缓存按城市、Key 与首选源隔离。
      */
     fetchWeather: async (config: RealtimeConfig): Promise<WeatherData | null> => {
         if (!config.weatherEnabled || !config.weatherCity) {
@@ -139,17 +147,20 @@ export const RealtimeContextManager = {
         const cacheMs = config.cacheMinutes * 60 * 1000;
 
         // 检查缓存
-        if (weatherCache.data && (now - weatherCache.timestamp) < cacheMs) {
-            return weatherCache.data;
+        const key = JSON.stringify([config.weatherCity.trim(), config.weatherApiKey?.trim(), normalizeFreeWeatherSource(config.weatherFreeSource)]);
+        const cached = weatherCache.get(key);
+        if (cached && (now - cached.timestamp) < cacheMs) {
+            return cached.data;
         }
 
-        const weather = await fetchWeatherWithFallback(config.weatherCity, config.weatherApiKey);
+        const weather = await fetchWeatherWithFallback(config.weatherCity, config.weatherApiKey, config.weatherFreeSource);
         if (!weather) {
             return null;
         }
 
         // 更新缓存
-        weatherCache = { data: weather, timestamp: now };
+        if (weatherCache.size >= 100) weatherCache.delete(weatherCache.keys().next().value!);
+        weatherCache.set(key, { data: weather, timestamp: now });
 
         return weather;
     },
@@ -278,12 +289,12 @@ export const RealtimeContextManager = {
                 headers: {
                     'Accept': 'application/json',
                     'X-Brave-API-Key': apiKey  // Worker 需要这个 header
-                }
-            });
+                }, __sullyHandlesFailure: true
+            } as RequestInit);
 
             if (!response.ok) {
                 const errorText = await response.text();
-                console.error('Brave API error:', response.status, errorText);
+                console.warn('Brave API error:', response.status, errorText);
                 return [];
             }
 
@@ -299,7 +310,7 @@ export const RealtimeContextManager = {
             }
             return [];
         } catch (e) {
-            console.error('Brave Search failed:', e);
+            console.warn('Brave Search failed:', e);
             return [];
         }
     },
@@ -344,6 +355,7 @@ export const RealtimeContextManager = {
             console.log(`%c[hot_news] 本次新闻源 = Hacker News 兜底（${news.length} 条，英文）`, 'color:#dc2626;font-weight:bold');
             newsCache = { data: news, timestamp: now };
         }
+        if (!news.length) console.error('[hot_news] 所有新闻源均未返回内容');
         return news;
     },
 
@@ -352,7 +364,7 @@ export const RealtimeContextManager = {
      */
     fetchBackupNews: async (): Promise<NewsItem[]> => {
         try {
-            const response = await fetch('https://hacker-news.firebaseio.com/v0/topstories.json');
+            const response = await fetch('https://hacker-news.firebaseio.com/v0/topstories.json', { __sullyHandlesFailure: true } as RequestInit);
             if (!response.ok) return [];
 
             const ids = await safeResponseJson(response);
@@ -360,7 +372,7 @@ export const RealtimeContextManager = {
 
             const stories = await Promise.all(
                 topIds.map(async (id: number) => {
-                    const storyRes = await fetch(`https://hacker-news.firebaseio.com/v0/item/${id}.json`);
+                    const storyRes = await fetch(`https://hacker-news.firebaseio.com/v0/item/${id}.json`, { __sullyHandlesFailure: true } as RequestInit);
                     return safeResponseJson(storyRes);
                 })
             );
@@ -492,7 +504,7 @@ export const RealtimeContextManager = {
      * 清除缓存
      */
     clearCache: () => {
-        weatherCache = { data: null, timestamp: 0 };
+        weatherCache.clear();
         newsCache = { data: [], timestamp: 0 };
         clearGeocodeCache();
     },
@@ -539,12 +551,10 @@ export const NotionManager = {
             const text = await response.text();
 
             if (!response.ok) {
-                try {
-                    const errJson = JSON.parse(text);
-                    return { success: false, message: `连接失败: ${errJson.error || errJson.message || response.status}` };
-                } catch {
-                    return { success: false, message: `连接失败: ${response.status}` };
-                }
+                const detail = /^\s*<(?:!doctype|html|head|body)\b/i.test(text)
+                    ? summarizeHtmlErrorBody(text).headline
+                    : (() => { try { return formatUnknownError(JSON.parse(text), ''); } catch { return text.trim().slice(0, 120); } })();
+                return { success: false, message: `连接失败: ${detail || `HTTP ${response.status}`}` };
             }
 
             try {
@@ -558,7 +568,7 @@ export const NotionManager = {
             // fetch 在请求根本没到达服务器时抛 TypeError（Safari 报 "Load failed"、
             // Chrome 报 "Failed to fetch"），说明是代理 Worker 不可达，不是 Notion 拒绝了 Key
             if (/load failed|failed to fetch|networkerror/i.test(msg)) {
-                return { success: false, message: `无法连接到代理服务器 ${NotionManager.WORKER_URL}：请先在浏览器里试试能否直接打开该地址。打不开说明当前网络访问不了它（换网络/开代理后重试），或在「设置 → 网络代理 (Worker)」填入自部署的 Worker 地址` };
+                return { success: false, message: `无法连接到代理服务器 ${NotionManager.WORKER_URL}：请先确认浏览器能否直接打开该地址。如无法打开，说明当前网络无法访问该地址，请更换网络或开启代理后重试，或在「设置 → 网络代理 (Worker)」填写自部署的 Worker 地址` };
             }
             return { success: false, message: `网络错误: ${msg}` };
         }
@@ -609,12 +619,10 @@ export const NotionManager = {
             const text = await response.text();
 
             if (!response.ok) {
-                try {
-                    const errJson = JSON.parse(text);
-                    return { success: false, message: `写入失败: ${errJson.error || errJson.message || response.status}` };
-                } catch {
-                    return { success: false, message: `写入失败: ${response.status}` };
-                }
+                const detail = /^\s*<(?:!doctype|html|head|body)\b/i.test(text)
+                    ? summarizeHtmlErrorBody(text).headline
+                    : (() => { try { return formatUnknownError(JSON.parse(text), ''); } catch { return text.trim().slice(0, 120); } })();
+                return { success: false, message: `写入失败: ${detail || `HTTP ${response.status}`}` };
             }
 
             try {
@@ -629,7 +637,7 @@ export const NotionManager = {
                 return { success: false, message: '返回格式错误' };
             }
         } catch (e: any) {
-            return { success: false, message: `网络错误: ${e.message}` };
+            return { success: false, message: `网络错误: ${formatUnknownError(e, '请求异常')}` };
         }
     },
 
@@ -665,8 +673,11 @@ export const NotionManager = {
             const text = await response.text();
 
             if (!response.ok) {
-                console.error('Query diaries failed:', response.status, text);
-                return { success: false, entries: [], message: `查询失败: ${response.status}` };
+                const detail = /^\s*<(?:!doctype|html|head|body)\b/i.test(text)
+                    ? summarizeHtmlErrorBody(text).headline
+                    : (() => { try { return formatUnknownError(JSON.parse(text), ''); } catch { return text.trim().slice(0, 120); } })();
+                console.error('[Notion] Query diaries failed:', response.status, detail);
+                return { success: false, entries: [], message: `查询失败: ${detail || response.status}` };
             }
 
             const data = JSON.parse(text);
@@ -744,8 +755,11 @@ export const NotionManager = {
             const text = await response.text();
 
             if (!response.ok) {
-                console.error('Query user notes failed:', response.status, text);
-                return { success: false, entries: [], message: `查询失败: ${response.status}` };
+                const detail = /^\s*<(?:!doctype|html|head|body)\b/i.test(text)
+                    ? summarizeHtmlErrorBody(text).headline
+                    : (() => { try { return formatUnknownError(JSON.parse(text), ''); } catch { return text.trim().slice(0, 120); } })();
+                console.error('[Notion] Query user notes failed:', response.status, detail);
+                return { success: false, entries: [], message: `查询失败: ${detail || response.status}` };
             }
 
             const data = JSON.parse(text);
@@ -1397,12 +1411,10 @@ export const FeishuManager = {
 
             const text = await response.text();
             if (!response.ok) {
-                try {
-                    const errJson = JSON.parse(text);
-                    return { success: false, message: `连接失败: ${errJson.msg || errJson.error || response.status}` };
-                } catch {
-                    return { success: false, message: `连接失败: ${response.status}` };
-                }
+                const detail = /^\s*<(?:!doctype|html|head|body)\b/i.test(text)
+                    ? summarizeHtmlErrorBody(text).headline
+                    : (() => { try { return formatUnknownError(JSON.parse(text), ''); } catch { return text.trim().slice(0, 120); } })();
+                return { success: false, message: `连接失败: ${detail || response.status}` };
             }
 
             const data = JSON.parse(text);
@@ -1413,7 +1425,7 @@ export const FeishuManager = {
             const tables = data.data?.items || [];
             const targetTable = tables.find((t: any) => t.table_id === tableId);
             if (targetTable) {
-                return { success: true, message: `读取连接成功！数据表: ${targetTable.name}。注意：这里不创建测试记录，新增记录权限会在角色首次写日记时验证。` };
+                return { success: true, message: `读取连接成功！数据表: ${targetTable.name}。注意：此处不创建测试记录，新增记录权限将在角色首次写日记时验证。` };
             } else {
                 const tableNames = tables.map((t: any) => `${t.name}(${t.table_id})`).join(', ');
                 return { success: false, message: `多维表格中未找到表 ${tableId}。可用表: ${tableNames || '无'}` };
@@ -1646,6 +1658,9 @@ export interface XhsNote {
     author: string;
     authorId: string;
     xsecToken?: string;
+    xsecSource?: string;
+    url?: string;
+    platform?: 'xhs' | 'rednote';
     coverUrl?: string;
     type?: string;  // 'normal' | 'video'
     comments?: {

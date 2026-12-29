@@ -1,8 +1,4 @@
-import type { CharacterProfile, MemoryFragment } from '../../types';
-import { openDB } from '../db';
-import { bm25Index } from './bm25Index';
-import { notifyMemoryNodesChanged } from './nodeChanges';
-import type { MemoryNode } from './types';
+import type { MemoryFragment } from '../../types';
 
 export type LinkedArchiveDeletionChoice = 'delete' | 'keep';
 export const LINKED_ARCHIVE_DELETED = 'sully:linked-archive-deleted';
@@ -18,40 +14,6 @@ export function applyLinkedArchiveDeletion(memories: MemoryFragment[], nodeId: s
     });
 }
 
-/** Commit the source deletion and the explicit archive decision together. */
-export async function deleteNodeAndLinkedArchive(node: MemoryNode, choice?: LinkedArchiveDeletionChoice): Promise<void> {
-    const db = await openDB();
-    let changed = false;
-    await new Promise<void>((resolve, reject) => {
-        const tx = db.transaction(['memory_nodes', 'characters'], 'readwrite');
-        const characters = tx.objectStore('characters');
-        let failure: Error | undefined;
-        const request = characters.get(node.charId);
-        request.onsuccess = () => {
-            const character = request.result as CharacterProfile | undefined;
-            if (character?.memories?.some(memory => memory.palaceMemoryId === node.id)) {
-                if (!choice) {
-                    failure = new Error('此记忆刚刚新增了日度档案关联，请重新删除并选择是否同步删除');
-                    tx.abort(); return;
-                }
-                characters.put({ ...character, memories: applyLinkedArchiveDeletion(character.memories, node.id, choice) });
-                changed = true;
-            }
-            tx.objectStore('memory_nodes').delete(node.id);
-        };
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => reject(failure || tx.error);
-        tx.onabort = () => reject(failure || tx.error || new Error('删除未完成'));
-    });
-    bm25Index.onNodeDeleted(node.id);
-    if (changed && choice && typeof window !== 'undefined') {
-        window.dispatchEvent(new CustomEvent<LinkedArchiveDeletionDetail>(LINKED_ARCHIVE_DELETED, {
-            detail: { charId: node.charId, nodeId: node.id, choice },
-        }));
-    }
-    notifyMemoryNodesChanged(node.charId);
-}
-
 /** A separate cancel action means dismissing the dialog never means “keep and delete”. */
 export function askLinkedArchiveDeletion(): Promise<LinkedArchiveDeletionChoice | null> {
     return new Promise(resolve => {
@@ -60,7 +22,7 @@ export function askLinkedArchiveDeletion(): Promise<LinkedArchiveDeletionChoice 
         dialog.setAttribute('aria-label', '同步删除日度记忆');
         dialog.style.cssText = 'max-width:360px;width:calc(100% - 40px);padding:24px;border:1px solid #e2e8f0;border-radius:20px;background:white;color:#334155;box-shadow:0 20px 80px #0005;';
         const message = document.createElement('p');
-        message.textContent = '神经链接的日度记忆中，有该记忆的备份，您需要同步删除吗？';
+        message.textContent = '神经链接的日度记忆中有该记忆的备份，是否同步删除？';
         message.style.cssText = 'font-size:15px;line-height:1.7;margin:0 0 16px;';
         dialog.append(message);
         let settled = false;

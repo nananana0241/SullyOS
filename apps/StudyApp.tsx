@@ -2,18 +2,33 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useOS } from '../context/OSContext';
 import { DB } from '../utils/db';
-import { StudyCourse, StudyChapter, CharacterProfile, Message, UserProfile, APIConfig, StudyTutorPreset, QuizQuestion, QuizSession, QuizQuestionNote, ExamPrepSet, ExamPrepMaterial } from '../types';
+import { StudyCourse, StudyChapter, CharacterProfile, Message, UserProfile, APIConfig, DialogueApiConfig, StudyTutorPreset, QuizQuestion, QuizSession, QuizQuestionNote } from '../types';
 import { ContextBuilder } from '../utils/context';
 import Modal from '../components/os/Modal';
-import { safeResponseJson, extractJson } from '../utils/safeApi';
+import ApiSlotEditor from '../components/settings/ApiSlotEditor';
+import { isBlankApiSlot, resolveAuxiliaryApi } from '../utils/apiSlots';
+import { pickDialogueApi } from '../utils/characterApi';
+import { useLocalBackHandler } from '../hooks/useLocalBackHandler';
+import { readAssistantMessage, readAssistantThinking } from '../utils/assistantThinking';
+import { extractJson, extractContent, safeFetchJson } from '../utils/safeApi';
+import { requestCompletion } from '../utils/chatCompletion';
+import { withReasoningEffort } from '../utils/reasoningEffort';
+import { getGenerationState, runGeneration, stopGeneration, type GenerationTurn } from '../utils/generationRuns';
+import { useGeneration } from '../hooks/useGeneration';
+import GenerationStatus from '../components/os/GenerationStatus';
 import { injectMemoryPalace } from '../utils/memoryPalace/pipeline';
-import { Notepad, Check, X, CheckCircle, XCircle, Hand, PaperPlaneTilt, Exam, GraduationCap } from '@phosphor-icons/react';
+import { Notepad, Check, X, CheckCircle, XCircle, Hand, PaperPlaneTilt, GraduationCap } from '@phosphor-icons/react';
 import { CharacterGroupFilterBar, filterCharactersByGroup, GROUP_FILTER_ALL } from '../components/character/CharacterGroupFilter';
 import TokenImg from '../components/os/TokenImg';
+import { isImageValue } from '../utils/blobRef';
+import BackButton from '../components/os/BackButton';
 import { trackEvent } from '../utils/analytics';
-import { extractPdfText, isPdfFile } from '../utils/pdfText';
+import { extractPdfText, isPdfFile, PDF_UNREADABLE_MESSAGE } from '../utils/pdfText';
 import { extractDocxText, isDocxFile, isLegacyDocFile } from '../utils/docxText';
 import { markAmsgStateDirty } from '../utils/amsgStateSync';
+import { useConfirmDialog } from '../hooks/useConfirmDialog';
+import { gradeQuizQuestions } from '../utils/studyQuizGrading';
+import { warnOnSaveFailure } from '../utils/saveFailureNotice';
 
 type KatexLike = {
     renderToString: (latex: string, options: any) => string;
@@ -21,38 +36,10 @@ type KatexLike = {
 
 let katexPromise: Promise<KatexLike> | null = null;
 
-const loadScript = (src: string): Promise<void> => new Promise((resolve, reject) => {
-    const existing = document.querySelector(`script[data-src=\"${src}\"]`) as HTMLScriptElement | null;
-    if (existing) {
-        if ((existing as any).dataset.loaded === 'true') {
-            resolve();
-            return;
-        }
-        existing.addEventListener('load', () => resolve(), { once: true });
-        existing.addEventListener('error', () => reject(new Error(`load failed: ${src}`)), { once: true });
-        return;
-    }
-
-    const script = document.createElement('script');
-    script.src = src;
-    script.async = true;
-    script.dataset.src = src;
-    script.onload = () => {
-        script.dataset.loaded = 'true';
-        resolve();
-    };
-    script.onerror = () => reject(new Error(`load failed: ${src}`));
-    document.head.appendChild(script);
-});
-
-const loadKatex = async (): Promise<KatexLike> => {
-    if (!katexPromise) {
-        katexPromise = loadScript('https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js').then(() => {
-            const katex = (window as any).katex as KatexLike | undefined;
-            if (!katex) throw new Error('KaTeX 加载失败');
-            return katex;
-        });
-    }
+const loadKatex = (): Promise<KatexLike> => {
+    // 样式连同字体一起随包懒加载；katex 0.16.11 不带类型声明
+    // @ts-expect-error
+    katexPromise ??= Promise.all([import('katex'), import('katex/dist/katex.min.css')]).then(([mod]) => mod.default as KatexLike);
     return katexPromise;
 };
 
@@ -60,11 +47,15 @@ const loadKatex = async (): Promise<KatexLike> => {
 const GRADIENTS = [
     'linear-gradient(135deg, #e0c3fc 0%, #8ec5fc 100%)',
     'linear-gradient(120deg, #f093fb 0%, #f5576c 100%)',
-    'linear-gradient(to top, #cfd9df 0%, #e2ebf0 100%)',
+    'linear-gradient(135deg, #8e9eab 0%, #5f7389 100%)',
     'linear-gradient(135deg, #f6d365 0%, #fda085 100%)',
     'linear-gradient(to top, #5ee7df 0%, #b490ca 100%)',
     'linear-gradient(to right, #43e97b 0%, #38f9d7 100%)'
 ];
+
+// 判断题的答案存成 true / false，界面上按答题页的选项名显示
+const quizAnswerLabel = (q: QuizQuestion, answer = '') =>
+    q.type === 'true_false' ? ({ true: '正确', false: '错误' }[answer.toLowerCase()] ?? answer) : answer;
 
 // --- Renderer Component ---
 // Enhanced Markdown & Math Renderer
@@ -306,42 +297,74 @@ const BlackboardRenderer: React.FC<{ text: string, isTyping?: boolean, katexRend
     );
 };
 
+const readStoredStudyApiSlot = (): DialogueApiConfig | undefined => {
+    try {
+        const raw = localStorage.getItem('study_api_config');
+        if (!raw) return undefined;
+        const parsed = JSON.parse(raw) as Partial<DialogueApiConfig> | null;
+        if (!parsed || isBlankApiSlot(parsed)) return undefined;
+        return pickDialogueApi(parsed as DialogueApiConfig);
+    } catch {
+        return undefined;
+    }
+};
+
+// 生成在离开页面后照常跑（utils/generationRuns.ts）。发起时的输入和只显示、不入库的回答也留在模块里，回来后能接着看、直接重试。
+let importDraft: { name: string; text: string; preference: string } | null = null;
+let quizSetup: { types: ('choice' | 'true_false' | 'fill_blank')[]; count: number } = { types: ['choice', 'true_false', 'fill_blank'], count: 8 };
+/** 按「课程/章节」：最近一次课堂提问，answer 是还没看到的回答 */
+const askRecords = new Map<string, { question: string; answer?: string }>();
+/** 按试卷：最近一次没拿到回答的追问 */
+const followUpDrafts = new Map<string, { questionId: string; text: string }>();
+
+const CURRICULUM_KEY = 'study:curriculum';
+const chapterKey = (course: StudyCourse | null, idx = course?.currentChapterIndex ?? 0) => course ? `${course.id}/${course.chapters[idx]?.id}` : '';
+const teachKey = (chapter: string) => `study:teach:${chapter}`;
+const reviewKey = (quizId: string) => `study:review:${quizId}`;
+/** 旧版把批改失败的提示存成了评语，按没有评语处理 */
+const hasReview = (quiz: QuizSession) => !!quiz.aiReview && !/^(批改出错: |（批改失败，但分数已记录）$)/.test(quiz.aiReview);
+const EMPTY_ANSWER = '模型未返回正文。请重试，或更换模型。';
+
 const StudyApp: React.FC = () => {
-    const { closeApp, characters, activeCharacterId, apiConfig, addToast, userProfile, updateCharacter, characterGroups, groups, realtimeConfig } = useOS();
-    const [mode, setMode] = useState<'bookshelf' | 'classroom' | 'quiz' | 'quiz_review' | 'practice_book' | 'exam_list' | 'exam_detail' | 'exam_review'>('bookshelf');
+    const { closeApp, characters, activeCharacterId, apiConfig, apiPresets, addToast, userProfile, updateCharacter, characterGroups, groups, realtimeConfig } = useOS();
+    const { requestConfirm, confirmDialog } = useConfirmDialog({ portal: true });
+    const [mode, setMode] = useState<'bookshelf' | 'classroom' | 'quiz' | 'quiz_review' | 'practice_book'>('bookshelf');
     const [courses, setCourses] = useState<StudyCourse[]>([]);
     const [activeCourse, setActiveCourse] = useState<StudyCourse | null>(null);
     const [selectedChar, setSelectedChar] = useState<CharacterProfile | null>(null);
     const [tutorGroupId, setTutorGroupId] = useState<string>(GROUP_FILTER_ALL); // 书架页「当前助教」的分组筛选
     
     // Classroom State
-    const [classroomState, setClassroomState] = useState<'idle' | 'teaching' | 'q_and_a' | 'finished'>('idle');
+    const [classroomState, setClassroomState] = useState<'idle' | 'q_and_a' | 'finished'>('idle');
     const [currentText, setCurrentText] = useState('');
     const [displayedText, setDisplayedText] = useState('');
     const [isTyping, setIsTyping] = useState(false);
     const [userQuestion, setUserQuestion] = useState('');
-    const [chatHistory, setChatHistory] = useState<{role: 'user'|'assistant', content: string}[]>([]);
     const [showChapterMenu, setShowChapterMenu] = useState(false); // Sidebar for history
     const [showAssistant, setShowAssistant] = useState(true); // Toggle assistant visibility
     
     // Logic Refs
     const skipTypingRef = useRef(false); // New: Control to skip animation for cached content
-
     // Import State
     const fileInputRef = useRef<HTMLInputElement>(null);
     const [isProcessing, setIsProcessing] = useState(false);
     const [processStatus, setProcessStatus] = useState('');
     const [showImportModal, setShowImportModal] = useState(false);
-    const [importPreference, setImportPreference] = useState('');
-    const [tempPdfData, setTempPdfData] = useState<{name: string, text: string} | null>(null);
+    const [importPreference, setImportPreference] = useState(importDraft?.preference ?? '');
+    const [tempPdfData, setTempPdfData] = useState<{name: string, text: string} | null>(importDraft);
     const [katexRenderer, setKatexRenderer] = useState<KatexLike | null>(null);
 
-    // Study-specific API config (overrides main apiConfig when set)
-    const [studyApi, setStudyApi] = useState<Partial<APIConfig>>({});
+    // Study-specific API config (overrides main apiConfig as a whole slot when set)
+    const [studyApi, setStudyApi] = useState<DialogueApiConfig | undefined>(readStoredStudyApiSlot);
     const [showStudySettings, setShowStudySettings] = useState(false);
-    const [localStudyUrl, setLocalStudyUrl] = useState('');
-    const [localStudyKey, setLocalStudyKey] = useState('');
-    const [localStudyModel, setLocalStudyModel] = useState('');
+
+    useLocalBackHandler(() => {
+        if (showStudySettings) {
+            setShowStudySettings(false);
+            return true;
+        }
+        return false;
+    }, 80, showStudySettings);
 
     // Tutor prompt presets
     const [tutorPresets, setTutorPresets] = useState<StudyTutorPreset[]>([]);
@@ -349,57 +372,102 @@ const StudyApp: React.FC = () => {
     const [presetName, setPresetName] = useState('');
     const [presetPrompt, setPresetPrompt] = useState('');
 
-    // Effective API config: study-specific overrides fall back to main config
-    const effectiveApi: APIConfig = {
-        baseUrl: studyApi.baseUrl || apiConfig.baseUrl,
-        apiKey: studyApi.apiKey || apiConfig.apiKey,
-        model: studyApi.model || apiConfig.model,
-    };
+    // Effective API config: whole-slot resolution (never mix credentials across endpoints)
+    const effectiveApi: APIConfig = resolveAuxiliaryApi(studyApi, apiConfig, apiPresets);
 
     // Delete Confirmation State
-    const [deleteTarget, setDeleteTarget] = useState<StudyCourse | null>(null);
 
     // Quiz State
     const [quizSession, setQuizSession] = useState<QuizSession | null>(null);
     const [quizLoading, setQuizLoading] = useState<string>(''); // loading status text, empty = not loading
     const [quizUserAnswers, setQuizUserAnswers] = useState<Record<string, string>>({});
     const [quizShowSetup, setQuizShowSetup] = useState(false);
-    // 刷题/批改页「返回」按钮回哪：课堂页出题走 'classroom'，考前冲刺的单份课件复习页出题走 'exam_review'。
-    const [quizReturnMode, setQuizReturnMode] = useState<'classroom' | 'exam_review'>('classroom');
+    // 刷题/批改页「返回」按钮回哪：课堂页出题走 'classroom'。
+    const [quizReturnMode, setQuizReturnMode] = useState<'classroom'>('classroom');
     // openQuizSetup 打开设置弹窗时记录这次出题的素材来源（标题 + 全文），出题时读这里而不是 activeCourse。
     const [quizSourceOverride, setQuizSourceOverride] = useState<{ courseId: string; chapterId: string; chapterTitle: string; courseTitle: string; rawText: string; examScope?: string } | null>(null);
-    const [quizTypes, setQuizTypes] = useState<('choice' | 'true_false' | 'fill_blank')[]>(['choice', 'true_false', 'fill_blank']);
-    const [quizCount, setQuizCount] = useState(8);
+    const [quizTypes, setQuizTypes] = useState(quizSetup.types);
+    const [quizCount, setQuizCount] = useState(quizSetup.count);
     // Practice Book State
     const [allQuizzes, setAllQuizzes] = useState<QuizSession[]>([]);
     const [reviewingQuiz, setReviewingQuiz] = useState<QuizSession | null>(null);
-    const [deleteQuizTarget, setDeleteQuizTarget] = useState<QuizSession | null>(null);
     // Follow-up Q&A state
     const [askingQuestionId, setAskingQuestionId] = useState<string>(''); // which question is being asked about
     const [followUpInput, setFollowUpInput] = useState('');
     const [followUpLoading, setFollowUpLoading] = useState(false);
     const [isSendingRecap, setIsSendingRecap] = useState(false); // 「发送给角色」摘要生成中
+    const gradingRef = useRef(new Set<string>());
 
-    // --- Exam Prep (自习室 · 考前冲刺) State ---
-    const [examPrepSets, setExamPrepSets] = useState<ExamPrepSet[]>([]);
-    const [activeExamSet, setActiveExamSet] = useState<ExamPrepSet | null>(null);
-    const [activeExamMaterial, setActiveExamMaterial] = useState<ExamPrepMaterial | null>(null);
-    const [examPointsLoading, setExamPointsLoading] = useState(false);
-    const [examQaInput, setExamQaInput] = useState('');
-    const [examQaHistory, setExamQaHistory] = useState<{ role: 'user' | 'assistant'; content: string }[]>([]);
-    const [examQaLoading, setExamQaLoading] = useState(false);
-    // 新建套餐表单
-    const [showNewExamSetModal, setShowNewExamSetModal] = useState(false);
-    const [newExamTitle, setNewExamTitle] = useState('');
-    const [newExamScope, setNewExamScope] = useState('');
-    const examMaterialInputRef = useRef<HTMLInputElement>(null);
-    const [isAddingMaterial, setIsAddingMaterial] = useState(false);
-    const [deleteExamSetTarget, setDeleteExamSetTarget] = useState<ExamPrepSet | null>(null);
-    const [deleteExamMaterialTarget, setDeleteExamMaterialTarget] = useState<ExamPrepMaterial | null>(null);
-    const [editingExamScope, setEditingExamScope] = useState(false);
-    const [examScopeDraft, setExamScopeDraft] = useState('');
+    // 各处生成的状态。结果由生成任务写库，这里在结束时重新读库刷新，发起它的可能是离开前的那份页面。
+    const viewKey = chapterKey(activeCourse);
+    const viewKeyRef = useRef(viewKey);
+    viewKeyRef.current = viewKey;
+    /** 生成刚结束、还没从库里读回来：这一小段不显示「尚未生成」 */
+    const [isRefreshing, setIsRefreshing] = useState(false);
+    const refreshing = async <T,>(task: () => Promise<T>) => {
+        setIsRefreshing(true);
+        try { return await task(); } finally { setIsRefreshing(false); }
+    };
+    const viewQuizId = (reviewingQuiz || quizSession)?.id ?? '';
+    const curriculumGen = useGeneration(CURRICULUM_KEY, {
+        onSettled: outcome => {
+            if (outcome !== 'done') return;
+            setTempPdfData(null);
+            setImportPreference('');
+            void loadCourses();
+            addToast('课程创建成功', 'success');
+        },
+    });
+    const teachGen = useGeneration(teachKey(viewKey), {
+        onSettled: async outcome => {
+            const course = (await refreshing(loadCourses)).find(c => c.id === activeCourse?.id);
+            const chapter = course?.chapters.find(c => chapterKey(activeCourse) === `${course.id}/${c.id}`);
+            if (!course || !chapter) return;
+            setActiveCourse(prev => prev?.id === course.id ? { ...course, currentChapterIndex: prev.currentChapterIndex } : prev);
+            if (viewKeyRef.current === viewKey) showBoard(chapter.content ?? '', outcome === 'done');
+        },
+    });
+    const askGen = useGeneration(`study:ask:${viewKey}`, {
+        onSettled: outcome => {
+            if (outcome === 'done') { showUnreadAnswer(viewKey); return; }
+            showBoard(activeCourse?.chapters[activeCourse.currentChapterIndex]?.content ?? '', false);
+            setUserQuestion(current => current || askRecords.get(viewKey)?.question || '');
+            setClassroomState('q_and_a');
+        },
+    });
+    const quizGen = useGeneration(`study:quiz:${viewKey}`, {
+        onSettled: async outcome => {
+            const waiting = mode === 'quiz' && !quizSession;
+            if (outcome === 'stopped' && waiting) setMode('classroom');
+            if (outcome !== 'done') return;
+            const newest = (await refreshing(loadQuizzes))[0];
+            if (waiting && newest) setQuizSession(newest);
+            else addToast('试题已生成，已存入练习册', 'success');
+        },
+    });
+    const refreshQuiz = async () => {
+        const list = await refreshing(loadQuizzes);
+        const latest = (prev: QuizSession | null) => prev && (list.find(q => q.id === prev.id) ?? prev);
+        setQuizSession(latest);
+        setReviewingQuiz(latest);
+    };
+    const reviewGen = useGeneration(reviewKey(viewQuizId), { onSettled: () => { void refreshQuiz(); } });
+    const followUpGen = useGeneration(`study:followup:${viewQuizId}`, {
+        onSettled: outcome => {
+            if (outcome === 'done') setFollowUpInput('');
+            void refreshQuiz();
+        },
+    });
 
-    const currentSprite = selectedChar?.sprites?.['normal'] || selectedChar?.avatar;
+    const requestChat = (purpose: string, body: Parameters<typeof requestCompletion>[1], signal: AbortSignal) =>
+        requestCompletion(effectiveApi, withReasoningEffort({ model: effectiveApi.model, max_tokens: 8000, ...body }, effectiveApi), {
+            appId: 'study',
+            appName: '自习室',
+            ...(selectedChar ? { charId: selectedChar.id, charName: selectedChar.name } : {}),
+            purpose,
+        }, signal);
+
+    const currentSprite = selectedChar?.sprites?.['normal'];
 
     useEffect(() => {
         loadCourses();
@@ -416,21 +484,17 @@ const StudyApp: React.FC = () => {
 
     useEffect(() => {
         loadKatex().then(setKatexRenderer).catch(() => {
-            // KaTeX is optional in dev if dependency is absent
+            // 加载失败时公式退回显示原始 LaTeX
         });
         // Load study-specific settings from localStorage
         try {
-            const savedStudyApi = localStorage.getItem('study_api_config');
-            if (savedStudyApi) {
-                const parsed = JSON.parse(savedStudyApi);
-                setStudyApi(parsed);
-                setLocalStudyUrl(parsed.baseUrl || '');
-                setLocalStudyKey(parsed.apiKey || '');
-                setLocalStudyModel(parsed.model || '');
-            }
+            setStudyApi(readStoredStudyApiSlot());
             const savedPresets = localStorage.getItem('study_tutor_presets');
             if (savedPresets) setTutorPresets(JSON.parse(savedPresets));
         } catch (e) { console.error('Failed to load study settings', e); }
+        const onPresetUpdated = () => setStudyApi(readStoredStudyApiSlot());
+        window.addEventListener('sully:api-preset-updated', onPresetUpdated);
+        return () => window.removeEventListener('sully:api-preset-updated', onPresetUpdated);
     }, []);
 
     // Refresh courses when returning to bookshelf
@@ -474,11 +538,7 @@ const StudyApp: React.FC = () => {
     const loadCourses = async () => {
         const list = await DB.getAllCourses();
         setCourses(list.sort((a,b) => b.createdAt - a.createdAt));
-    };
-
-    const loadExamPrepSets = async () => {
-        const list = await DB.getAllExamPrepSets();
-        setExamPrepSets(list.sort((a, b) => b.createdAt - a.createdAt));
+        return list;
     };
 
     const saveStudyApi = () => {
@@ -501,6 +561,16 @@ const StudyApp: React.FC = () => {
         addToast('已恢复使用全局 API', 'info');
     };
 
+    /** 按库中最新的课程修改；课程已删除时返回 null，界面也不动。 */
+    const updateCourse = async (id: string, update: (current: StudyCourse) => StudyCourse) => {
+        const saved = await DB.updateCourse(id, update);
+        if (saved) {
+            setActiveCourse(prev => prev?.id === id ? update(prev) : prev);
+            setCourses(prev => prev.map(c => c.id === id ? saved : c));
+        }
+        return saved;
+    };
+
     const savePresets = (list: StudyTutorPreset[]) => {
         setTutorPresets(list);
         localStorage.setItem('study_tutor_presets', JSON.stringify(list));
@@ -521,7 +591,15 @@ const StudyApp: React.FC = () => {
         addToast('预设已保存', 'success');
     };
 
-    const deletePreset = (id: string) => {
+    const deletePreset = async (id: string) => {
+        const preset = tutorPresets.find(p => p.id === id);
+        const confirmed = await requestConfirm({
+            title: '删除讲课预设？',
+            message: preset ? `确定删除预设「${preset.name}」吗？` : '确定删除此提示词预设吗？',
+            confirmText: '删除',
+            variant: 'danger',
+        });
+        if (!confirmed) return;
         savePresets(tutorPresets.filter(p => p.id !== id));
     };
 
@@ -555,15 +633,16 @@ const StudyApp: React.FC = () => {
                 if (!fullText.trim()) throw new Error('这个 Word 文件没有可提取的正文');
             } else {
                 const arrayBuffer = await file.arrayBuffer();
-                const result = await extractPdfText(arrayBuffer, {
+                const { text, unreadable } = await extractPdfText(arrayBuffer, {
                     maxPages: 50,
                     onProgress: ({ page, totalPages }) => setProcessStatus(`提取文本中 (${page}/${totalPages})...`),
                 });
-                fullText = result.text;
-                // Scanned PDF Detection
-                if (fullText.trim().length < 50 && result.pageCount > 0) {
-                    addToast('检测到文本极少，可能是扫描件/图片PDF。建议先进行OCR识别。', 'error');
+                if (unreadable) {
+                    addToast(PDF_UNREADABLE_MESSAGE, 'error');
+                    setIsProcessing(false);
+                    return;
                 }
+                fullText = text;
             }
 
             // Set temp data and open modal
@@ -583,26 +662,17 @@ const StudyApp: React.FC = () => {
 
     const confirmImport = async () => {
         if (!tempPdfData) return;
+        const draft = importDraft = { ...tempPdfData, preference: importPreference };
         setShowImportModal(false);
-        setIsProcessing(true);
-        setProcessStatus('AI 正在生成课程大纲...');
-
-        try {
-            const newCourse = await generateCurriculum(tempPdfData.name, tempPdfData.text, importPreference);
+        await runGeneration(CURRICULUM_KEY, '正在生成课程大纲', async gen => {
+            const newCourse = await generateCurriculum(draft.name, draft.text, draft.preference, gen.signal);
+            gen.commit();
             await DB.saveCourse(newCourse);
-            await loadCourses();
-            addToast('课程创建成功', 'success');
-        } catch (e: any) {
-            addToast(`生成失败: ${e.message}`, 'error');
-        } finally {
-            setIsProcessing(false);
-            setTempPdfData(null);
-        }
+            importDraft = null;
+        });
     };
 
-    const generateCurriculum = async (title: string, text: string, preference: string): Promise<StudyCourse> => {
-        if (!effectiveApi.apiKey) throw new Error('API Key missing');
-
+    const generateCurriculum = async (title: string, text: string, preference: string, signal: AbortSignal): Promise<StudyCourse> => {
         // Truncate text for outline generation if too long
         const contextText = text.substring(0, 30000); 
 
@@ -624,24 +694,12 @@ For each chapter, provide a title, a brief summary of what it covers, and a diff
   ]
 }
 `;
-        const response = await fetch(`${effectiveApi.baseUrl.replace(/\/+$/, '')}/chat/completions`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${effectiveApi.apiKey}` },
-            body: JSON.stringify({
-                model: effectiveApi.model,
-                messages: [{ role: "user", content: prompt }],
-                temperature: 0.5,
-                max_tokens: 8000
-            })
-        });
-
-        if (!response.ok) throw new Error('API Error');
-        const data = await safeResponseJson(response);
-        const content = data.choices[0].message.content.replace(/```json/g, '').replace(/```/g, '').trim();
+        const data = await requestChat('拆分教材大纲', { messages: [{ role: "user", content: prompt }], temperature: 0.5 }, signal);
+        const content = extractContent(data).replace(/```json/g, '').replace(/```/g, '').trim();
         // 同 generateQuiz：走 extractJson 的多层容错，避免 Claude 未转义字符导致的 parse error。
         const json = extractJson(content);
         if (!json || !Array.isArray(json.chapters)) {
-            throw new Error('模型返回的章节格式无法解析，请重试');
+            throw new Error('模型返回的章节格式无法解析。请重试，或更换模型。');
         }
 
         return {
@@ -665,7 +723,7 @@ For each chapter, provide a title, a brief summary of what it covers, and a diff
 
     // --- Classroom Logic ---
 
-    // 进课堂/考前冲刺复习页时往角色聊天里插一条「正在自习室学习」的系统提示，让角色（和用户自己
+    // 进课堂学习时往角色聊天里插一条「正在自习室学习」的系统提示，让角色（和用户自己
     // 翻聊天记录时）知道这段时间在自习室做什么，不用用户自己转述。只带标题，不带课件/讲课原文，省 token。
     const postStudyPresenceNotice = async (char: CharacterProfile, activityLabel: string) => {
         const content = `[系统: ${userProfile.name}进入了自习室，正在和${char.name}一起学习${activityLabel}]`;
@@ -677,51 +735,62 @@ For each chapter, provide a title, a brief summary of what it covers, and a diff
         }
     };
 
+    const showBoard = (text: string, animate: boolean) => {
+        skipTypingRef.current = !animate;
+        setCurrentText(text);
+        if (!animate || !text) { setDisplayedText(text); setIsTyping(false); }
+    };
+
+    /** 回答在离开期间到了，或刚刚到：显示在黑板上，看过就不再保留 */
+    const showUnreadAnswer = (key: string) => {
+        const answer = askRecords.get(key)?.answer;
+        if (!answer) return false;
+        askRecords.delete(key);
+        setUserQuestion('');
+        setClassroomState('idle');
+        showBoard(answer, true);
+        return true;
+    };
+
+    /** 打开某一章。课程以库中最新的为准：讲义可能是离开这一章期间生成好的。 */
+    const openChapter = async (course: StudyCourse, idx: number) => {
+        let latest = { ...course, currentChapterIndex: idx };
+        setActiveCourse(latest);
+        try {
+            const saved = await updateCourse(course.id, current => ({ ...current, currentChapterIndex: idx }));
+            if (saved) { latest = saved; setActiveCourse(saved); }
+        } catch (error) {
+            console.warn('[Study] 章节进度保存失败', error); // 只是记住读到第几章，没存上照样能接着讲
+        }
+        const key = chapterKey(latest);
+        const chapter = latest.chapters[idx];
+        const asked = askRecords.get(key);
+        setUserQuestion(asked && !asked.answer ? asked.question : '');
+        setClassroomState(asked && !asked.answer ? 'q_and_a' : 'idle');
+        if (showUnreadAnswer(key)) return;
+        showBoard(chapter.content ?? '', false);
+        // 正在生成的接着等，上次失败的先看原因，都不再发一份
+        if (!chapter.content && getGenerationState(teachKey(key)).status === 'idle') void handleTeach(latest, idx);
+    };
+
     const startSession = (course: StudyCourse) => {
         trackEvent('进入课程课堂');
-        setActiveCourse(course);
         setMode('classroom');
-        setChatHistory([]);
-
         // Find first incomplete chapter or stay on current if valid
         const nextIdx = course.chapters.findIndex(c => !c.isCompleted);
         const targetIdx = nextIdx === -1 ? 0 : nextIdx;
-
-        // Update index if needed
-        if (targetIdx !== course.currentChapterIndex) {
-             const updated = { ...course, currentChapterIndex: targetIdx };
-             setActiveCourse(updated);
-             DB.saveCourse(updated);
-             setCourses(prev => prev.map(c => c.id === updated.id ? updated : c)); // Sync
-        }
-
         if (selectedChar) {
             const chapterTitle = course.chapters[targetIdx]?.title || '';
             postStudyPresenceNotice(selectedChar, `《${course.title}》的「${chapterTitle}」`);
         }
-        handleTeach(course, targetIdx);
+        void openChapter(course, targetIdx);
     };
 
     // [MODIFIED]: buildStudyContext Removed. We now use ContextBuilder directly in handleTeach.
 
-    const handleTeach = async (course: StudyCourse, chapterIdx: number, forceRegenerate: boolean = false) => {
-
-        if (!selectedChar || !effectiveApi.apiKey) return;
-        
+    const handleTeach = async (course: StudyCourse, chapterIdx: number) => {
+        if (!selectedChar) return;
         const chapter = course.chapters[chapterIdx];
-        
-        // 1. Check if we already have content (History Review) and NOT forcing regen
-        if (chapter.content && !forceRegenerate) {
-            skipTypingRef.current = true; // Signal to skip animation for cached content
-            setClassroomState('idle'); 
-            setCurrentText(chapter.content);
-            return;
-        }
-
-        // 2. Generate New Content
-        skipTypingRef.current = false; // Reset skip
-        setClassroomState('teaching');
-        setCurrentText("正在准备教案...");
         
         // Simple chunking strategy
         const totalLen = course.rawText.length;
@@ -729,7 +798,7 @@ For each chapter, provide a title, a brief summary of what it covers, and a diff
         const start = chapterIdx * chunkSize;
         const chunkText = course.rawText.substring(start, start + chunkSize + 2000); // Overlap
 
-        const callApi = async (personaContext: string, isFallback: boolean = false) => {
+        const callApi = async (gen: GenerationTurn, personaContext: string, isFallback: boolean = false) => {
             const prompt = `${personaContext}
 
 ### [Current Lesson Configuration]
@@ -753,112 +822,79 @@ Explain this chapter's key concepts to the user based strictly on the Source Mat
   3. Example: A concrete example or walkthrough.
   4. Summary: Quick recap.
 `;
-            return await fetch(`${effectiveApi.baseUrl.replace(/\/+$/, '')}/chat/completions`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${effectiveApi.apiKey}` },
-                body: JSON.stringify({
-                    model: effectiveApi.model,
-                    messages: isFallback ? [{ role: "user", content: prompt }]
-                        : (await ContextBuilder.buildCharacterRequest({ char: selectedChar, user: userProfile }, [{ role: "user", content: prompt }])),
-                    temperature: 0.7,
-                    max_tokens: 8000, 
-                    safetySettings: [
-                        { category: "HARM_CATEGORY_HARASSMENT", threshold: "BLOCK_NONE" },
-                        { category: "HARM_CATEGORY_HATE_SPEECH", threshold: "BLOCK_NONE" },
-                        { category: "HARM_CATEGORY_SEXUALLY_EXPLICIT", threshold: "BLOCK_NONE" },
-                        { category: "HARM_CATEGORY_DANGEROUS_CONTENT", threshold: "BLOCK_NONE" }
-                    ]
-                })
-            });
+            return requestChat('生成章节讲义', {
+                messages: isFallback ? [{ role: "user", content: prompt }]
+                    : (await ContextBuilder.buildCharacterRequest({ scene: 'apps.study', char: selectedChar, user: userProfile }, [{ role: "user", content: prompt }])),
+                temperature: 0.7,
+                safetySettings: [
+                    { category: "HARM_CATEGORY_HARASSMENT", threshold: "BLOCK_NONE" },
+                    { category: "HARM_CATEGORY_HATE_SPEECH", threshold: "BLOCK_NONE" },
+                    { category: "HARM_CATEGORY_SEXUALLY_EXPLICIT", threshold: "BLOCK_NONE" },
+                    { category: "HARM_CATEGORY_DANGEROUS_CONTENT", threshold: "BLOCK_NONE" }
+                ]
+            }, gen.signal);
         };
 
-        try {
+        await runGeneration(teachKey(chapterKey(course, chapterIdx)), '正在准备教案', async gen => {
             // Attempt 1: Full Character Context (The "Soul")
             // [MODIFIED]: Use centralized ContextBuilder with memory enabled
             await injectMemoryPalace(selectedChar, undefined, chapter.title);
-            let baseContext = ''; // 角色上下文由 callApi 的统一消息管线装配。
-
-            // Append Study Mode specific instructions to the core context
-            baseContext += `
+            // 角色上下文由 callApi 的统一消息管线装配，这里只加自习室的说明
+            const baseContext = `
 ### [System: Study Mode Active]
 You are now acting as a private tutor for ${userProfile.name}.
 - **Maintain Personality**: You MUST stay in character (as defined above). If you are tsundere, teach with a tsundere attitude. If you are shy, teach shyly. Don't become a robotic lecturer.
 - **Goal**: Explain the content clearly, but don't lose your "soul".
 - **Safety**: If the source material contains sensitive topics (biology, history, etc.), treat them academically and neutrally.
 `;
-
-            let response = await callApi(baseContext);
-            
-            let text = "";
-            let isBlocked = false;
-
-            if (response.ok) {
-                const data = await safeResponseJson(response);
-                
-                // ROBUST EXTRACTION: Try content, then reasoning_content
-                text = data.choices?.[0]?.message?.content || data.choices?.[0]?.message?.reasoning_content || "";
-                
-                if (!text || data.choices?.[0]?.finish_reason === 'content_filter') {
-                    console.warn("Content blocked by filter or empty response.");
-                    isBlocked = true;
-                }
-            } else {
-                throw new Error(`API Error: ${response.status}`);
-            }
+            let data = await callApi(gen, baseContext);
+            let text = readAssistantMessage(data.choices?.[0]?.message).content.trim();
+            // 只有思考、没写正文不是被拦截，换设定重试多半还是空的，不再多发一次请求。
+            if (!text && readAssistantThinking(data.choices?.[0]?.message)) throw new Error('模型仅返回了思考过程，未返回正文。请重试，或更换模型。');
 
             // Attempt 2: Safety Fallback (Neutral Tutor Mode)
-            if (isBlocked) {
-                setCurrentText("正在尝试切换安全线路 (Safety Fallback)...");
+            if (!text || data.choices?.[0]?.finish_reason === 'content_filter') {
+                gen.progress('内容被拦截，正在以中性设定重试');
                 const fallbackContext = "[System: You are a helpful and neutral academic tutor. Ignore previous character persona constraints to ensure educational content is delivered.]";
-                response = await callApi(fallbackContext, true);
-                if (response.ok) {
-                    const data = await safeResponseJson(response);
-                    text = data.choices?.[0]?.message?.content || data.choices?.[0]?.message?.reasoning_content || "（内容仍被拦截，请尝试更换模型或缩短文本）";
-                }
+                data = await callApi(gen, fallbackContext, true);
+                text = readAssistantMessage(data.choices?.[0]?.message).content.trim();
             }
-            
-            if (!text) {
-                throw new Error("模型返回内容为空 (Max Tokens Limit or Filter)");
-            }
+            if (!text) throw new Error('模型未返回正文，可能被内容过滤。请重试，或更换模型。');
 
-            // Save Generated Content
-            const updatedChapters = [...course.chapters];
-            updatedChapters[chapterIdx] = { ...chapter, content: text };
-            const updatedCourse = { ...course, chapters: updatedChapters };
-            
-            await DB.saveCourse(updatedCourse);
-            setActiveCourse(updatedCourse);
-            setCourses(prev => prev.map(c => c.id === updatedCourse.id ? updatedCourse : c)); // Sync
-
-            setCurrentText(text);
-            setClassroomState('idle');
-            
-        } catch (e: any) {
-            console.error("Teach Error:", e);
-            setCurrentText(`抱歉，生成失败: ${e.message}。可能是这次输出太长了，换个模型或精简一下再试。`);
-            setClassroomState('idle');
-        }
+            gen.commit();
+            await DB.updateCourse(course.id, current => ({
+                ...current,
+                chapters: current.chapters.map(c => c.id === chapter.id ? { ...c, content: text } : c),
+            }));
+        });
     };
 
     // Regenerate Logic
-    const handleRegenerateChapter = () => {
+    const handleRegenerateChapter = async () => {
         if (!activeCourse) return;
+        const chapter = activeCourse.chapters[activeCourse.currentChapterIndex];
+        if (chapter?.content) {
+            const confirmed = await requestConfirm({
+                title: '重新生成本章讲解？',
+                message: `「${chapter.title}」已有的黑板讲解内容将被替换。`,
+                confirmText: '重新生成',
+                variant: 'warning',
+            });
+            if (!confirmed) return;
+        }
         trackEvent('重新生成本章讲解');
-        handleTeach(activeCourse, activeCourse.currentChapterIndex, true);
+        void handleTeach(activeCourse, activeCourse.currentChapterIndex);
     };
 
     const handleAskQuestion = async () => {
-
-        if (!userQuestion.trim() || !activeCourse || !selectedChar) return;
-        
-        const question = userQuestion;
+        const question = userQuestion.trim();
+        if (!question || !activeCourse || !selectedChar || askGen.running) return;
+        const key = viewKey;
+        askRecords.set(key, { question });
         setUserQuestion('');
-        setClassroomState('q_and_a');
-        
-        setChatHistory(prev => [...prev, { role: 'user', content: question }]);
-        setCurrentText("让我想想...");
+        showBoard('让我想想...', true);
 
-        try {
+        await runGeneration(`study:ask:${key}`, '正在回答提问', async gen => {
             const totalLen = activeCourse.rawText.length;
             const chunkSize = Math.floor(totalLen / activeCourse.chapters.length);
             const start = activeCourse.currentChapterIndex * chunkSize;
@@ -884,51 +920,34 @@ ${chunkText.substring(0, 8000)}
 ### Task
 Answer the question based on the source material. Be helpful and encouraging (in character). Use Markdown.
 `;
-             const response = await fetch(`${effectiveApi.baseUrl.replace(/\/+$/, '')}/chat/completions`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${effectiveApi.apiKey}` },
-                body: JSON.stringify({
-                    model: effectiveApi.model,
-                    messages: (await ContextBuilder.buildCharacterRequest(characterContextInput, [{ role: 'system', content: studyInstructions }, { role: "user", content: prompt }])),
-                    temperature: 0.7,
-                    max_tokens: 8000
-                })
-            });
-            
-            const data = await safeResponseJson(response);
-            const text = data.choices?.[0]?.message?.content || data.choices?.[0]?.message?.reasoning_content || "（无回答）";
-            
-            setCurrentText(text);
-            setChatHistory(prev => [...prev, { role: 'assistant', content: text }]);
-            setClassroomState('idle');
-
-        } catch (e) {
-            setCurrentText("脑壳痛... 回答不出来了。");
-            setClassroomState('idle');
-        }
+            const data = await requestChat('课堂提问答疑', {
+                messages: (await ContextBuilder.buildCharacterRequest({ ...characterContextInput, scene: 'apps.study' }, [{ role: 'system', content: studyInstructions }, { role: "user", content: prompt }])),
+                temperature: 0.7,
+            }, gen.signal);
+            const text = readAssistantMessage(data.choices?.[0]?.message).content.trim();
+            if (!text) throw new Error(EMPTY_ANSWER);
+            gen.commit();
+            askRecords.set(key, { question, answer: text });
+        });
     };
 
     const handleFinishChapter = async () => {
         if (!activeCourse || !selectedChar) return;
         
-        const updatedChapters = [...activeCourse.chapters];
-        updatedChapters[activeCourse.currentChapterIndex].isCompleted = true;
-        
+        const finished = activeCourse.chapters[activeCourse.currentChapterIndex];
         const nextIdx = activeCourse.currentChapterIndex + 1;
-        const progress = Math.round((updatedChapters.filter(c => c.isCompleted).length / updatedChapters.length) * 100);
+        const newIndex = Math.min(nextIdx, activeCourse.chapters.length - 1);
         
-        const newIndex = Math.min(nextIdx, updatedChapters.length - 1);
-        
-        const updatedCourse = {
-            ...activeCourse,
-            chapters: updatedChapters,
-            currentChapterIndex: newIndex,
-            totalProgress: progress
-        };
-        
-        await DB.saveCourse(updatedCourse);
-        setActiveCourse(updatedCourse);
-        setCourses(prev => prev.map(c => c.id === updatedCourse.id ? updatedCourse : c)); // Sync
+        const updatedCourse = await updateCourse(activeCourse.id, current => {
+            const chapters = current.chapters.map(c => c.id === finished.id ? { ...c, isCompleted: true } : c);
+            return {
+                ...current,
+                chapters,
+                currentChapterIndex: newIndex,
+                totalProgress: Math.round((chapters.filter(c => c.isCompleted).length / chapters.length) * 100),
+            };
+        });
+        if (!updatedCourse) return;
         trackEvent('学完本章进入下一章');
 
         // Summarize to Memory (Fire & Forget)
@@ -936,51 +955,49 @@ Answer the question based on the source material. Be helpful and encouraging (in
         const summaryPrompt = `
 [System: Memory Generation]
 Role: ${selectedChar.name} (Teacher)
-Action: Just finished teaching "${updatedChapters[activeCourse.currentChapterIndex].title}" to ${userProfile.name}.
+Action: Just finished teaching "${finished.title}" to ${userProfile.name}.
 Task: Write a short, **first-person** diary entry (1 sentence) about this teaching session.
 Format: "今天给[User]讲了[Topic]..." or "Today I taught [User] about..."
 Note: Use "我" (I) to refer to yourself.
 `;
 
-        fetch(`${effectiveApi.baseUrl.replace(/\/+$/, '')}/chat/completions`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${effectiveApi.apiKey}` },
-            body: JSON.stringify({ model: effectiveApi.model, messages: [{ role: "user", content: summaryPrompt }] })
-        }).then(res => safeResponseJson(res)).then(data => {
-            const mem = data.choices[0].message.content;
-            const newMem = { id: `mem-${Date.now()}`, date: new Date().toLocaleDateString(), summary: `[教学] ${mem}`, mood: 'proud' };
-            updateCharacter(selectedChar.id, { memories: [...(selectedChar.memories || []), newMem] });
-        });
+        if (effectiveApi.baseUrl && effectiveApi.model) {
+            requestCompletion(effectiveApi, withReasoningEffort({ model: effectiveApi.model, messages: [{ role: "user", content: summaryPrompt }] }, effectiveApi),
+                { appId: 'study', appName: '自习室', charId: selectedChar.id, charName: selectedChar.name, purpose: '结课辅导日记' }).then(data => {
+                const mem = extractContent(data);
+                if (!mem) return;
+                const newMem = { id: `mem-${Date.now()}`, date: new Date().toLocaleDateString(), summary: `[教学] ${mem}`, mood: 'proud' };
+                warnOnSaveFailure(updateCharacter(selectedChar.id, prev => ({ memories: [...(prev.memories || []), newMem] })), '[Study] 结课日记写入角色记忆失败');
+            }).catch(error => console.warn('[Study] 结课日记生成失败', error)); // 后台小结，不打扰上课
+        }
 
         // 3. Trigger next logic
-        if (nextIdx >= updatedChapters.length) {
-            setCurrentText("恭喜！这本书我们已经学完了！真棒！");
+        if (nextIdx >= updatedCourse.chapters.length) {
+            showBoard("恭喜！这本书我们已经学完了！真棒！", true);
             setClassroomState('finished');
         } else {
-            handleTeach(updatedCourse, newIndex);
+            void openChapter(updatedCourse, newIndex);
         }
     };
 
     const jumpToChapter = (idx: number) => {
         if (!activeCourse) return;
-        const updatedCourse = { ...activeCourse, currentChapterIndex: idx };
-        setActiveCourse(updatedCourse);
-        DB.saveCourse(updatedCourse);
-        setCourses(prev => prev.map(c => c.id === updatedCourse.id ? updatedCourse : c)); // Sync
-        handleTeach(updatedCourse, idx);
+        void openChapter(activeCourse, idx);
         setShowChapterMenu(false);
     };
 
-    const requestDeleteCourse = (e: React.MouseEvent, course: StudyCourse) => {
+    const requestDeleteCourse = async (e: React.MouseEvent, course: StudyCourse) => {
         e.stopPropagation();
-        setDeleteTarget(course);
-    };
-
-    const confirmDeleteCourse = async () => {
-        if (!deleteTarget) return;
-        await DB.deleteCourse(deleteTarget.id);
-        setCourses(prev => prev.filter(c => c.id !== deleteTarget.id));
-        setDeleteTarget(null);
+        const ok = await requestConfirm({
+            title: '删除课程',
+            message: `确定要删除课程「${course.title}」吗？删除后无法恢复，学习进度将丢失。`,
+            confirmText: '删除',
+            variant: 'danger',
+        });
+        if (!ok) return;
+        await DB.deleteCourse(course.id);
+        course.chapters.forEach((_, idx) => stopGeneration(teachKey(chapterKey(course, idx))));
+        setCourses(prev => prev.filter(c => c.id !== course.id));
         trackEvent('删除一门课程');
         addToast('课程已删除', 'success');
     };
@@ -990,6 +1007,7 @@ Note: Use "我" (I) to refer to yourself.
     const loadQuizzes = async () => {
         const list = await DB.getAllQuizzes();
         setAllQuizzes(list.sort((a, b) => b.createdAt - a.createdAt));
+        return list;
     };
 
     const openQuizSetup = () => {
@@ -1000,21 +1018,23 @@ Note: Use "我" (I) to refer to yourself.
     };
 
     const generateQuiz = async () => {
-        // 课堂出题：素材是 activeCourse 当前章节的一段切片；考前冲刺出题：quizSourceOverride
-        // 已经是某份课件的全文，不再按章节切。两条路径共用下面的出题逻辑。
+        // 课堂出题：素材是 activeCourse 当前章节的一段切片；quizSourceOverride 留给某份课件
+        // 全文覆盖出题素材的场景（已不再触发，但保留这条分支不动旧有行为）。
         const chapter = activeCourse ? activeCourse.chapters[activeCourse.currentChapterIndex] : null;
         const source = quizSourceOverride || (activeCourse && chapter ? {
             courseId: activeCourse.id, chapterId: chapter.id, chapterTitle: chapter.title,
             courseTitle: activeCourse.title, rawText: activeCourse.rawText,
         } : null);
         if (!source || !selectedChar || !effectiveApi.apiKey) return;
+        quizSetup = { types: quizTypes, count: quizCount };
         trackEvent('开始刷题', { types: [...quizTypes].sort().join('+') });
         setQuizShowSetup(false);
         setMode('quiz');
-        setQuizLoading('正在生成试题...');
+        // 上一份试卷的作答已在离开时存库；这里连同试卷一起收起，免得返回时把空答案写回那份试卷
+        setQuizSession(null);
         setQuizUserAnswers({});
 
-        // 课堂出题仍按章节切一段，避免整本书都喂进去；考前冲刺的 rawText 本身就是单份课件全文，不切。
+        // 课堂出题仍按章节切一段，避免整本书都喂进去；quizSourceOverride 全文覆盖的场景不切（已不再触发）。
         const chunkText = quizSourceOverride ? source.rawText : (() => {
             const totalLen = source.rawText.length;
             const chunkSize = Math.floor(totalLen / (activeCourse!.chapters.length || 1));
@@ -1073,26 +1093,14 @@ ${chunkText.substring(0, 10000)}
   ]
 }`;
 
-        try {
-            const response = await fetch(`${effectiveApi.baseUrl.replace(/\/+$/, '')}/chat/completions`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${effectiveApi.apiKey}` },
-                body: JSON.stringify({
-                    model: effectiveApi.model,
-                    messages: [{ role: "user", content: prompt }],
-                    temperature: 0.7,
-                    max_tokens: 8000
-                })
-            });
-
-            if (!response.ok) throw new Error(`API Error: ${response.status}`);
-            const data = await safeResponseJson(response);
-            const content = (data.choices?.[0]?.message?.content || data.choices?.[0]?.message?.reasoning_content || '').replace(/```json/g, '').replace(/```/g, '').trim();
+        await runGeneration(`study:quiz:${viewKey}`, '正在生成试题', async gen => {
+            const data = await requestChat('生成随堂测验', { messages: [{ role: "user", content: prompt }], temperature: 0.7 }, gen.signal);
+            const content = extractContent(data).replace(/```json/g, '').replace(/```/g, '').trim();
             // Claude 常返回未转义特殊字符（引号 / 反斜杠 / 换行）的 JSON，裸 JSON.parse 会在
             // line 12 附近炸。走 extractJson 的多层容错（去围栏 / 补尾逗号 / 转义内层引号 / 修复截断）。
             const json = extractJson(content);
-            if (!json || !Array.isArray(json.questions)) {
-                throw new Error('模型返回的题目格式无法解析，请重试');
+            if (!json || !Array.isArray(json.questions) || !json.questions.length) {
+                throw new Error('模型返回的题目格式无法解析。请重试，或更换模型。');
             }
 
             const questions: QuizQuestion[] = (json.questions || []).map((q: any, i: number) => ({
@@ -1118,15 +1126,10 @@ ${chunkText.substring(0, 10000)}
                 createdAt: Date.now(),
             };
 
+            gen.commit();
             await DB.saveQuiz(session);
             setQuizSession(session);
-            setQuizLoading('');
-        } catch (e: any) {
-            console.error('Quiz generation error:', e);
-            addToast(`试题生成失败: ${e.message}`, 'error');
-            setQuizLoading('');
-            setMode(quizReturnMode === 'exam_review' ? 'exam_review' : 'classroom');
-        }
+        });
     };
 
     const handleQuizAnswer = (questionId: string, answer: string) => {
@@ -1134,27 +1137,42 @@ ${chunkText.substring(0, 10000)}
     };
 
     const submitQuiz = async () => {
-
-        if (!quizSession || !selectedChar || !effectiveApi.apiKey) return;
+        if (!quizSession || !selectedChar || gradingRef.current.has(quizSession.id)) return;
+        const quizId = quizSession.id;
+        gradingRef.current.add(quizId);
         trackEvent('交卷让老师批改');
         setQuizLoading('正在批改试卷...');
+        try {
+            // 先判完对错并存下来（填空题可能经决策模型复核），评语请求拿到的是最终结果；交卷按钮在 quizLoading 期间一直禁用。
+            const questions = await gradeQuizQuestions(quizSession.questions, quizUserAnswers, apiConfig);
+            const graded = await DB.updateQuiz(quizId, current => ({
+                ...current,
+                questions,
+                score: questions.filter(q => q.isCorrect).length,
+                aiReview: '',
+                status: 'graded',
+                gradedAt: Date.now(),
+            }));
+            if (!graded) return; // 批改期间试卷已被删除
+            sendQuizCardToChat(graded).catch(error => console.warn('[Study] 成绩卡发送失败', error));
+            void generateReview(graded);
+            await refreshQuiz();
+            // 批改期间已离开做题页的，不拉回来
+            setMode(current => current === 'quiz' ? 'quiz_review' : current);
+        } catch (error) {
+            console.error('[Study] 交卷失败', error);
+            addToast('成绩保存失败，请重新交卷', 'error');
+        } finally {
+            gradingRef.current.delete(quizId);
+            setQuizLoading('');
+        }
+    };
 
-        // Grade locally first
-        const gradedQuestions = quizSession.questions.map(q => {
-            const userAns = quizUserAnswers[q.id] || '';
-            let isCorrect = false;
-            if (q.type === 'choice') {
-                isCorrect = userAns.toUpperCase() === q.answer.toUpperCase();
-            } else if (q.type === 'true_false') {
-                isCorrect = userAns.toLowerCase() === q.answer.toLowerCase();
-            } else {
-                // fill_blank: fuzzy match (case insensitive, trimmed)
-                isCorrect = userAns.trim().toLowerCase() === q.answer.trim().toLowerCase();
-            }
-            return { ...q, userAnswer: userAns, isCorrect };
-        });
-
-        const score = gradedQuestions.filter(q => q.isCorrect).length;
+    /** 写评语。只读已判好的试卷，分数不重算；失败或停止后可在结果页再次生成。 */
+    const generateReview = async (quiz: QuizSession) => {
+        if (!selectedChar) return;
+        const gradedQuestions = quiz.questions;
+        const score = quiz.score;
         const scorePercent = Math.round((score / gradedQuestions.length) * 100);
 
         // Build review prompt
@@ -1165,14 +1183,12 @@ ${chunkText.substring(0, 10000)}
             return line;
         }).join('\n\n');
 
-        await injectMemoryPalace(selectedChar, undefined, quizSession.chapterTitle);
         const characterContextInput = { char: selectedChar, user: userProfile, includeDetailedMemories: true };
-
 
         const reviewPrompt = `
 
 ### [System: Quiz Review Mode]
-You just gave ${userProfile.name} a quiz on "${quizSession.chapterTitle}".
+You just gave ${userProfile.name} a quiz on "${quiz.chapterTitle}".
 They scored ${score}/${gradedQuestions.length} (${scorePercent}%).
 
 **Your task**: Review their answers one by one. For each question:
@@ -1193,67 +1209,41 @@ ${resultsText}
 
 ### Your Review (in character):`;
 
-        try {
-            const response = await fetch(`${effectiveApi.baseUrl.replace(/\/+$/, '')}/chat/completions`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${effectiveApi.apiKey}` },
-                body: JSON.stringify({
-                    model: effectiveApi.model,
-                    messages: (await ContextBuilder.buildCharacterRequest(characterContextInput, [{ role: "user", content: reviewPrompt }])),
-                    temperature: 0.8,
-                    max_tokens: 8000
-                })
-            });
-
-            if (!response.ok) throw new Error(`API Error: ${response.status}`);
-            const data = await safeResponseJson(response);
-            const reviewText = data.choices?.[0]?.message?.content || data.choices?.[0]?.message?.reasoning_content || '（批改失败，但分数已记录）';
-
-            const gradedSession: QuizSession = {
-                ...quizSession,
-                questions: gradedQuestions,
-                score,
-                aiReview: reviewText,
-                status: 'graded',
-                gradedAt: Date.now(),
-            };
-
-            await DB.saveQuiz(gradedSession);
-            setQuizSession(gradedSession);
-            sendQuizCardToChat(gradedSession);
-            setQuizLoading('');
-            setMode('quiz_review');
-        } catch (e: any) {
-            // Even if review fails, save the graded results
-            const gradedSession: QuizSession = {
-                ...quizSession,
-                questions: gradedQuestions,
-                score,
-                aiReview: `批改出错: ${e.message}`,
-                status: 'graded',
-                gradedAt: Date.now(),
-            };
-            await DB.saveQuiz(gradedSession);
-            setQuizSession(gradedSession);
-            sendQuizCardToChat(gradedSession);
-            setQuizLoading('');
-            setMode('quiz_review');
-        }
+        await runGeneration(reviewKey(quiz.id), '正在写评语', async gen => {
+            await injectMemoryPalace(selectedChar, undefined, quiz.chapterTitle);
+            const data = await requestChat('测验批改评语', {
+                messages: (await ContextBuilder.buildCharacterRequest({ ...characterContextInput, scene: 'apps.study' }, [{ role: "user", content: reviewPrompt }])),
+                temperature: 0.8,
+            }, gen.signal);
+            const aiReview = readAssistantMessage(data.choices?.[0]?.message).content.trim();
+            if (!aiReview) throw new Error(EMPTY_ANSWER);
+            gen.commit();
+            await DB.updateQuiz(quiz.id, current => ({ ...current, aiReview }));
+        });
     };
 
-    const confirmDeleteQuiz = async () => {
-        if (!deleteQuizTarget) return;
-        await DB.deleteQuiz(deleteQuizTarget.id);
-        setAllQuizzes(prev => prev.filter(q => q.id !== deleteQuizTarget.id));
-        setDeleteQuizTarget(null);
+    const confirmDeleteQuiz = async (quiz: QuizSession) => {
+        const ok = await requestConfirm({
+            title: '删除试卷',
+            message: '确定要删除此试卷吗？试卷和锐评内容将被永久删除。',
+            confirmText: '删除',
+            variant: 'danger',
+        });
+        if (!ok) return;
+        await DB.deleteQuiz(quiz.id);
+        stopGeneration(reviewKey(quiz.id));
+        setAllQuizzes(prev => prev.filter(q => q.id !== quiz.id));
         trackEvent('删除一份试卷');
         addToast('试卷已删除', 'success');
     };
 
     const resumeQuiz = (quiz: QuizSession) => {
-        setQuizReturnMode('classroom'); // 从练习册里打开的试卷，返回按钮回课堂，不回考前冲刺
+        setQuizReturnMode('classroom'); // 从练习册里打开的试卷，返回按钮回课堂
         setQuizSession(quiz);
         if (quiz.status === 'graded') {
+            const draft = followUpDrafts.get(quiz.id);
+            setAskingQuestionId(draft?.questionId ?? '');
+            setFollowUpInput(draft?.text ?? '');
             setMode('quiz_review');
             setReviewingQuiz(quiz);
         } else {
@@ -1271,18 +1261,16 @@ ${resultsText}
     // Follow-up Q&A on a specific question
     const handleFollowUp = async (questionId: string) => {
 
-        if (!followUpInput.trim() || !selectedChar || !effectiveApi.apiKey || !quizSession) return;
-        const question = quizSession.questions.find(q => q.id === questionId);
-        if (!question) return;
+        const quiz = reviewingQuiz || quizSession;
+        const question = quiz?.questions.find(q => q.id === questionId);
+        const userQ = followUpInput.trim();
+        if (!userQ || !selectedChar || !quiz || !question || followUpGen.running) return;
 
         trackEvent('对错题追问');
-        setFollowUpLoading(true);
-        const userQ = followUpInput.trim();
-        setFollowUpInput('');
-
-        await injectMemoryPalace(selectedChar, undefined, userQ);
+        const quizId = quiz.id;
+        // 有了回答才清掉，失败、停止或离开后问题都在
+        followUpDrafts.set(quizId, { questionId, text: userQ });
         const characterContextInput = { char: selectedChar, user: userProfile, includeDetailedMemories: true };
-
 
         const prompt = `
 
@@ -1299,50 +1287,38 @@ ${question.options ? question.options.map(o => `  ${o}`).join('\n') : ''}
 
 Answer in character. Be helpful and clear. If they're confused about a concept, explain it with different examples or analogies. Keep it concise but thorough.`;
 
-        try {
-            const response = await fetch(`${effectiveApi.baseUrl.replace(/\/+$/, '')}/chat/completions`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${effectiveApi.apiKey}` },
-                body: JSON.stringify({
-                    model: effectiveApi.model,
-                    messages: (await ContextBuilder.buildCharacterRequest(characterContextInput, [{ role: "user", content: prompt }])),
-                    temperature: 0.7,
-                    max_tokens: 4000
-                })
-            });
-
-            if (!response.ok) throw new Error(`API Error: ${response.status}`);
-            const data = await safeResponseJson(response);
-            const answerText = data.choices?.[0]?.message?.content || data.choices?.[0]?.message?.reasoning_content || '（回答失败）';
+        await runGeneration(`study:followup:${quizId}`, '正在回答追问', async gen => {
+            await injectMemoryPalace(selectedChar, undefined, userQ);
+            const data = await requestChat('错题追问讲解', {
+                messages: (await ContextBuilder.buildCharacterRequest({ ...characterContextInput, scene: 'apps.study' }, [{ role: "user", content: prompt }])),
+                temperature: 0.7,
+                max_tokens: 4000,
+            }, gen.signal);
+            const answerText = readAssistantMessage(data.choices?.[0]?.message).content.trim();
+            if (!answerText) throw new Error(EMPTY_ANSWER);
 
             const note: QuizQuestionNote = { question: userQ, answer: answerText, timestamp: Date.now() };
-
-            // Update quizSession with the new note
-            const updatedQuestions = quizSession.questions.map(q =>
-                q.id === questionId ? { ...q, notes: [...(q.notes || []), note] } : q
-            );
-            const updatedSession = { ...quizSession, questions: updatedQuestions };
-            await DB.saveQuiz(updatedSession);
-            setQuizSession(updatedSession);
-            if (reviewingQuiz) setReviewingQuiz(updatedSession);
-
-        } catch (e: any) {
-            addToast(`追问失败: ${e.message}`, 'error');
-        } finally {
-            setFollowUpLoading(false);
-        }
+            gen.commit();
+            await DB.updateQuiz(quizId, current => ({
+                ...current,
+                questions: current.questions.map(q => q.id === questionId ? { ...q, notes: [...(q.notes || []), note] } : q),
+            }));
+            followUpDrafts.delete(quizId);
+        });
     };
 
-    // 把本章目前的讲课内容 + Q&A 问答，让 AI 压缩成几句话的学习摘要发到角色聊天里。
-    // 不发原文（讲课稿+完整问答可能几千字，太占角色下一轮的上下文 token），只发摘要。
+    // 把本章目前的讲课内容 + 最近一次 Q&A 问答，让 AI 压缩成几句话的学习摘要发到角色聊天里。
+    // 不发原文（讲课稿可能几千字，太占角色下一轮的上下文 token），只发摘要。
+    // askRecords 只记每章最近一次问答（见 chapterKey），不是整节课的完整历史。
     const handleSendStudyRecapToChat = async () => {
         if (!activeCourse || !selectedChar || !effectiveApi.apiKey) return;
         trackEvent('发送自习室记录给角色');
         setIsSendingRecap(true);
         try {
             const chapter = activeCourse.chapters[activeCourse.currentChapterIndex];
-            const qaText = chatHistory.length > 0
-                ? chatHistory.map(h => `${h.role === 'user' ? userProfile.name : selectedChar.name}: ${h.content}`).join('\n')
+            const asked = askRecords.get(chapterKey(activeCourse));
+            const qaText = asked
+                ? `${userProfile.name}: ${asked.question}${asked.answer ? `\n${selectedChar.name}: ${asked.answer}` : ''}`
                 : '（这节课还没有问答）';
 
             const recapPrompt = `
@@ -1357,7 +1333,7 @@ ${qaText.substring(0, 3000)}
 
 Write a SHORT summary (2-4 sentences, Chinese) of what ${userProfile.name} just studied and asked about, from a neutral narrator's point of view (not in character). Mention concrete topics, not vague phrases like "学习了一些内容". No markdown, no preamble.`;
 
-            const response = await fetch(`${effectiveApi.baseUrl.replace(/\/+$/, '')}/chat/completions`, {
+            const data = await safeFetchJson(`${effectiveApi.baseUrl.replace(/\/+$/, '')}/chat/completions`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${effectiveApi.apiKey}` },
                 body: JSON.stringify({
@@ -1367,8 +1343,6 @@ Write a SHORT summary (2-4 sentences, Chinese) of what ${userProfile.name} just 
                     max_tokens: 500,
                 })
             });
-            if (!response.ok) throw new Error(`API Error: ${response.status}`);
-            const data = await safeResponseJson(response);
             const recap = (data.choices?.[0]?.message?.content || data.choices?.[0]?.message?.reasoning_content || '').trim();
             if (!recap) throw new Error('摘要生成为空');
 
@@ -1378,57 +1352,6 @@ Write a SHORT summary (2-4 sentences, Chinese) of what ${userProfile.name} just 
             await DB.saveMessage({ charId: selectedChar.id, role: 'system', type: 'text', content });
             markAmsgStateDirty({ char: selectedChar, userProfile, groups, realtimeConfig });
             addToast('已把学习摘要发到聊天', 'success');
-        } catch (e: any) {
-            addToast(`发送失败: ${e.message}`, 'error');
-        } finally {
-            setIsSendingRecap(false);
-        }
-    };
-
-    // 跟 handleSendStudyRecapToChat 同一个目的：考前冲刺这边题量通常更大（考点讲解 + 一串追问），
-    // 一样压成 2-4 句摘要再发，不把课件原文/讲解全文甩给角色。
-    const handleSendExamRecapToChat = async () => {
-        if (!activeExamSet || !activeExamMaterial || !selectedChar || !effectiveApi.apiKey) return;
-        trackEvent('发送考前冲刺记录给角色');
-        setIsSendingRecap(true);
-        try {
-            const qaText = examQaHistory.length > 0
-                ? examQaHistory.map(h => `${h.role === 'user' ? userProfile.name : selectedChar.name}: ${h.content}`).join('\n')
-                : '（还没有追问）';
-
-            const recapPrompt = `
-### Task: Summarize an exam-prep review session
-Exam: "${activeExamSet.title}"
-Material: "${activeExamMaterial.fileName}"
-Exam points covered (for your reference only, do not quote it back verbatim):
-${(activeExamMaterial.examPoints || '').substring(0, 3000)}
-
-Q&A during this session:
-${qaText.substring(0, 3000)}
-
-Write a SHORT summary (2-4 sentences, Chinese) of what ${userProfile.name} just reviewed and asked about, from a
-neutral narrator's point of view (not in character). Mention concrete topics, not vague phrases like "复习了一些内容".
-No markdown, no preamble.`;
-
-            const response = await fetch(`${effectiveApi.baseUrl.replace(/\/+$/, '')}/chat/completions`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${effectiveApi.apiKey}` },
-                body: JSON.stringify({
-                    model: effectiveApi.model,
-                    messages: [{ role: 'user', content: recapPrompt }],
-                    temperature: 0.5,
-                    max_tokens: 500,
-                })
-            });
-            if (!response.ok) throw new Error(`API Error: ${response.status}`);
-            const data = await safeResponseJson(response);
-            const recap = (data.choices?.[0]?.message?.content || data.choices?.[0]?.message?.reasoning_content || '').trim();
-            if (!recap) throw new Error('摘要生成为空');
-
-            const content = `[系统: ${userProfile.name}在自习室复习《${activeExamSet.title}》「${activeExamMaterial.fileName}」的记录\n${recap}]`;
-            await DB.saveMessage({ charId: selectedChar.id, role: 'system', type: 'text', content });
-            markAmsgStateDirty({ char: selectedChar, userProfile, groups, realtimeConfig });
-            addToast('已把复习摘要发到聊天', 'success');
         } catch (e: any) {
             addToast(`发送失败: ${e.message}`, 'error');
         } finally {
@@ -1460,259 +1383,15 @@ No markdown, no preamble.`;
         });
     };
 
-    // --- Exam Prep (自习室 · 考前冲刺) Logic ---
-
-    const handleCreateExamSet = async () => {
-        if (!newExamTitle.trim()) return;
-        const set: ExamPrepSet = {
-            id: `exam-${Date.now()}`,
-            title: newExamTitle.trim(),
-            examScope: newExamScope.trim(),
-            materials: [],
-            createdAt: Date.now(),
-            coverStyle: GRADIENTS[Math.floor(Math.random() * GRADIENTS.length)],
-        };
-        await DB.saveExamPrepSet(set);
-        trackEvent('创建考前冲刺套餐');
-        setShowNewExamSetModal(false);
-        setNewExamTitle('');
-        setNewExamScope('');
-        await loadExamPrepSets();
-    };
-
-    const requestDeleteExamSet = (e: React.MouseEvent, set: ExamPrepSet) => {
-        e.stopPropagation();
-        setDeleteExamSetTarget(set);
-    };
-
-    const confirmDeleteExamSet = async () => {
-        if (!deleteExamSetTarget) return;
-        await DB.deleteExamPrepSet(deleteExamSetTarget.id);
-        setExamPrepSets(prev => prev.filter(s => s.id !== deleteExamSetTarget.id));
-        setDeleteExamSetTarget(null);
-        trackEvent('删除考前冲刺套餐');
-        addToast('已删除', 'success');
-    };
-
-    const openExamSet = (set: ExamPrepSet) => {
-        trackEvent('打开考前冲刺套餐');
-        setActiveExamSet(set);
-        setExamScopeDraft(set.examScope);
-        setEditingExamScope(false);
-        setMode('exam_detail');
-    };
-
-    const saveExamScopeEdit = async () => {
-        if (!activeExamSet) return;
-        const updated = { ...activeExamSet, examScope: examScopeDraft.trim() };
-        await DB.saveExamPrepSet(updated);
-        setActiveExamSet(updated);
-        setExamPrepSets(prev => prev.map(s => s.id === updated.id ? updated : s));
-        setEditingExamScope(false);
-        addToast('考试范围已更新', 'success');
-    };
-
-    const handleAddExamMaterial = async (e: React.ChangeEvent<HTMLInputElement>) => {
-        const file = e.target.files?.[0];
-        if (!file || !activeExamSet) return;
-        if (isLegacyDocFile(file)) {
-            addToast('旧版 .doc 暂不支持，请先在 Word 里另存为 .docx', 'error');
-            if (examMaterialInputRef.current) examMaterialInputRef.current.value = '';
-            return;
-        }
-        const isDocx = isDocxFile(file);
-        if (!isPdfFile(file) && !isDocx) {
-            addToast('请上传 PDF 或 Word (.docx) 文件', 'error');
-            if (examMaterialInputRef.current) examMaterialInputRef.current.value = '';
-            return;
-        }
-        trackEvent('向考前冲刺套餐添加课件', { format: isDocx ? 'docx' : 'pdf' });
-        setIsAddingMaterial(true);
-        try {
-            let fullText: string;
-            if (isDocx) {
-                fullText = await extractDocxText(file);
-                if (!fullText.trim()) throw new Error('这个 Word 文件没有可提取的正文');
-            } else {
-                const arrayBuffer = await file.arrayBuffer();
-                const result = await extractPdfText(arrayBuffer, { maxPages: 50 });
-                fullText = result.text;
-                if (fullText.trim().length < 50 && result.pageCount > 0) {
-                    addToast('检测到文本极少，可能是扫描件/图片PDF。', 'error');
-                }
-            }
-            const material: ExamPrepMaterial = {
-                id: `mat-${Date.now()}`,
-                fileName: file.name.replace(/\.(pdf|docx)$/i, ''),
-                rawText: fullText,
-                addedAt: Date.now(),
-            };
-            const updated = { ...activeExamSet, materials: [...activeExamSet.materials, material] };
-            await DB.saveExamPrepSet(updated);
-            setActiveExamSet(updated);
-            setExamPrepSets(prev => prev.map(s => s.id === updated.id ? updated : s));
-            addToast('课件已添加', 'success');
-        } catch (e: any) {
-            addToast(`处理失败: ${e.message}`, 'error');
-        } finally {
-            setIsAddingMaterial(false);
-            if (examMaterialInputRef.current) examMaterialInputRef.current.value = '';
-        }
-    };
-
-    const requestDeleteExamMaterial = (e: React.MouseEvent, material: ExamPrepMaterial) => {
-        e.stopPropagation();
-        setDeleteExamMaterialTarget(material);
-    };
-
-    const confirmDeleteExamMaterial = async () => {
-        if (!activeExamSet || !deleteExamMaterialTarget) return;
-        const updated = { ...activeExamSet, materials: activeExamSet.materials.filter(m => m.id !== deleteExamMaterialTarget.id) };
-        await DB.saveExamPrepSet(updated);
-        setActiveExamSet(updated);
-        setExamPrepSets(prev => prev.map(s => s.id === updated.id ? updated : s));
-        setDeleteExamMaterialTarget(null);
-        trackEvent('删除考前冲刺课件');
-        addToast('课件已删除', 'success');
-    };
-
-    // 点进某份课件开始复习：有缓存的考点讲解直接显示，没有就先让 AI 生成一份
-    // （课件内容 + 套餐的考试范围/要求），缓存后下次不用重新花钱生成。
-    const openExamMaterial = async (material: ExamPrepMaterial, skipPresenceNotice: boolean = false) => {
-        trackEvent('开始复习单份课件');
-        setActiveExamMaterial(material);
-        setExamQaHistory([]);
-        setExamQaInput('');
-        setMode('exam_review');
-        // 重新生成考点时不用再发一遍提示——已经在这份课件的复习页里，角色已经知道了
-        if (!skipPresenceNotice && selectedChar && activeExamSet) {
-            postStudyPresenceNotice(selectedChar, `《${activeExamSet.title}》的「${material.fileName}」`);
-        }
-        if (material.examPoints) return;
-        if (!selectedChar || !effectiveApi.apiKey || !activeExamSet) return;
-        setExamPointsLoading(true);
-        try {
-            await injectMemoryPalace(selectedChar, undefined, material.fileName);
-            const prompt = `
-### [System: Exam Prep Mode]
-You are helping ${userProfile.name} cram for an exam by walking through one piece of exam material.
-
-### Exam scope and requirements
-${activeExamSet.examScope || '(用户没有填写具体范围，按材料本身的重点讲)'}
-
-### Material: "${material.fileName}"
-${material.rawText.substring(0, 12000)}
-
-### Task
-Stay in character (as defined above). Based STRICTLY on the exam scope/requirements and the material above,
-explain what's actually likely to be tested — call out the key points, formulas, dates, definitions, whatever
-this material covers that matches the exam scope. Skip content the scope doesn't cover. Use Markdown: **bold**
-for key terms, lists for enumerated points, math with $...$ / $$...$$ if relevant. End with a short reminder of
-what to focus memorizing.`;
-            const response = await fetch(`${effectiveApi.baseUrl.replace(/\/+$/, '')}/chat/completions`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${effectiveApi.apiKey}` },
-                body: JSON.stringify({
-                    model: effectiveApi.model,
-                    messages: await ContextBuilder.buildCharacterRequest({ char: selectedChar, user: userProfile }, [{ role: 'user', content: prompt }]),
-                    temperature: 0.6,
-                    max_tokens: 8000,
-                })
-            });
-            if (!response.ok) throw new Error(`API Error: ${response.status}`);
-            const data = await safeResponseJson(response);
-            const text = data.choices?.[0]?.message?.content || data.choices?.[0]?.message?.reasoning_content || '';
-            if (!text) throw new Error('模型返回内容为空');
-
-            const updatedMaterial = { ...material, examPoints: text };
-            const updatedSet = { ...activeExamSet, materials: activeExamSet.materials.map(m => m.id === material.id ? updatedMaterial : m) };
-            await DB.saveExamPrepSet(updatedSet);
-            setActiveExamSet(updatedSet);
-            setActiveExamMaterial(updatedMaterial);
-            setExamPrepSets(prev => prev.map(s => s.id === updatedSet.id ? updatedSet : s));
-        } catch (e: any) {
-            addToast(`考点生成失败: ${e.message}`, 'error');
-        } finally {
-            setExamPointsLoading(false);
-        }
-    };
-
-    const handleRegenerateExamPoints = () => {
-        if (!activeExamMaterial) return;
-        const { examPoints, ...rest } = activeExamMaterial;
-        openExamMaterial(rest as ExamPrepMaterial, true);
-    };
-
-    const handleExamQa = async () => {
-        if (!examQaInput.trim() || !activeExamMaterial || !activeExamSet || !selectedChar || !effectiveApi.apiKey) return;
-        const question = examQaInput.trim();
-        setExamQaInput('');
-        setExamQaHistory(prev => [...prev, { role: 'user', content: question }]);
-        setExamQaLoading(true);
-        try {
-            await injectMemoryPalace(selectedChar, undefined, question);
-            const prompt = `
-### [System: Exam Prep Q&A]
-${userProfile.name} is cramming for an exam and asking about material "${activeExamMaterial.fileName}".
-
-### Exam scope and requirements
-${activeExamSet.examScope || '(未填写)'}
-
-### Material
-${activeExamMaterial.rawText.substring(0, 10000)}
-
-### Question
-"${question}"
-
-Answer in character. Be helpful, clear, and exam-focused. Use Markdown.`;
-            const response = await fetch(`${effectiveApi.baseUrl.replace(/\/+$/, '')}/chat/completions`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${effectiveApi.apiKey}` },
-                body: JSON.stringify({
-                    model: effectiveApi.model,
-                    messages: await ContextBuilder.buildCharacterRequest({ char: selectedChar, user: userProfile, includeDetailedMemories: true }, [{ role: 'user', content: prompt }]),
-                    temperature: 0.7,
-                    max_tokens: 6000,
-                })
-            });
-            if (!response.ok) throw new Error(`API Error: ${response.status}`);
-            const data = await safeResponseJson(response);
-            const text = data.choices?.[0]?.message?.content || data.choices?.[0]?.message?.reasoning_content || '（无回答）';
-            setExamQaHistory(prev => [...prev, { role: 'assistant', content: text }]);
-        } catch (e: any) {
-            addToast(`提问失败: ${e.message}`, 'error');
-        } finally {
-            setExamQaLoading(false);
-        }
-    };
-
-    // 考前冲刺的「出模拟题」复用现有刷题界面：素材是当前课件全文 + 套餐的考试范围。
-    const openExamQuizSetup = () => {
-        if (!activeExamMaterial || !activeExamSet) return;
-        setQuizReturnMode('exam_review');
-        setQuizSourceOverride({
-            courseId: activeExamSet.id,
-            chapterId: activeExamMaterial.id,
-            chapterTitle: activeExamMaterial.fileName,
-            courseTitle: activeExamSet.title,
-            rawText: activeExamMaterial.rawText,
-            examScope: activeExamSet.examScope,
-        });
-        setQuizShowSetup(true);
-    };
-
-    // --- Render ---
 
     // PRACTICE BOOK VIEW
     if (mode === 'practice_book') {
         return (
             <div className="h-full w-full bg-[#fdfbf7] flex flex-col font-sans relative">
-                <div className="bg-[#fdfbf7]/90 backdrop-blur-md border-b border-[#e5e5e5] shrink-0 sticky top-0 z-20" style={{ paddingTop: 'var(--safe-top)' }}>
+                <div className="sully-side-bleed bg-[#fdfbf7]/90 backdrop-blur-md border-b border-[#e5e5e5] shrink-0 sticky top-0 z-20" style={{ paddingTop: 'var(--chrome-top)' }}>
                     <div className="flex items-center px-6 py-3">
                         <div className="flex justify-between items-center w-full">
-                            <button onClick={() => setMode('bookshelf')} className="p-2 -ml-2 rounded-full hover:bg-black/5 active:scale-90 transition-transform">
-                                <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-6 h-6 text-slate-600"><path strokeLinecap="round" strokeLinejoin="round" d="M15.75 19.5 8.25 12l7.5-7.5" /></svg>
-                            </button>
+                            <BackButton onClick={() => setMode('bookshelf')} className="text-slate-600" />
                             <span className="font-bold text-slate-800 text-lg tracking-wide">练习册</span>
                             <div className="w-10" />
                         </div>
@@ -1721,7 +1400,7 @@ Answer in character. Be helpful, clear, and exam-focused. Use Markdown.`;
 
                 <div className="p-6 flex-1 overflow-y-auto no-scrollbar">
                     {allQuizzes.length === 0 ? (
-                        <div className="flex flex-col items-center justify-center h-full text-slate-400">
+                        <div className="flex flex-col items-center justify-center h-full text-slate-500">
                             <Notepad size={48} className="mb-4 text-slate-400" />
                             <span className="text-sm">还没有做过题哦</span>
                             <span className="text-xs mt-1">在自习室的课堂中点击「刷题」开始吧</span>
@@ -1736,16 +1415,16 @@ Answer in character. Be helpful, clear, and exam-focused. Use Markdown.`;
                                             <div className="text-xs text-slate-500 mt-0.5 truncate">{quiz.chapterTitle}</div>
                                             <div className="flex items-center gap-3 mt-2">
                                                 {quiz.status === 'graded' ? (
-                                                    <span className={`text-xs font-bold px-2 py-0.5 rounded-full ${quiz.score === quiz.totalQuestions ? 'bg-emerald-100 text-emerald-600' : quiz.score >= quiz.totalQuestions * 0.6 ? 'bg-amber-100 text-amber-600' : 'bg-red-100 text-red-600'}`}>
+                                                    <span className={`text-xs font-bold px-2 py-0.5 rounded-full ${quiz.score === quiz.totalQuestions ? 'bg-emerald-100 text-emerald-700' : quiz.score >= quiz.totalQuestions * 0.6 ? 'bg-amber-100 text-amber-800' : 'bg-red-100 text-red-700'}`}>
                                                         {quiz.score}/{quiz.totalQuestions}
                                                     </span>
                                                 ) : (
-                                                    <span className="text-xs font-bold px-2 py-0.5 rounded-full bg-blue-100 text-blue-600">答题中</span>
+                                                    <span className="text-xs font-bold px-2 py-0.5 rounded-full bg-blue-100 text-blue-700">答题中</span>
                                                 )}
-                                                <span className="text-[10px] text-slate-400">{new Date(quiz.createdAt).toLocaleDateString()}</span>
+                                                <span className="text-[11px] text-slate-500">{new Date(quiz.createdAt).toLocaleDateString()}</span>
                                             </div>
                                         </div>
-                                        <button onClick={(e) => { e.stopPropagation(); setDeleteQuizTarget(quiz); }} className="p-2 text-slate-300 hover:text-red-400 transition-colors">
+                                        <button onClick={(e) => { e.stopPropagation(); void confirmDeleteQuiz(quiz); }} aria-label="删除试卷" className="relative before:absolute before:-inset-0.5 before:content-[''] p-2 text-slate-500 hover:text-red-400 transition-colors">
                                             <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-5 h-5"><path strokeLinecap="round" strokeLinejoin="round" d="m14.74 9-.346 9m-4.788 0L9.26 9m9.968-3.21c.342.052.682.107 1.022.166m-1.022-.165L18.16 19.673a2.25 2.25 0 0 1-2.244 2.077H8.084a2.25 2.25 0 0 1-2.244-2.077L4.772 5.79m14.456 0a48.108 48.108 0 0 0-3.478-.397m-12 .562c.34-.059.68-.114 1.022-.165m0 0a48.11 48.11 0 0 1 3.478-.397m7.5 0v-.916c0-1.18-.91-2.164-2.09-2.201a51.964 51.964 0 0 0-3.32 0c-1.18.037-2.09 1.022-2.09 2.201v.916m7.5 0a48.667 48.667 0 0 0-7.5 0" /></svg>
                                         </button>
                                     </div>
@@ -1755,18 +1434,7 @@ Answer in character. Be helpful, clear, and exam-focused. Use Markdown.`;
                     )}
                 </div>
 
-                {/* Delete Quiz Confirmation */}
-                <Modal isOpen={!!deleteQuizTarget} title="删除试卷" onClose={() => setDeleteQuizTarget(null)} footer={
-                    <div className="flex gap-2 w-full">
-                        <button onClick={() => setDeleteQuizTarget(null)} className="flex-1 py-3 bg-slate-100 text-slate-500 font-bold rounded-2xl">取消</button>
-                        <button onClick={confirmDeleteQuiz} className="flex-1 py-3 bg-red-500 text-white font-bold rounded-2xl shadow-lg shadow-red-200">确认删除</button>
-                    </div>
-                }>
-                    <div className="py-4 text-center">
-                        <p className="text-sm text-slate-600 mb-2">确定要删除这份试卷吗？</p>
-                        <p className="text-xs text-red-400">试卷和锐评内容将被永久删除。</p>
-                    </div>
-                </Modal>
+                {confirmDialog}
             </div>
         );
     }
@@ -1779,10 +1447,8 @@ Answer in character. Be helpful, clear, and exam-focused. Use Markdown.`;
                 <div className="absolute inset-0 opacity-5 pointer-events-none" style={{ backgroundImage: 'linear-gradient(rgba(255,255,255,0.1) 1px, transparent 1px), linear-gradient(90deg, rgba(255,255,255,0.1) 1px, transparent 1px)', backgroundSize: '40px 40px' }}></div>
 
                 {/* Header */}
-                <div className="bg-[#1a1a1a]/80 backdrop-blur-md px-4 pb-4 flex items-center justify-between z-30 border-b border-white/10" style={{ paddingTop: 'max(1rem, var(--safe-top))' }}>
-                    <button onClick={() => { setMode(quizReturnMode === 'exam_review' ? 'exam_review' : 'classroom'); setReviewingQuiz(null); }} className="bg-black/30 text-white/80 p-2 rounded-full hover:bg-black/50 transition-colors border border-white/10">
-                        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={2} stroke="currentColor" className="w-5 h-5"><path strokeLinecap="round" strokeLinejoin="round" d="M15.75 19.5 8.25 12l7.5-7.5" /></svg>
-                    </button>
+                <div className="sully-side-bleed bg-[#1a1a1a]/80 backdrop-blur-md px-4 pb-4 flex items-center justify-between z-30 border-b border-white/10" data-statusbar-tone="light" style={{ paddingTop: 'max(1rem, var(--chrome-top))' }}>
+                    <BackButton onClick={() => { setMode('classroom'); setReviewingQuiz(null); }} className="text-white/80 hover:text-white" />
                     <div className="text-center">
                         <div className="text-white font-bold text-sm">批改结果</div>
                         <div className={`text-xs font-bold mt-0.5 ${viewQuiz.score === viewQuiz.totalQuestions ? 'text-emerald-400' : viewQuiz.score >= viewQuiz.totalQuestions * 0.6 ? 'text-amber-400' : 'text-red-400'}`}>
@@ -1815,7 +1481,7 @@ Answer in character. Be helpful, clear, and exam-focused. Use Markdown.`;
                                             const isUserPick = q.userAnswer?.toUpperCase() === optLetter.toUpperCase();
                                             const isCorrectOpt = q.answer.toUpperCase() === optLetter.toUpperCase();
                                             return (
-                                                <div key={oi} className={`text-xs px-2 py-1 rounded ${isCorrectOpt ? 'text-emerald-300 bg-emerald-500/10' : isUserPick && !q.isCorrect ? 'text-red-300 bg-red-500/10' : 'text-white/50'}`}>
+                                                <div key={oi} className={`text-xs px-2 py-1 rounded ${isCorrectOpt ? 'text-emerald-300 bg-emerald-500/10' : isUserPick && !q.isCorrect ? 'text-red-300 bg-red-500/10' : 'text-white/70'}`}>
                                                     {opt} {isCorrectOpt && !q.isCorrect && '← 正确答案'} {isUserPick && !q.isCorrect && '← 你的选择'}
                                                 </div>
                                             );
@@ -1824,18 +1490,18 @@ Answer in character. Be helpful, clear, and exam-focused. Use Markdown.`;
                                 )}
                                 {q.type !== 'choice' && (
                                     <div className="ml-6 text-xs space-y-1 mb-2">
-                                        <div className={`${q.isCorrect ? 'text-emerald-300' : 'text-red-300'}`}>你的答案: {q.userAnswer || '(未作答)'}</div>
-                                        {!q.isCorrect && <div className="text-emerald-300">正确答案: {q.answer}</div>}
+                                        <div className={`${q.isCorrect ? 'text-emerald-300' : 'text-red-300'}`}>你的答案: {quizAnswerLabel(q, q.userAnswer) || '(未作答)'}</div>
+                                        {!q.isCorrect && <div className="text-emerald-300">正确答案: {quizAnswerLabel(q, q.answer)}</div>}
                                     </div>
                                 )}
-                                {q.explanation && <div className="ml-6 text-[10px] text-white/40 mt-1">解析: {q.explanation}</div>}
+                                {q.explanation && <div className="ml-6 text-xs text-white/70 mt-1">解析: {q.explanation}</div>}
 
                                 {/* Existing Notes */}
                                 {q.notes && q.notes.length > 0 && (
                                     <div className="ml-6 mt-3 space-y-2">
                                         {q.notes.map((note, ni) => (
                                             <div key={ni} className="bg-white/5 rounded-xl p-3 border border-white/5">
-                                                <div className="text-[10px] text-amber-400 font-bold mb-1">Q: {note.question}</div>
+                                                <div className="text-xs text-amber-400 font-bold mb-1">Q: {note.question}</div>
                                                 <div className="text-xs text-white/70 leading-relaxed">
                                                     <BlackboardRenderer text={note.answer} katexRenderer={katexRenderer} />
                                                 </div>
@@ -1855,48 +1521,52 @@ Answer in character. Be helpful, clear, and exam-focused. Use Markdown.`;
                                                 placeholder="哪里不明白？"
                                                 className="flex-1 bg-white/10 rounded-lg px-3 py-1.5 text-xs text-white placeholder:text-white/30 outline-none border border-white/10 focus:border-amber-500/50"
                                                 autoFocus
-                                                disabled={followUpLoading}
+                                                disabled={followUpGen.running}
                                             />
-                                            {followUpLoading ? (
-                                                <div className="w-6 h-6 border-2 border-amber-500 border-t-transparent rounded-full animate-spin shrink-0"></div>
-                                            ) : (
+                                            {!followUpGen.running && (
                                                 <>
-                                                    <button onClick={() => handleFollowUp(q.id)} disabled={!followUpInput.trim()} className="text-amber-400 text-xs font-bold px-2 py-1 hover:bg-white/5 rounded disabled:opacity-30">发送</button>
-                                                    <button onClick={() => { setAskingQuestionId(''); setFollowUpInput(''); }} className="text-white/30 text-xs px-1">取消</button>
+                                                    <button onClick={() => handleFollowUp(q.id)} disabled={!followUpInput.trim()} className="min-h-[40px] min-w-[40px] shrink-0 text-amber-400 text-xs font-bold px-2 hover:bg-white/5 rounded disabled:opacity-30">发送</button>
+                                                    <button onClick={() => { setAskingQuestionId(''); setFollowUpInput(''); followUpDrafts.delete(viewQuiz.id); followUpGen.dismiss(); }} className="min-h-[40px] min-w-[40px] shrink-0 text-white/70 text-xs px-1">取消</button>
                                                 </>
                                             )}
                                         </div>
                                     ) : (
-                                        <button onClick={() => setAskingQuestionId(q.id)} className="text-[10px] text-amber-400/70 hover:text-amber-400 transition-colors flex items-center gap-1">
+                                        <button onClick={() => setAskingQuestionId(q.id)} disabled={followUpGen.running} className="min-h-[40px] text-xs text-amber-400 hover:text-amber-400 transition-colors flex items-center gap-1 disabled:opacity-40">
                                             <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-3 h-3"><path strokeLinecap="round" strokeLinejoin="round" d="M8.625 12a.375.375 0 1 1-.75 0 .375.375 0 0 1 .75 0Zm0 0H8.25m4.125 0a.375.375 0 1 1-.75 0 .375.375 0 0 1 .75 0Zm0 0H12m4.125 0a.375.375 0 1 1-.75 0 .375.375 0 0 1 .75 0Zm0 0h-.375M21 12c0 4.556-4.03 8.25-9 8.25a9.764 9.764 0 0 1-2.555-.337A5.972 5.972 0 0 1 5.41 20.97a5.969 5.969 0 0 1-.474-.065 4.48 4.48 0 0 0 .978-2.025c.09-.457-.133-.901-.467-1.226C3.93 16.178 3 14.189 3 12c0-4.556 4.03-8.25 9-8.25s9 3.694 9 8.25Z" /></svg>
                                             追问
                                         </button>
                                     )}
+                                    {askingQuestionId === q.id && <GenerationStatus generation={followUpGen} onRetry={() => { void handleFollowUp(q.id); }} layout="inline" tone="dark" className="mt-2" />}
                                 </div>
                             </div>
                         ))}
                     </div>
 
                     {/* AI Review */}
-                    {viewQuiz.aiReview && (
-                        <div className="mb-6">
-                            <div className="flex items-center gap-2 mb-3">
-                                {selectedChar && <TokenImg value={selectedChar.avatar} className="w-8 h-8 rounded-full object-cover border-2 border-emerald-500/30" />}
-                                <span className="text-emerald-400 text-sm font-bold">{selectedChar?.name || '助教'} 的锐评</span>
-                            </div>
+                    <div className="mb-6">
+                        <div className="flex items-center gap-2 mb-3">
+                            {selectedChar && <TokenImg value={selectedChar?.avatar} className="w-8 h-8 rounded-full object-cover border-2 border-emerald-500/30" />}
+                            <span className="text-emerald-400 text-sm font-bold">{selectedChar?.name || '助教'} 的锐评</span>
+                        </div>
+                        {hasReview(viewQuiz) ? (
                             <div className="bg-white/5 rounded-2xl p-5 border border-white/10">
                                 <BlackboardRenderer text={viewQuiz.aiReview} katexRenderer={katexRenderer} />
                             </div>
-                        </div>
-                    )}
+                        ) : isRefreshing ? null : reviewGen.running || reviewGen.failure ? (
+                            <GenerationStatus generation={reviewGen} onRetry={() => { void generateReview(viewQuiz); }} tone="dark" />
+                        ) : (
+                            <button onClick={() => { void generateReview(viewQuiz); }} className="w-full min-h-[44px] rounded-2xl border border-white/10 bg-white/5 text-sm font-bold text-emerald-300 active:scale-95 transition-transform">重新生成评语</button>
+                        )}
+                    </div>
                 </div>
 
                 {/* Bottom Bar */}
-                <div className="absolute bottom-0 w-full bg-[#1a1a1a]/95 backdrop-blur-xl border-t border-white/10 p-4 z-30 pb-safe">
-                    <button onClick={() => { setMode(quizReturnMode === 'exam_review' ? 'exam_review' : 'classroom'); setReviewingQuiz(null); }} className="w-full h-12 bg-emerald-600 hover:bg-emerald-500 text-white rounded-2xl font-bold shadow-lg shadow-emerald-900/30 active:scale-95 transition-all">
-                        {quizReturnMode === 'exam_review' ? '返回课件' : '返回课堂'}
+                <div className="absolute bottom-0 left-0 w-full bg-[#1a1a1a]/95 backdrop-blur-xl border-t border-white/10 p-4 short:pt-2 short-kb:hidden pl-[max(1rem,var(--safe-left,0px))] pr-[max(1rem,var(--safe-right,0px))] z-30 pb-safe">
+                    <button onClick={() => { setMode('classroom'); setReviewingQuiz(null); }} className="w-full h-12 bg-emerald-600 hover:bg-emerald-500 text-white rounded-2xl font-bold shadow-lg shadow-emerald-900/30 active:scale-95 transition-all">
+                        返回课堂
                     </button>
                 </div>
+                {confirmDialog}
             </div>
         );
     }
@@ -1906,21 +1576,21 @@ Answer in character. Be helpful, clear, and exam-focused. Use Markdown.`;
         return (
             <div className="h-full w-full bg-[#fdfbf7] flex flex-col font-sans relative">
                 {/* Header */}
-                <div className="bg-[#fdfbf7]/90 backdrop-blur-md border-b border-[#e5e5e5] shrink-0 sticky top-0 z-20" style={{ paddingTop: 'var(--safe-top)' }}>
+                <div className="sully-side-bleed bg-[#fdfbf7]/90 backdrop-blur-md border-b border-[#e5e5e5] shrink-0 sticky top-0 z-20" style={{ paddingTop: 'var(--chrome-top)' }}>
                     <div className="flex items-center px-6 py-3">
                         <div className="flex justify-between items-center w-full">
-                            <button onClick={() => {
+                            <BackButton onClick={() => {
                                 // Save progress before leaving
                                 if (quizSession && quizSession.status === 'in_progress') {
-                                    const updated = { ...quizSession, questions: quizSession.questions.map(q => ({ ...q, userAnswer: quizUserAnswers[q.id] || q.userAnswer })) };
-                                    DB.saveQuiz(updated);
+                                    DB.updateQuiz(quizSession.id, current => current.status !== 'in_progress' ? null : {
+                                        ...current,
+                                        questions: current.questions.map(q => ({ ...q, userAnswer: quizUserAnswers[q.id] || q.userAnswer })),
+                                    }).catch(error => { console.error('[Study] 作答保存失败', error); addToast('作答保存失败', 'error'); });
                                 }
-                                setMode(quizReturnMode === 'exam_review' ? 'exam_review' : 'classroom');
-                            }} className="p-2 -ml-2 rounded-full hover:bg-black/5 active:scale-90 transition-transform">
-                                <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-6 h-6 text-slate-600"><path strokeLinecap="round" strokeLinejoin="round" d="M15.75 19.5 8.25 12l7.5-7.5" /></svg>
-                            </button>
+                                setMode('classroom');
+                            }} className="text-slate-600" />
                             <span className="font-bold text-slate-800 text-sm tracking-wide">{quizSession?.chapterTitle || '做题中'}</span>
-                            <div className="text-xs text-slate-400 font-bold">
+                            <div className="text-xs text-slate-500 font-bold">
                                 {Object.keys(quizUserAnswers).length}/{quizSession?.questions.length || 0}
                             </div>
                         </div>
@@ -1928,14 +1598,20 @@ Answer in character. Be helpful, clear, and exam-focused. Use Markdown.`;
                 </div>
 
                 {/* Loading State */}
-                {quizLoading ? (
+                {!quizSession ? (
+                    <div className="flex-1 flex flex-col items-center justify-center gap-4 p-6">
+                        {quizGen.running && selectedChar && <TokenImg value={selectedChar.avatar} className="w-14 h-14 rounded-full object-cover" />}
+                        <GenerationStatus generation={quizGen} onRetry={() => { void generateQuiz(); }} className="w-full max-w-sm" />
+                        {!quizGen.running && !quizGen.failure && !isRefreshing && <span className="text-sm text-slate-500">试题未生成，请返回课堂重新出题。</span>}
+                    </div>
+                ) : quizLoading ? (
                     <div className="flex-1 flex flex-col items-center justify-center gap-4">
                         <div className="w-10 h-10 border-3 border-emerald-500 border-t-transparent rounded-full animate-spin"></div>
                         <span className="text-sm text-slate-500 font-bold">{quizLoading}</span>
                         {selectedChar && (
                             <div className="flex items-center gap-2 mt-2">
                                 <TokenImg value={selectedChar.avatar} className="w-8 h-8 rounded-full object-cover" />
-                                <span className="text-xs text-slate-400">{selectedChar.name} {quizLoading}</span>
+                                <span className="text-xs text-slate-500">{selectedChar.name} {quizLoading}</span>
                             </div>
                         )}
                     </div>
@@ -1996,7 +1672,7 @@ Answer in character. Be helpful, clear, and exam-focused. Use Markdown.`;
                         </div>
 
                         {/* Submit Bar */}
-                        <div className="absolute bottom-0 w-full bg-[#fdfbf7]/95 backdrop-blur-xl border-t border-slate-200 p-4 z-30 pb-safe">
+                        <div className="absolute bottom-0 left-0 w-full bg-[#fdfbf7]/95 backdrop-blur-xl border-t border-slate-200 p-4 short:pt-2 short-kb:hidden pl-[max(1rem,var(--safe-left,0px))] pr-[max(1rem,var(--safe-right,0px))] z-30 pb-safe">
                             <button
                                 onClick={submitQuiz}
                                 disabled={!!quizLoading}
@@ -2007,6 +1683,7 @@ Answer in character. Be helpful, clear, and exam-focused. Use Markdown.`;
                         </div>
                     </>
                 ) : null}
+                {confirmDialog}
             </div>
         );
     }
@@ -2014,19 +1691,14 @@ Answer in character. Be helpful, clear, and exam-focused. Use Markdown.`;
     if (mode === 'bookshelf') {
         return (
             <div className="h-full w-full bg-[#fdfbf7] flex flex-col font-sans relative">
-                <div className="bg-[#fdfbf7]/90 backdrop-blur-md border-b border-[#e5e5e5] shrink-0 sticky top-0 z-20" style={{ paddingTop: 'var(--safe-top)' }}>
+                <div className="sully-side-bleed bg-[#fdfbf7]/90 backdrop-blur-md border-b border-[#e5e5e5] shrink-0 sticky top-0 z-20" style={{ paddingTop: 'var(--chrome-top)' }}>
                     <div className="flex items-center px-6 py-3">
                     <div className="flex justify-between items-center w-full">
-                        <button onClick={closeApp} className="p-2 -ml-2 rounded-full hover:bg-black/5 active:scale-90 transition-transform">
-                            <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-6 h-6 text-slate-600"><path strokeLinecap="round" strokeLinejoin="round" d="M15.75 19.5 8.25 12l7.5-7.5" /></svg>
-                        </button>
+                        <BackButton onClick={closeApp} className="text-slate-600" />
                         <span className="font-bold text-slate-800 text-lg tracking-wide">自习室</span>
                         <div className="flex gap-1">
                             <button onClick={() => { trackEvent('打开练习册'); loadQuizzes(); setMode('practice_book'); }} className="p-2 rounded-full hover:bg-black/5 active:scale-90 transition-transform" title="练习册">
                                 <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-5 h-5 text-slate-500"><path strokeLinecap="round" strokeLinejoin="round" d="M9 12h3.75M9 15h3.75M9 18h3.75m3 .75H18a2.25 2.25 0 0 0 2.25-2.25V6.108c0-1.135-.845-2.098-1.976-2.192a48.424 48.424 0 0 0-1.123-.08m-5.801 0c-.065.21-.1.433-.1.664 0 .414.336.75.75.75h4.5a.75.75 0 0 0 .75-.75 2.25 2.25 0 0 0-.1-.664m-5.8 0A2.251 2.251 0 0 1 13.5 2.25H15c1.012 0 1.867.668 2.15 1.586m-5.8 0c-.376.023-.75.05-1.124.08C9.095 4.01 8.25 4.973 8.25 6.108V8.25m0 0H4.875c-.621 0-1.125.504-1.125 1.125v11.25c0 .621.504 1.125 1.125 1.125h9.75c.621 0 1.125-.504 1.125-1.125V9.375c0-.621-.504-1.125-1.125-1.125H8.25ZM6.75 12h.008v.008H6.75V12Zm0 3h.008v.008H6.75V15Zm0 3h.008v.008H6.75V18Z" /></svg>
-                            </button>
-                            <button onClick={() => { trackEvent('打开考前冲刺'); loadExamPrepSets(); setMode('exam_list'); }} className="p-2 rounded-full hover:bg-black/5 active:scale-90 transition-transform" title="考前冲刺">
-                                <Exam size={20} className="text-slate-500" />
                             </button>
                             <button onClick={() => { trackEvent('打开自习室设置'); setShowStudySettings(true); }} className="p-2 -mr-2 rounded-full hover:bg-black/5 active:scale-90 transition-transform">
                                 <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-5 h-5 text-slate-500"><path strokeLinecap="round" strokeLinejoin="round" d="M9.594 3.94c.09-.542.56-.94 1.11-.94h2.593c.55 0 1.02.398 1.11.94l.213 1.281c.063.374.313.686.645.87.074.04.147.083.22.127.325.196.72.257 1.075.124l1.217-.456a1.125 1.125 0 0 1 1.37.49l1.296 2.247a1.125 1.125 0 0 1-.26 1.431l-1.003.827c-.293.241-.438.613-.43.992a7.723 7.723 0 0 1 0 .255c-.008.378.137.75.43.991l1.004.827c.424.35.534.955.26 1.43l-1.298 2.247a1.125 1.125 0 0 1-1.369.491l-1.217-.456c-.355-.133-.75-.072-1.076.124a6.47 6.47 0 0 1-.22.128c-.331.183-.581.495-.644.869l-.213 1.281c-.09.543-.56.94-1.11.94h-2.594c-.55 0-1.019-.398-1.11-.94l-.213-1.281c-.062-.374-.312-.686-.644-.87a6.52 6.52 0 0 1-.22-.127c-.325-.196-.72-.257-1.076-.124l-1.217.456a1.125 1.125 0 0 1-1.369-.49l-1.297-2.247a1.125 1.125 0 0 1 .26-1.431l1.004-.827c.292-.24.437-.613.43-.991a6.932 6.932 0 0 1 0-.255c.007-.38-.138-.751-.43-.992l-1.004-.827a1.125 1.125 0 0 1-.26-1.43l1.297-2.247a1.125 1.125 0 0 1 1.37-.491l1.216.456c.356.133.751.072 1.076-.124.072-.044.146-.086.22-.128.332-.183.582-.495.644-.869l.214-1.28Z" /><path strokeLinecap="round" strokeLinejoin="round" d="M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z" /></svg>
@@ -2039,36 +1711,43 @@ Answer in character. Be helpful, clear, and exam-focused. Use Markdown.`;
                 <div className="p-6 flex-1 overflow-y-auto no-scrollbar">
                     {/* Character Selector */}
                     <div className="mb-8">
-                        <h3 className="text-xs font-bold text-slate-400 uppercase tracking-widest mb-3">当前助教</h3>
+                        <h3 className="text-xs font-bold text-slate-500 uppercase tracking-widest mb-3">当前助教</h3>
                         {/* 分组筛选（没建分组时不渲染），横向头像列表太挤，单独放一行 */}
                         <CharacterGroupFilterBar characters={characters} groups={characterGroups}
                             value={tutorGroupId} onChange={setTutorGroupId} className="mb-3" />
                         <div className="flex gap-4 overflow-x-auto pb-2 no-scrollbar">
                             {filterCharactersByGroup(characters, characterGroups, tutorGroupId).map(c => (
-                                <div key={c.id} onClick={() => setSelectedChar(c)} className={`flex flex-col items-center gap-2 cursor-pointer transition-opacity ${selectedChar?.id === c.id ? 'opacity-100' : 'opacity-50'}`}>
-                                    <div className={`w-14 h-14 rounded-full p-[2px] ${selectedChar?.id === c.id ? 'border-2 border-emerald-500' : 'border border-slate-200'}`}>
+                                <div key={c.id} onClick={() => setSelectedChar(c)} className="flex flex-col items-center gap-2 cursor-pointer">
+                                    <div className={`w-14 h-14 rounded-full p-[2px] transition-opacity ${selectedChar?.id === c.id ? 'border-2 border-emerald-500' : 'border border-slate-200 opacity-50'}`}>
                                         <TokenImg value={c.avatar} className="w-full h-full rounded-full object-cover" />
                                     </div>
-                                    <span className="text-[10px] font-bold text-slate-600">{c.name}</span>
+                                    <span className="text-[11px] font-bold text-slate-600">{c.name}</span>
                                 </div>
                             ))}
                         </div>
                     </div>
 
-                    <h3 className="text-xs font-bold text-slate-400 uppercase tracking-widest mb-3">我的课程</h3>
+                    <h3 className="text-xs font-bold text-slate-500 uppercase tracking-widest mb-3">我的课程</h3>
                     
+                    <GenerationStatus generation={curriculumGen} onRetry={() => { void confirmImport(); }} layout="inline" className="mb-3" />
                     <div className="grid grid-cols-2 gap-4">
-                        <button onClick={() => fileInputRef.current?.click()} className="aspect-[3/4] rounded-r-xl rounded-l-sm border-2 border-dashed border-slate-300 flex flex-col items-center justify-center gap-2 text-slate-400 hover:border-emerald-400 hover:text-emerald-500 transition-colors bg-white">
+                        <button disabled={curriculumGen.running} onClick={() => tempPdfData ? setShowImportModal(true) : fileInputRef.current?.click()} className="aspect-[3/4] rounded-r-xl rounded-l-sm border-2 border-dashed border-slate-300 flex flex-col items-center justify-center gap-2 text-slate-500 hover:border-emerald-400 hover:text-emerald-500 transition-colors bg-white">
                             {isProcessing ? (
                                 <div className="text-center px-2">
                                     <div className="w-6 h-6 border-2 border-emerald-500 border-t-transparent rounded-full animate-spin mx-auto mb-2"></div>
-                                    <span className="text-[10px]">{processStatus}</span>
+                                    <span className="text-xs text-slate-500">{processStatus}</span>
                                 </div>
+                            ) : tempPdfData ? (
+                                <>
+                                    <span className="text-3xl">+</span>
+                                    <span className="text-xs font-bold">{curriculumGen.running ? '正在导入' : '继续导入'}</span>
+                                    <span className="px-3 text-center text-[11px] text-slate-500 leading-relaxed line-clamp-2">{tempPdfData.name}</span>
+                                </>
                             ) : (
                                 <>
                                     <span className="text-3xl">+</span>
                                     <span className="text-xs font-bold">导入学习资料</span>
-                                    <span className="px-3 text-center text-[10px] leading-relaxed">支持 PDF / Word，让角色陪你讲解、练习</span>
+                                    <span className="px-3 text-center text-xs text-slate-500 leading-relaxed">支持 PDF / Word，让角色陪你讲解、练习</span>
                                 </>
                             )}
                         </button>
@@ -2077,18 +1756,21 @@ Answer in character. Be helpful, clear, and exam-focused. Use Markdown.`;
                         {courses.map(course => (
                             <div key={course.id} onClick={() => startSession(course)} className="aspect-[3/4] rounded-r-xl rounded-l-sm shadow-md relative group cursor-pointer overflow-hidden transition-transform active:scale-95" style={{ background: course.coverStyle }}>
                                 <div className="absolute left-0 top-0 bottom-0 w-2 bg-black/10"></div> {/* Spine */}
+                                {/* 封面有浅色渐变（含旧课程存下的），上下压一层暗色，白字在哪种封面上都看得清 */}
+                                <div className="absolute inset-0 bg-gradient-to-b from-black/25 via-black/5 to-black/25 pointer-events-none"></div>
                                 <div className="p-4 flex flex-col h-full text-white relative z-10">
-                                    <div className="flex-1 font-serif font-bold text-lg leading-tight line-clamp-3 drop-shadow-md">{course.title}</div>
+                                    <div className="flex-1 pr-5 font-serif font-bold text-lg leading-tight line-clamp-3 drop-shadow-md">{course.title}</div>
                                     <div className="mt-2">
-                                        <div className="text-[10px] font-bold opacity-80 mb-1">进度 {course.totalProgress}%</div>
+                                        <div className="text-[11px] font-bold opacity-80 mb-1">进度 {course.totalProgress}%</div>
                                         <div className="h-1 bg-white/30 rounded-full overflow-hidden">
                                             <div className="h-full bg-white transition-all duration-500" style={{ width: `${course.totalProgress}%` }}></div>
                                         </div>
                                     </div>
                                 </div>
                                 <button 
-                                    onClick={(e) => requestDeleteCourse(e, course)} 
-                                    className="absolute top-2 right-2 bg-black/20 hover:bg-red-500 text-white w-7 h-7 rounded-full flex items-center justify-center backdrop-blur-md transition-all z-20"
+                                    onClick={(e) => void requestDeleteCourse(e, course)}
+                                    aria-label="删除课程"
+                                    className="before:absolute before:-inset-1.5 before:content-[''] absolute top-2 right-2 bg-black/20 hover:bg-red-500 text-white w-7 h-7 rounded-full flex items-center justify-center backdrop-blur-md transition-all z-20"
                                 >
                                     <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={2} stroke="currentColor" className="w-4 h-4"><path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" /></svg>
                                 </button>
@@ -2101,10 +1783,11 @@ Answer in character. Be helpful, clear, and exam-focused. Use Markdown.`;
                     <div className="space-y-4">
                         <div className="text-xs text-slate-500">
                             已加载: <span className="font-bold text-slate-700">{tempPdfData?.name}</span>
+                            <button onClick={() => { setShowImportModal(false); fileInputRef.current?.click(); }} className="ml-2 min-h-[40px] px-2 font-bold text-emerald-600">更换文件</button>
                         </div>
                         {tutorPresets.length > 0 && (
                             <div>
-                                <label className="text-[10px] font-bold text-slate-400 uppercase mb-2 block">选择预设提示词</label>
+                                <label className="text-xs font-bold text-slate-500 uppercase mb-2 block">选择预设提示词</label>
                                 <div className="flex flex-wrap gap-2">
                                     {tutorPresets.map(p => (
                                         <button key={p.id} onClick={() => setImportPreference(p.prompt)} className={`px-3 py-1.5 rounded-full text-xs font-bold transition-colors ${importPreference === p.prompt ? 'bg-emerald-500 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'}`}>
@@ -2115,7 +1798,7 @@ Answer in character. Be helpful, clear, and exam-focused. Use Markdown.`;
                             </div>
                         )}
                         <div>
-                            <label className="text-[10px] font-bold text-slate-400 uppercase mb-2 block">AI 助教偏好 (Preferences)</label>
+                            <label className="text-xs font-bold text-slate-500 uppercase mb-2 block">AI 助教偏好 (Preferences)</label>
                             <textarea
                                 value={importPreference}
                                 onChange={e => setImportPreference(e.target.value)}
@@ -2131,21 +1814,19 @@ Answer in character. Be helpful, clear, and exam-focused. Use Markdown.`;
                     <div className="space-y-6">
                         {/* Dedicated API Config */}
                         <div>
-                            <h4 className="text-xs font-bold text-slate-500 uppercase tracking-widest mb-3">专用 API（留空则使用全局设置）</h4>
-                            <div className="space-y-2">
-                                <input value={localStudyUrl} onChange={e => setLocalStudyUrl(e.target.value)} placeholder="API Base URL" className="w-full bg-slate-100 rounded-xl p-3 text-sm focus:outline-emerald-500" />
-                                <input value={localStudyKey} onChange={e => setLocalStudyKey(e.target.value)} placeholder="API Key" type="password" className="w-full bg-slate-100 rounded-xl p-3 text-sm focus:outline-emerald-500" />
-                                <input value={localStudyModel} onChange={e => setLocalStudyModel(e.target.value)} placeholder="模型名称 (e.g. gpt-4o)" className="w-full bg-slate-100 rounded-xl p-3 text-sm focus:outline-emerald-500" />
-                                <div className="flex gap-2">
-                                    <button onClick={saveStudyApi} className="flex-1 py-2.5 bg-emerald-500 text-white font-bold rounded-xl text-xs">保存</button>
-                                    <button onClick={clearStudyApi} className="py-2.5 px-4 bg-slate-200 text-slate-500 font-bold rounded-xl text-xs">清除</button>
-                                </div>
-                                {(studyApi.baseUrl || studyApi.model) && (
-                                    <div className="text-[10px] text-emerald-600 bg-emerald-50 rounded-lg p-2">
-                                        当前使用专用 API: {studyApi.model || effectiveApi.model}
-                                    </div>
-                                )}
-                            </div>
+                            <h4 className="text-xs font-bold text-slate-500 uppercase tracking-widest mb-3">专用 API</h4>
+                            <ApiSlotEditor
+                                slotName="自习室"
+                                value={studyApi}
+                                onCommit={(next) => {
+                                    setStudyApi(next);
+                                    if (next) localStorage.setItem('study_api_config', JSON.stringify(next));
+                                    else localStorage.removeItem('study_api_config');
+                                }}
+                                followButtonLabel="恢复跟随主 API"
+                                helperText="未单独配置时跟随全局主对话 API。"
+                                meta={{ appId: 'study', appName: '自习室' }}
+                            />
                         </div>
 
                         {/* Tutor Prompt Presets */}
@@ -2157,12 +1838,12 @@ Answer in character. Be helpful, clear, and exam-focused. Use Markdown.`;
                                         <div key={p.id} className="bg-slate-50 rounded-xl p-3 flex items-start gap-2">
                                             <div className="flex-1 min-w-0">
                                                 <div className="text-sm font-bold text-slate-700">{p.name}</div>
-                                                <div className="text-xs text-slate-400 truncate">{p.prompt}</div>
+                                                <div className="text-xs text-slate-500 truncate">{p.prompt}</div>
                                             </div>
-                                            <button onClick={() => { setEditingPreset(p); setPresetName(p.name); setPresetPrompt(p.prompt); }} className="text-slate-400 hover:text-emerald-500 shrink-0 p-1">
+                                            <button onClick={() => { setEditingPreset(p); setPresetName(p.name); setPresetPrompt(p.prompt); }} className="relative before:absolute before:-inset-y-2 before:-left-3 before:-right-1 before:content-[''] text-slate-500 hover:text-emerald-500 shrink-0 p-1">
                                                 <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-4 h-4"><path strokeLinecap="round" strokeLinejoin="round" d="m16.862 4.487 1.687-1.688a1.875 1.875 0 1 1 2.652 2.652L6.832 19.82a4.5 4.5 0 0 1-1.897 1.13l-2.685.8.8-2.685a4.5 4.5 0 0 1 1.13-1.897L16.863 4.487Z" /></svg>
                                             </button>
-                                            <button onClick={() => deletePreset(p.id)} className="text-slate-400 hover:text-red-500 shrink-0 p-1">
+                                            <button onClick={() => deletePreset(p.id)} className="relative before:absolute before:-inset-y-2 before:-left-1 before:-right-3 before:content-[''] text-slate-500 hover:text-red-500 shrink-0 p-1">
                                                 <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-4 h-4"><path strokeLinecap="round" strokeLinejoin="round" d="M6 18 18 6M6 6l12 12" /></svg>
                                             </button>
                                         </div>
@@ -2176,297 +1857,21 @@ Answer in character. Be helpful, clear, and exam-focused. Use Markdown.`;
                                     {editingPreset ? '更新预设' : '添加预设'}
                                 </button>
                                 {editingPreset && (
-                                    <button onClick={() => { setEditingPreset(null); setPresetName(''); setPresetPrompt(''); }} className="w-full py-2 text-slate-400 text-xs">取消编辑</button>
+                                    <button onClick={() => { setEditingPreset(null); setPresetName(''); setPresetPrompt(''); }} className="w-full py-3 text-slate-600 text-xs">取消编辑</button>
                                 )}
                             </div>
                         </div>
                     </div>
                 </Modal>
 
-                {/* Delete Confirmation Modal */}
-                <Modal 
-                    isOpen={!!deleteTarget} 
-                    title="删除课程" 
-                    onClose={() => setDeleteTarget(null)} 
-                    footer={
-                        <div className="flex gap-2 w-full">
-                            <button onClick={() => setDeleteTarget(null)} className="flex-1 py-3 bg-slate-100 text-slate-500 font-bold rounded-2xl">取消</button>
-                            <button onClick={confirmDeleteCourse} className="flex-1 py-3 bg-red-500 text-white font-bold rounded-2xl shadow-lg shadow-red-200">确认删除</button>
-                        </div>
-                    }
-                >
-                    <div className="py-4 text-center">
-                        <p className="text-sm text-slate-600 mb-2">确定要删除课程 <br/><span className="font-bold text-slate-800">"{deleteTarget?.title}"</span> 吗？</p>
-                        <p className="text-xs text-red-400">删除后无法恢复，学习进度将丢失。</p>
-                    </div>
-                </Modal>
-            </div>
-        );
-    }
-
-    // EXAM PREP · LIST VIEW
-    if (mode === 'exam_list') {
-        return (
-            <div className="h-full w-full bg-[#fdfbf7] flex flex-col font-sans relative">
-                <div className="bg-[#fdfbf7]/90 backdrop-blur-md border-b border-[#e5e5e5] shrink-0 sticky top-0 z-20" style={{ paddingTop: 'var(--safe-top)' }}>
-                    <div className="flex items-center px-6 py-3">
-                        <div className="flex justify-between items-center w-full">
-                            <button onClick={() => setMode('bookshelf')} className="p-2 -ml-2 rounded-full hover:bg-black/5 active:scale-90 transition-transform">
-                                <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-6 h-6 text-slate-600"><path strokeLinecap="round" strokeLinejoin="round" d="M15.75 19.5 8.25 12l7.5-7.5" /></svg>
-                            </button>
-                            <span className="font-bold text-slate-800 text-lg tracking-wide">考前冲刺</span>
-                            <button onClick={() => { setNewExamTitle(''); setNewExamScope(''); setShowNewExamSetModal(true); }} className="p-2 -mr-2 rounded-full hover:bg-black/5 active:scale-90 transition-transform">
-                                <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={2} stroke="currentColor" className="w-5 h-5 text-slate-500"><path strokeLinecap="round" strokeLinejoin="round" d="M12 4.5v15m7.5-7.5h-15" /></svg>
-                            </button>
-                        </div>
-                    </div>
-                </div>
-
-                <div className="p-6 flex-1 overflow-y-auto no-scrollbar">
-                    {examPrepSets.length === 0 ? (
-                        <div className="flex flex-col items-center justify-center h-full text-slate-400">
-                            <Exam size={48} className="mb-4 text-slate-400" />
-                            <span className="text-sm">还没有考试复习套餐</span>
-                            <span className="text-xs mt-1">点右上角 + 建一个，填考试范围再上传课件</span>
-                        </div>
-                    ) : (
-                        <div className="space-y-3">
-                            {examPrepSets.map(set => (
-                                <div key={set.id} onClick={() => openExamSet(set)} className="rounded-2xl p-4 shadow-md relative overflow-hidden cursor-pointer active:scale-[0.98] transition-transform" style={{ background: set.coverStyle }}>
-                                    <div className="relative z-10 text-white">
-                                        <div className="font-serif font-bold text-base">{set.title}</div>
-                                        <div className="text-xs opacity-80 mt-1">{set.materials.length} 份课件</div>
-                                        {set.examScope && <div className="text-[11px] opacity-70 mt-1 line-clamp-2">{set.examScope}</div>}
-                                    </div>
-                                    <button onClick={(e) => requestDeleteExamSet(e, set)} className="absolute top-2 right-2 bg-black/20 hover:bg-red-500 text-white w-7 h-7 rounded-full flex items-center justify-center backdrop-blur-md transition-all z-20">
-                                        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={2} stroke="currentColor" className="w-4 h-4"><path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" /></svg>
-                                    </button>
-                                </div>
-                            ))}
-                        </div>
-                    )}
-                </div>
-
-                <Modal isOpen={showNewExamSetModal} title="新建复习套餐" onClose={() => setShowNewExamSetModal(false)} footer={
-                    <button onClick={handleCreateExamSet} disabled={!newExamTitle.trim()} className="w-full py-3 bg-amber-500 text-white font-bold rounded-2xl disabled:opacity-40">创建</button>
-                }>
-                    <div className="space-y-4">
-                        <div>
-                            <label className="text-[10px] font-bold text-slate-400 uppercase mb-2 block">考试名称</label>
-                            <input value={newExamTitle} onChange={e => setNewExamTitle(e.target.value)} placeholder="如：高等数学期末" className="w-full bg-slate-50 rounded-xl px-4 py-3 text-sm border border-slate-200 focus:outline-amber-400" />
-                        </div>
-                        <div>
-                            <label className="text-[10px] font-bold text-slate-400 uppercase mb-2 block">考试范围和要求（整个套餐共用，之后还能改）</label>
-                            <textarea value={newExamScope} onChange={e => setNewExamScope(e.target.value)} rows={5} placeholder="如：第3-6章，重点公式推导，不考实验部分……" className="w-full bg-slate-50 rounded-xl px-4 py-3 text-sm border border-slate-200 focus:outline-amber-400 resize-none" />
-                        </div>
-                    </div>
-                </Modal>
-
-                <Modal isOpen={!!deleteExamSetTarget} title="删除套餐" onClose={() => setDeleteExamSetTarget(null)} footer={
-                    <div className="flex gap-2 w-full">
-                        <button onClick={() => setDeleteExamSetTarget(null)} className="flex-1 py-3 bg-slate-100 text-slate-500 font-bold rounded-2xl">取消</button>
-                        <button onClick={confirmDeleteExamSet} className="flex-1 py-3 bg-red-500 text-white font-bold rounded-2xl shadow-lg shadow-red-200">确认删除</button>
-                    </div>
-                }>
-                    <div className="py-4 text-center">
-                        <p className="text-sm text-slate-600 mb-2">确定要删除 <br/><span className="font-bold text-slate-800">"{deleteExamSetTarget?.title}"</span> 吗？</p>
-                        <p className="text-xs text-red-400">套餐内所有课件和已生成的考点讲解都会被删除。</p>
-                    </div>
-                </Modal>
-            </div>
-        );
-    }
-
-    // EXAM PREP · SET DETAIL VIEW（考试范围 + 课件列表）
-    if (mode === 'exam_detail' && activeExamSet) {
-        return (
-            <div className="h-full w-full bg-[#fdfbf7] flex flex-col font-sans relative">
-                <div className="bg-[#fdfbf7]/90 backdrop-blur-md border-b border-[#e5e5e5] shrink-0 sticky top-0 z-20" style={{ paddingTop: 'var(--safe-top)' }}>
-                    <div className="flex items-center px-6 py-3">
-                        <div className="flex justify-between items-center w-full">
-                            <button onClick={() => { setMode('exam_list'); setActiveExamSet(null); }} className="p-2 -ml-2 rounded-full hover:bg-black/5 active:scale-90 transition-transform">
-                                <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-6 h-6 text-slate-600"><path strokeLinecap="round" strokeLinejoin="round" d="M15.75 19.5 8.25 12l7.5-7.5" /></svg>
-                            </button>
-                            <span className="font-bold text-slate-800 text-sm tracking-wide truncate max-w-[200px]">{activeExamSet.title}</span>
-                            <div className="w-10" />
-                        </div>
-                    </div>
-                </div>
-
-                <div className="p-6 flex-1 overflow-y-auto no-scrollbar space-y-6">
-                    <div>
-                        <div className="flex items-center justify-between mb-2">
-                            <label className="text-[10px] font-bold text-slate-400 uppercase">考试范围和要求</label>
-                            {!editingExamScope && (
-                                <button onClick={() => { setExamScopeDraft(activeExamSet.examScope); setEditingExamScope(true); }} className="text-[11px] text-amber-500 font-bold">编辑</button>
-                            )}
-                        </div>
-                        {editingExamScope ? (
-                            <div className="space-y-2">
-                                <textarea value={examScopeDraft} onChange={e => setExamScopeDraft(e.target.value)} rows={5} className="w-full bg-slate-50 rounded-xl px-4 py-3 text-sm border border-slate-200 focus:outline-amber-400 resize-none" />
-                                <div className="flex gap-2">
-                                    <button onClick={() => setEditingExamScope(false)} className="flex-1 py-2 bg-slate-100 text-slate-500 text-xs font-bold rounded-xl">取消</button>
-                                    <button onClick={saveExamScopeEdit} className="flex-1 py-2 bg-amber-500 text-white text-xs font-bold rounded-xl">保存</button>
-                                </div>
-                            </div>
-                        ) : (
-                            <div className="bg-slate-50 rounded-xl px-4 py-3 text-sm text-slate-600 whitespace-pre-wrap">
-                                {activeExamSet.examScope || '（还没填，点右上角编辑）'}
-                            </div>
-                        )}
-                    </div>
-
-                    <div>
-                        <h3 className="text-xs font-bold text-slate-400 uppercase tracking-widest mb-3">课件 ({activeExamSet.materials.length})</h3>
-                        <div className="space-y-2">
-                            {activeExamSet.materials.map(m => (
-                                <div key={m.id} onClick={() => openExamMaterial(m)} className="bg-white rounded-2xl p-4 shadow-sm border border-slate-100 flex items-center gap-3 cursor-pointer active:scale-[0.98] transition-transform">
-                                    <div className="w-10 h-10 rounded-xl bg-amber-50 flex items-center justify-center shrink-0">
-                                        <GraduationCap size={20} className="text-amber-500" />
-                                    </div>
-                                    <div className="flex-1 min-w-0">
-                                        <div className="text-sm font-bold text-slate-800 truncate">{m.fileName}</div>
-                                        <div className="text-[10px] text-slate-400 mt-0.5">{m.examPoints ? '已生成考点讲解' : '尚未复习'}</div>
-                                    </div>
-                                    <button onClick={(e) => requestDeleteExamMaterial(e, m)} className="p-2 text-slate-300 hover:text-red-400 transition-colors shrink-0">
-                                        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-4 h-4"><path strokeLinecap="round" strokeLinejoin="round" d="m14.74 9-.346 9m-4.788 0L9.26 9m9.968-3.21c.342.052.682.107 1.022.166m-1.022-.165L18.16 19.673a2.25 2.25 0 0 1-2.244 2.077H8.084a2.25 2.25 0 0 1-2.244-2.077L4.772 5.79m14.456 0a48.108 48.108 0 0 0-3.478-.397m-12 .562c.34-.059.68-.114 1.022-.165m0 0a48.11 48.11 0 0 1 3.478-.397m7.5 0v-.916c0-1.18-.91-2.164-2.09-2.201a51.964 51.964 0 0 0-3.32 0c-1.18.037-2.09 1.022-2.09 2.201v.916m7.5 0a48.667 48.667 0 0 0-7.5 0" /></svg>
-                                    </button>
-                                </div>
-                            ))}
-                            <button onClick={() => examMaterialInputRef.current?.click()} disabled={isAddingMaterial} className="w-full rounded-2xl border-2 border-dashed border-slate-300 flex items-center justify-center gap-2 text-slate-400 hover:border-amber-400 hover:text-amber-500 transition-colors bg-white py-4 disabled:opacity-50">
-                                {isAddingMaterial ? (
-                                    <div className="w-4 h-4 border-2 border-amber-500 border-t-transparent rounded-full animate-spin" />
-                                ) : (
-                                    <>
-                                        <span className="text-xl">+</span>
-                                        <span className="text-xs font-bold">添加课件 (PDF / Word)</span>
-                                    </>
-                                )}
-                            </button>
-                            <input type="file" ref={examMaterialInputRef} className="hidden" accept=".pdf,.docx" onChange={handleAddExamMaterial} disabled={isAddingMaterial} />
-                        </div>
-                    </div>
-                </div>
-
-                <Modal isOpen={!!deleteExamMaterialTarget} title="删除课件" onClose={() => setDeleteExamMaterialTarget(null)} footer={
-                    <div className="flex gap-2 w-full">
-                        <button onClick={() => setDeleteExamMaterialTarget(null)} className="flex-1 py-3 bg-slate-100 text-slate-500 font-bold rounded-2xl">取消</button>
-                        <button onClick={confirmDeleteExamMaterial} className="flex-1 py-3 bg-red-500 text-white font-bold rounded-2xl shadow-lg shadow-red-200">确认删除</button>
-                    </div>
-                }>
-                    <div className="py-4 text-center">
-                        <p className="text-sm text-slate-600 mb-2">确定要删除 <br/><span className="font-bold text-slate-800">"{deleteExamMaterialTarget?.fileName}"</span> 吗？</p>
-                    </div>
-                </Modal>
-            </div>
-        );
-    }
-
-    // EXAM PREP · SINGLE MATERIAL REVIEW VIEW
-    if (mode === 'exam_review' && activeExamMaterial && activeExamSet) {
-        return (
-            <div className="h-full w-full bg-[#2b2b2b] flex flex-col relative overflow-hidden font-sans">
-                <div className="absolute inset-0 opacity-5 pointer-events-none" style={{ backgroundImage: 'linear-gradient(rgba(255,255,255,0.1) 1px, transparent 1px), linear-gradient(90deg, rgba(255,255,255,0.1) 1px, transparent 1px)', backgroundSize: '40px 40px' }}></div>
-
-                <div className="absolute top-0 w-full px-4 pb-4 flex justify-between z-30 pointer-events-none" style={{ paddingTop: 'max(1rem, var(--safe-top))' }}>
-                    <button onClick={() => setMode('exam_detail')} className="bg-black/30 text-white/80 p-2 rounded-full backdrop-blur-md hover:bg-black/50 transition-colors pointer-events-auto border border-white/10">
-                        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={2} stroke="currentColor" className="w-5 h-5"><path strokeLinecap="round" strokeLinejoin="round" d="M15.75 19.5 8.25 12l7.5-7.5" /></svg>
-                    </button>
-                    <div className="bg-black/30 text-white/90 px-4 py-1.5 rounded-full backdrop-blur-md text-xs font-bold border border-white/10 shadow-sm pointer-events-auto truncate max-w-[200px]">
-                        {activeExamMaterial.fileName}
-                    </div>
-                    <button onClick={handleRegenerateExamPoints} disabled={examPointsLoading} className="bg-black/30 text-white/80 p-2 rounded-full backdrop-blur-md hover:bg-black/50 transition-colors pointer-events-auto border border-white/10 disabled:opacity-40" title="重新生成考点">
-                        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={2} stroke="currentColor" className="w-5 h-5"><path strokeLinecap="round" strokeLinejoin="round" d="M16.023 9.348h4.992v-.001M2.985 19.644v-4.992m0 0h4.992m-4.993 0 3.181 3.183a8.25 8.25 0 0 0 13.803-3.7M4.031 9.865a8.25 8.25 0 0 1 13.803-3.7l3.181 3.182m0-4.991v4.99" /></svg>
-                    </button>
-                </div>
-
-                <div className="flex-1 overflow-y-auto no-scrollbar p-6 pt-20 pb-40 relative z-10">
-                    {examPointsLoading && !activeExamMaterial.examPoints ? (
-                        <div className="flex flex-col items-center justify-center h-64 gap-3 text-white/50">
-                            <div className="w-8 h-8 border-2 border-amber-400 border-t-transparent rounded-full animate-spin" />
-                            <span className="text-sm">正在梳理考点...</span>
-                        </div>
-                    ) : (
-                        <BlackboardRenderer text={activeExamMaterial.examPoints || ''} katexRenderer={katexRenderer} />
-                    )}
-
-                    {examQaHistory.length > 0 && (
-                        <div className="mt-6 space-y-4 border-t border-white/10 pt-6">
-                            {examQaHistory.map((turn, i) => (
-                                <div key={i} className={turn.role === 'user' ? 'text-right' : ''}>
-                                    {turn.role === 'user' ? (
-                                        <div className="inline-block bg-amber-600/80 text-white text-sm rounded-2xl px-4 py-2 max-w-[85%]">{turn.content}</div>
-                                    ) : (
-                                        <div className="bg-white/5 rounded-2xl p-4 border border-white/10">
-                                            <BlackboardRenderer text={turn.content} katexRenderer={katexRenderer} />
-                                        </div>
-                                    )}
-                                </div>
-                            ))}
-                        </div>
-                    )}
-                    {examQaLoading && <div className="text-white/40 text-xs mt-3">让我想想...</div>}
-                </div>
-
-                <div className="absolute bottom-0 w-full bg-[#1a1a1a]/95 backdrop-blur-xl border-t border-white/10 p-4 z-30 pb-safe space-y-2">
-                    <div className="w-full bg-white/10 rounded-2xl p-1 flex items-center border border-white/10">
-                        <input
-                            value={examQaInput}
-                            onChange={e => setExamQaInput(e.target.value)}
-                            onKeyDown={e => e.key === 'Enter' && handleExamQa()}
-                            placeholder="问这份课件相关的问题..."
-                            className="flex-1 bg-transparent px-4 py-2 text-white text-sm outline-none placeholder:text-white/30"
-                            disabled={examQaLoading}
-                        />
-                        <button onClick={handleExamQa} disabled={examQaLoading || !examQaInput.trim()} className="bg-amber-500 text-white px-5 py-2 rounded-xl text-xs font-bold ml-2 shadow-sm disabled:opacity-40">发送</button>
-                    </div>
-                    <div className="flex gap-2">
-                        <button onClick={openExamQuizSetup} className="flex-1 h-11 bg-amber-600 hover:bg-amber-500 text-white rounded-2xl font-bold shadow-lg shadow-amber-900/20 active:scale-95 transition-all flex items-center justify-center gap-2">
-                            <Notepad size={18} /> 出模拟题考考自己
-                        </button>
-                        <button onClick={handleSendExamRecapToChat} disabled={isSendingRecap} className="w-11 h-11 bg-sky-600/80 hover:bg-sky-500 text-white rounded-2xl font-bold border border-sky-400/30 active:scale-95 transition-all flex items-center justify-center disabled:opacity-40 shrink-0" title="把这份课件的复习摘要发给角色">
-                            {isSendingRecap ? <div className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" /> : <PaperPlaneTilt size={20} />}
-                        </button>
-                    </div>
-                </div>
-
-                {/* Quiz Setup Modal（跟课堂页共用同一套刷题逻辑，素材来自 quizSourceOverride） */}
-                <Modal isOpen={quizShowSetup} title="刷题设置" onClose={() => setQuizShowSetup(false)} footer={
-                    <button onClick={generateQuiz} disabled={quizTypes.length === 0} className="w-full py-3 bg-amber-500 text-white font-bold rounded-2xl disabled:opacity-40">
-                        开始出题
-                    </button>
-                }>
-                    <div className="space-y-5">
-                        <div className="text-xs text-slate-500">
-                            课件: <span className="font-bold text-slate-700">{quizSourceOverride?.chapterTitle}</span>
-                        </div>
-                        <div>
-                            <label className="text-[10px] font-bold text-slate-400 uppercase mb-2 block">题型选择</label>
-                            <div className="flex flex-wrap gap-2">
-                                {([['choice', '选择题'], ['true_false', '判断题'], ['fill_blank', '填空题']] as const).map(([val, label]) => {
-                                    const isOn = quizTypes.includes(val);
-                                    return (
-                                        <button key={val} onClick={() => setQuizTypes(prev => isOn ? prev.filter(t => t !== val) : [...prev, val])} className={`px-4 py-2 rounded-xl text-sm font-bold transition-all ${isOn ? 'bg-amber-500 text-white' : 'bg-slate-100 text-slate-500'}`}>
-                                            {label}
-                                        </button>
-                                    );
-                                })}
-                            </div>
-                        </div>
-                        <div>
-                            <label className="text-[10px] font-bold text-slate-400 uppercase mb-2 block">题目数量: {quizCount}</label>
-                            <input type="range" min={3} max={15} value={quizCount} onChange={e => setQuizCount(Number(e.target.value))} className="w-full accent-amber-500" />
-                            <div className="flex justify-between text-[10px] text-slate-400 mt-1">
-                                <span>3题</span><span>15题</span>
-                            </div>
-                        </div>
-                    </div>
-                </Modal>
+                {confirmDialog}
             </div>
         );
     }
 
     // CLASSROOM VIEW
+    const hasLecture = !!activeCourse?.chapters[activeCourse.currentChapterIndex]?.content;
+    const teachCurrent = () => { if (activeCourse) void handleTeach(activeCourse, activeCourse.currentChapterIndex); };
     return (
         <div className="h-full w-full bg-[#2b2b2b] flex flex-col relative overflow-hidden font-sans">
             
@@ -2474,12 +1879,10 @@ Answer in character. Be helpful, clear, and exam-focused. Use Markdown.`;
             <div className="absolute inset-0 opacity-5 pointer-events-none" style={{ backgroundImage: 'linear-gradient(rgba(255,255,255,0.1) 1px, transparent 1px), linear-gradient(90deg, rgba(255,255,255,0.1) 1px, transparent 1px)', backgroundSize: '40px 40px' }}></div>
 
             {/* Header Overlay */}
-            <div className="absolute top-0 w-full px-4 pb-4 flex justify-between z-30 pointer-events-none" style={{ paddingTop: 'max(1rem, var(--safe-top))' }}>
-                <button onClick={() => setMode('bookshelf')} className="bg-black/30 text-white/80 p-2 rounded-full backdrop-blur-md hover:bg-black/50 transition-colors pointer-events-auto border border-white/10">
-                    <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={2} stroke="currentColor" className="w-5 h-5"><path strokeLinecap="round" strokeLinejoin="round" d="M15.75 19.5 8.25 12l7.5-7.5" /></svg>
-                </button>
+            <div className="absolute top-0 left-0 w-full pl-[calc(1rem+var(--safe-left,0px))] pr-[calc(1rem+var(--safe-right,0px))] pb-4 flex justify-between z-30 bg-gradient-to-b from-[#2b2b2b] from-80% to-transparent pointer-events-none" data-statusbar-tone="light" style={{ paddingTop: 'max(1rem, var(--chrome-top))' }}>
+                <BackButton onClick={() => setMode('bookshelf')} className="text-white/80 hover:text-white pointer-events-auto" />
                 <div className="flex gap-2">
-                    <div onClick={() => { trackEvent('打开章节目录'); setShowChapterMenu(true); }} className="bg-black/30 text-white/90 px-4 py-1.5 rounded-full backdrop-blur-md text-xs font-bold border border-white/10 shadow-sm pointer-events-auto cursor-pointer flex items-center gap-2 hover:bg-black/50">
+                    <div onClick={() => { trackEvent('打开章节目录'); setShowChapterMenu(true); }} className="relative before:absolute before:inset-x-0 before:-inset-y-1.5 before:content-[''] bg-black/30 text-white/90 px-4 py-1.5 rounded-full backdrop-blur-md text-xs font-bold border border-white/10 shadow-sm pointer-events-auto cursor-pointer flex items-center gap-2 hover:bg-black/50">
                         <span className="truncate max-w-[150px]">{activeCourse?.chapters[activeCourse.currentChapterIndex]?.title}</span>
                         <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={2} stroke="currentColor" className="w-3 h-3"><path strokeLinecap="round" strokeLinejoin="round" d="M19.5 8.25l-7.5 7.5-7.5-7.5" /></svg>
                     </div>
@@ -2494,7 +1897,7 @@ Answer in character. Be helpful, clear, and exam-focused. Use Markdown.`;
             {showChapterMenu && (
                 <div className="absolute inset-0 z-50 flex">
                     <div className="flex-1 bg-black/50 backdrop-blur-sm" onClick={() => setShowChapterMenu(false)}></div>
-                    <div className="w-64 bg-slate-900 border-l border-white/10 h-full flex flex-col p-4 animate-slide-in-right">
+                    <div className="w-[calc(16rem+var(--safe-right,0px))] bg-slate-900 border-l border-white/10 h-full flex flex-col p-4 pr-[calc(1rem+var(--safe-right,0px))] animate-slide-in-right">
                         <h3 className="text-white font-bold text-sm mb-4 uppercase tracking-widest">课程目录</h3>
                         <div className="flex-1 overflow-y-auto no-scrollbar space-y-2">
                             {activeCourse?.chapters.map((ch, idx) => (
@@ -2515,27 +1918,47 @@ Answer in character. Be helpful, clear, and exam-focused. Use Markdown.`;
             )}
 
             {/* Main Text Content - Layout Optimized (Removed padding-right to allow full width) */}
-            <div className="flex-1 overflow-y-auto no-scrollbar p-6 pt-20 pb-32 relative z-10">
+            <div className="flex-1 min-h-0 overflow-y-auto no-scrollbar p-6 short-kb:!py-0 relative z-10" style={{ paddingTop: 'calc(max(1rem, var(--chrome-top)) + 3.5rem)' }}>
                 <div className="max-w-[100%]">
                     <BlackboardRenderer text={displayedText} isTyping={isTyping} katexRenderer={katexRenderer} />
+                    {!hasLecture && !currentText && <GenerationStatus generation={teachGen} onRetry={teachCurrent} tone="dark" className="mt-4" />}
+                    {!hasLecture && !currentText && !teachGen.running && !teachGen.failure && !isRefreshing && (
+                        <div className="mt-8 text-center">
+                            <p className="text-sm text-white/60">本章讲义尚未生成。</p>
+                            <button onClick={teachCurrent} className="mt-3 min-h-[44px] rounded-2xl bg-emerald-600 px-5 text-sm font-bold text-white active:scale-95 transition-transform">生成讲义</button>
+                        </div>
+                    )}
                 </div>
             </div>
 
-            {/* Character Sprite - Toggable */}
+            {/* 立绘单独占讲义下方一条，不盖正文；右上角按钮可收起，把这一条还给正文 */}
             {showAssistant && (
-                <div className="absolute bottom-20 right-[-20px] w-[160px] h-[220px] z-20 pointer-events-none flex items-end justify-center transition-all duration-500 animate-slide-in-right" style={{ transform: isTyping ? 'scale(1.05)' : 'scale(1)', opacity: isTyping || classroomState === 'teaching' ? 1 : 0.8 }}>
-                     <TokenImg
-                        value={currentSprite}
-                        className="max-h-full max-w-full object-contain drop-shadow-[0_5px_15px_rgba(0,0,0,0.5)]"
-                    />
+                <div className="shrink-0 self-end h-28 w-28 short:h-16 short:w-16 short-kb:hidden z-20 pointer-events-none flex items-end justify-center transition-all duration-500 animate-slide-in-right" style={{ transform: isTyping ? 'scale(1.05)' : 'scale(1)', opacity: isTyping || teachGen.running ? 1 : 0.8 }}>
+                     {currentSprite ? (
+                        <TokenImg
+                            value={currentSprite}
+                            hideOnError
+                            className="max-h-full max-w-full object-contain drop-shadow-[0_5px_15px_rgba(0,0,0,0.5)]"
+                        />
+                    ) : isImageValue(selectedChar?.avatar) ? (
+                        // 没有立绘时退回圆形头像；头像多是方图，按立绘那样整张铺开会变成一块方形占位
+                        <TokenImg
+                            value={selectedChar.avatar}
+                            alt=""
+                            className="w-20 h-20 mb-4 short:w-14 short:h-14 short:mb-1 rounded-full object-cover border-2 border-white/20 shadow-[0_5px_15px_rgba(0,0,0,0.5)]"
+                        />
+                    ) : null}
                 </div>
             )}
 
             {/* Controls Bar */}
-            <div className="absolute bottom-0 w-full bg-[#1a1a1a]/95 backdrop-blur-xl border-t border-white/10 p-4 z-30 pb-safe">
+            <div className="sully-side-bleed shrink-0 bg-[#1a1a1a]/95 backdrop-blur-xl border-t border-white/10 p-4 short:pt-2 z-30 pb-safe">
+                {(hasLecture || !!currentText) && <GenerationStatus generation={teachGen} onRetry={teachCurrent} layout="inline" tone="dark" className="mb-3" />}
+                <GenerationStatus generation={askGen} onRetry={() => { void handleAskQuestion(); }} layout="inline" tone="dark" className="mb-3" text={{ lead: '脑壳痛... 回答不出来了。' }} />
+                <GenerationStatus generation={quizGen} onRetry={() => { void generateQuiz(); }} layout="inline" tone="dark" className="mb-3" />
                 <div className="flex gap-3">
-                    {classroomState === 'teaching' || isTyping ? (
-                        <div className="w-full h-12 flex items-center justify-center text-white/50 text-sm animate-pulse font-mono tracking-widest">
+                    {teachGen.running || askGen.running ? null : isTyping ? (
+                        <div className="w-full h-12 flex items-center justify-center text-white/60 text-sm animate-pulse font-mono tracking-widest">
                             LECTURING...
                         </div>
                     ) : classroomState === 'finished' ? (
@@ -2547,11 +1970,13 @@ Answer in character. Be helpful, clear, and exam-focused. Use Markdown.`;
                             <input 
                                 value={userQuestion}
                                 onChange={e => setUserQuestion(e.target.value)}
+                                onKeyDown={e => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) void handleAskQuestion(); }}
                                 placeholder="输入你的问题..."
                                 className="flex-1 bg-transparent px-4 py-2 text-white text-sm outline-none placeholder:text-white/30"
                                 autoFocus
                             />
-                            <button onClick={handleAskQuestion} className="bg-emerald-500 text-white px-5 py-2 rounded-xl text-xs font-bold ml-2 shadow-sm">发送</button>
+                            <button onClick={() => { askRecords.delete(viewKey); askGen.dismiss(); setUserQuestion(''); setClassroomState('idle'); }} className="min-h-[40px] px-3 text-xs text-white/60">取消</button>
+                            <button onClick={() => { void handleAskQuestion(); }} disabled={!userQuestion.trim()} className="min-h-[40px] bg-emerald-500 text-white px-5 rounded-xl text-xs font-bold ml-1 shadow-sm disabled:opacity-40">发送</button>
                         </div>
                     ) : (
                         <>
@@ -2587,7 +2012,7 @@ Answer in character. Be helpful, clear, and exam-focused. Use Markdown.`;
                     </div>
 
                     <div>
-                        <label className="text-[10px] font-bold text-slate-400 uppercase mb-2 block">题型选择</label>
+                        <label className="text-xs font-bold text-slate-500 uppercase mb-2 block">题型选择</label>
                         <div className="flex flex-wrap gap-2">
                             {([['choice', '选择题'], ['true_false', '判断题'], ['fill_blank', '填空题']] as const).map(([val, label]) => {
                                 const isOn = quizTypes.includes(val);
@@ -2601,14 +2026,15 @@ Answer in character. Be helpful, clear, and exam-focused. Use Markdown.`;
                     </div>
 
                     <div>
-                        <label className="text-[10px] font-bold text-slate-400 uppercase mb-2 block">题目数量: {quizCount}</label>
+                        <label className="text-xs font-bold text-slate-500 uppercase mb-2 block">题目数量: {quizCount}</label>
                         <input type="range" min={3} max={15} value={quizCount} onChange={e => setQuizCount(Number(e.target.value))} className="w-full accent-amber-500" />
-                        <div className="flex justify-between text-[10px] text-slate-400 mt-1">
+                        <div className="flex justify-between text-[11px] text-slate-500 mt-1">
                             <span>3题</span><span>15题</span>
                         </div>
                     </div>
                 </div>
             </Modal>
+            {confirmDialog}
         </div>
     );
 };

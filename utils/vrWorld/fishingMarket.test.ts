@@ -70,7 +70,7 @@ describe('local fishing economy',()=>{
     it('rejects self purchase, missing goods and insufficient balance without changes',()=>{
         const s=M.createListing(M.addCatchToState(init(),fish()),a,fish(),1001,'',now);const snapshot=JSON.stringify(s);
         expect(()=>M.buyListing(s,s.listings[0].id,b,now)).toThrow('余额');expect(()=>M.buyListing(s,s.listings[0].id,a,now)).toThrow('自己');
-        expect(()=>M.buyListing({...s,inventory:[]},s.listings[0].id,b,now)).toThrow('没有');expect(JSON.stringify(s)).toBe(snapshot);
+        expect(()=>M.buyListing({...s,inventory:[]},s.listings[0].id,b,now)).toThrow('卖家已没有');expect(JSON.stringify(s)).toBe(snapshot);
     });
     it('comments never pay, tips pay responder to poster and retain full archive',()=>{
         let s=M.createRequest(init(),a,undefined,'给我钱',50,'我是宇宙之王',now,'tip','神秘人');const id=s.requests[0].id;
@@ -140,6 +140,22 @@ describe('local fishing economy',()=>{
         s=M.handleCollection(s,a,'f0','release',now);expect(M.addCatchToState(s,fish(a,'f0')).inventory).toHaveLength(259);
         localStorage.setItem(M.FISHING_MARKET_STORAGE_KEY,'broken');expect(()=>M.readFishingMarketState()).toThrow();expect(localStorage.getItem(M.FISHING_MARKET_STORAGE_KEY)).toBe('broken');
         expect(()=>M.saveFishingMarketState(s,{setItem:()=>{throw Error('full');}})).toThrow('full');
+    });
+    it('收鱼写入超限时保留原档，空间恢复后仍能正常收鱼',async()=>{
+        const saved=JSON.stringify(init());
+        let value=saved;
+        const storage={getItem:()=>value,setItem:(_key:string,next:string)=>{
+            if (next.length>saved.length) throw new DOMException('The quota has been exceeded.','QuotaExceededError');
+            value=next;
+        }};
+        const collect=(s:M.FishingMarketState)=>M.addCatchToState(s,fish());
+        await expect(M.mutateFishingMarket(collect,storage)).rejects.toMatchObject({
+            name:'QuotaExceededError',message:expect.stringContaining('未写入'),
+        });
+        expect(value).toBe(saved);
+        storage.setItem=(_key,next)=>{value=next;};
+        await M.mutateFishingMarket(collect,storage);
+        expect(M.readFishingMarketState(storage).inventory).toHaveLength(1);
     });
     it('serializes competing buyers, only one pays and no lost update',async()=>{
         const s=M.createListing(M.addCatchToState(init(),fish()),a,fish(),15);M.saveFishingMarketState(s);

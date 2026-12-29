@@ -1,0 +1,1079 @@
+[
+  {
+    "id": "halloween-furniture",
+    "name": "万圣节家具包",
+    "description": "12 件家具与预览图",
+    "revision": "232d0c0af2424abc6d03013b25422f0b63352684ebde6ac66722f1f72f601733",
+    "bytes": 4599475,
+    "files": [
+      {
+        "path": "room3d/halloween_bat_pumpkin_clock.glb",
+        "bytes": 330232,
+        "sha256": "090765d1d7abbff69b49bf1b443b3c208d3a1be93880c84589c6265b3977d800",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/halloween_bat_rug.glb",
+        "bytes": 290508,
+        "sha256": "dee2bc7f212927c9055241a2f40dae066bad6540a239b6ad58a0a171e9f9f8b6",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/halloween_bat_sofa.glb",
+        "bytes": 450792,
+        "sha256": "44784864c8807dbaa8acfaa7732e4d77744e60f2bc3dced46c7715f07e59e09f",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/halloween_cat_ear_mirror.glb",
+        "bytes": 313324,
+        "sha256": "2b17976d87d722f4fa6224c66fd07d9dd9069af86a2b247c356c91d931417bd4",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/halloween_cauldron_planter.glb",
+        "bytes": 332524,
+        "sha256": "81fb9a8cb49ae71a93153a59313ad6ffc44956d60ecb7f528a56111fe98d2423",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/halloween_coffin_coffee_table.glb",
+        "bytes": 304204,
+        "sha256": "122a8be8670364b851e6a660d8481fe51b0007674d435d6b16d8334fc6a51792",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/halloween_ghost_floor_lamp.glb",
+        "bytes": 312952,
+        "sha256": "a75d4892334dbd1ce7949a989b404ee2d0c58b9dfefa2737adfbf24aaf3aa286",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/halloween_gothic_curtain_window.glb",
+        "bytes": 583256,
+        "sha256": "ec934812ac8acfbc1a27fa1879753fc74c67a9681062b66a9d393f0fb1d3587b",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/halloween_haunted_fireplace.glb",
+        "bytes": 529716,
+        "sha256": "609abed225cba801ae22e221f37e589f2bdafd00a871271e47d04ac43b5b4db7",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/halloween_potion_bookcase.glb",
+        "bytes": 470072,
+        "sha256": "83dbe706f82bfd226809a79d033e45a825ad642b7bc7b7d26823ca464abff18c",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/halloween_pumpkin_armchair.glb",
+        "bytes": 355744,
+        "sha256": "33b67fa1c874591b57d7a7c92f24077730ecddc7cf826ac82b1c122bed280b02",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/halloween_pumpkin_lantern.glb",
+        "bytes": 248496,
+        "sha256": "5ef9c6eccbb370b0da6b4b889b6f6c15be3b3f263427e1e1b6ef84ee7b66d6d0",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/thumbnails/halloween_bat_pumpkin_clock.png",
+        "bytes": 3725,
+        "sha256": "d68c11fbcbb2b2a463e46dfdc6864fc85bcc4880c78b6674f8b888ed7c2b3132",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/thumbnails/halloween_bat_rug.png",
+        "bytes": 5417,
+        "sha256": "4564d1c8180ef3548237ab18a84092be409381c7e9a6cc8babd6d9e5f6ce3082",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/thumbnails/halloween_bat_sofa.png",
+        "bytes": 6664,
+        "sha256": "a318c5390e28519cfedc3532b6264c18ce0b85df1a30b48eef50a5d285777632",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/thumbnails/halloween_cat_ear_mirror.png",
+        "bytes": 5262,
+        "sha256": "9580382c2710d0b159564289ed35d3b1de71159992a3fd7a68a9f657eccfd77b",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/thumbnails/halloween_cauldron_planter.png",
+        "bytes": 7358,
+        "sha256": "f93ce10c24919bd658599960cbb471d0c33e58a9a378f3c40bb850de32b02b85",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/thumbnails/halloween_coffin_coffee_table.png",
+        "bytes": 5244,
+        "sha256": "5a1692870595b07c32a2dffe5cd8ae9f2d3e440171a5493dd775f724222f1fd0",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/thumbnails/halloween_ghost_floor_lamp.png",
+        "bytes": 3918,
+        "sha256": "bc72455b90f201fe81c9add35dbd499cd81159496a1ec0cbc1a656781dd0a818",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/thumbnails/halloween_gothic_curtain_window.png",
+        "bytes": 7648,
+        "sha256": "55ceb52951a962e57c41378f56085ab5b120d331be0331fee8231c29db33374a",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/thumbnails/halloween_haunted_fireplace.png",
+        "bytes": 9806,
+        "sha256": "1c6cfa26249019c1d0e146d29ac7f3d4ce1e415764cdb1679bbabde79eb57928",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/thumbnails/halloween_potion_bookcase.png",
+        "bytes": 6172,
+        "sha256": "ccc770526e76079067e8757ebc809c1c07d54b87a2a04afc66c2a56e39a39277",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/thumbnails/halloween_pumpkin_armchair.png",
+        "bytes": 10119,
+        "sha256": "2069850dea6f0455ddd3df10a6db13d2430b27e1c08705f04e1d50ec1077b57f",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/thumbnails/halloween_pumpkin_lantern.png",
+        "bytes": 6322,
+        "sha256": "b0af7dc75d231a75c7f07824c2bfa169d756e8b8de135960db7598b23831c2ac",
+        "dependencies": []
+      }
+    ]
+  },
+  {
+    "id": "halloween-wardrobe",
+    "name": "万圣节服装包",
+    "description": "25 件服装、共用贴图与预览图",
+    "revision": "46def5c598c4c130cf5e60a95812c4a0fbcc8cd4ce0366b3a997069c1c0781c5",
+    "bytes": 11666541,
+    "files": [
+      {
+        "path": "room3d/wardrobe/halloween-apprentice-apron.glb",
+        "bytes": 139736,
+        "sha256": "b47e66ddde8d4466827cc42ea12d938fc53f1368582f7aaebd513ecdd3c19ccc",
+        "dependencies": [
+          "room3d/wardrobe/halloween-texture-78071d744724.jpg"
+        ]
+      },
+      {
+        "path": "room3d/wardrobe/halloween-apprentice-boots.glb",
+        "bytes": 164456,
+        "sha256": "e1d0ed3326dbd1d98d12abe32941a18c190a5f55c5795e363cf0dfbc12c89691",
+        "dependencies": [
+          "room3d/wardrobe/halloween-texture-78071d744724.jpg"
+        ]
+      },
+      {
+        "path": "room3d/wardrobe/halloween-apprentice-cap.glb",
+        "bytes": 121768,
+        "sha256": "ed7196245dc3020e185a540c400f7907327c4dd8904905f93f6aee4496877d37",
+        "dependencies": [
+          "room3d/wardrobe/halloween-texture-78071d744724.jpg"
+        ]
+      },
+      {
+        "path": "room3d/wardrobe/halloween-apprentice-coat.glb",
+        "bytes": 291536,
+        "sha256": "3e81dd35f39f5c7258ec7a67eb5d595edff0e5d3a6303ba8107a54a0efc838c2",
+        "dependencies": [
+          "room3d/wardrobe/halloween-texture-78071d744724.jpg"
+        ]
+      },
+      {
+        "path": "room3d/wardrobe/halloween-apprentice-shorts.glb",
+        "bytes": 72268,
+        "sha256": "d6b7f2c225e3848f6340fd37028172c932a5e7c47927a2ed81163491aaef5474",
+        "dependencies": [
+          "room3d/wardrobe/halloween-texture-78071d744724.jpg"
+        ]
+      },
+      {
+        "path": "room3d/wardrobe/halloween-apprentice-socks.glb",
+        "bytes": 21208,
+        "sha256": "0846f538a55a1ac093f65881d08bb63a2ae5a3ca58819b6eba0535bd51ec3866",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/halloween-count-boots.glb",
+        "bytes": 137608,
+        "sha256": "fa506f45ce99a6c97ac07b8f72663a78602f523344bffad1fe61018cc4ea2f77",
+        "dependencies": [
+          "room3d/wardrobe/halloween-texture-31ee4b62cd29.jpg"
+        ]
+      },
+      {
+        "path": "room3d/wardrobe/halloween-count-cravat.glb",
+        "bytes": 115196,
+        "sha256": "602e3e2742510fbede419d8ca076997df40b8cc99f870619a198815e326bca46",
+        "dependencies": [
+          "room3d/wardrobe/halloween-texture-31ee4b62cd29.jpg"
+        ]
+      },
+      {
+        "path": "room3d/wardrobe/halloween-count-tailcoat.glb",
+        "bytes": 360416,
+        "sha256": "22c94816c1727185ea709b6b8ca949a803ffd7ec75310ba9aba282847ad9c817",
+        "dependencies": [
+          "room3d/wardrobe/halloween-texture-31ee4b62cd29.jpg"
+        ]
+      },
+      {
+        "path": "room3d/wardrobe/halloween-count-trousers.glb",
+        "bytes": 90588,
+        "sha256": "91491b3bc7a788554a405596be132833e7952f2b1ba69a1dfc801cf748c5ffd0",
+        "dependencies": [
+          "room3d/wardrobe/halloween-texture-31ee4b62cd29.jpg"
+        ]
+      },
+      {
+        "path": "room3d/wardrobe/halloween-count-waistcoat.glb",
+        "bytes": 47876,
+        "sha256": "1fbba02ad1b3f49b73f8d0c5d273d8b445cc061060470d789cbe5b0aad41bd09",
+        "dependencies": [
+          "room3d/wardrobe/halloween-texture-31ee4b62cd29.jpg"
+        ]
+      },
+      {
+        "path": "room3d/wardrobe/halloween-ghost-hooded-top.glb",
+        "bytes": 638240,
+        "sha256": "c611aa6f6f1fc8e0d3a99bf256eb940f949b6c1fad72e9cadbc5a05e968de8cf",
+        "dependencies": [
+          "room3d/wardrobe/halloween-texture-3ae783e5b0e4.jpg"
+        ]
+      },
+      {
+        "path": "room3d/wardrobe/halloween-ghost-shoes.glb",
+        "bytes": 220976,
+        "sha256": "762c4f7a4e0795ce22c05d0e2107c07d868b7c48eb5d8492224767d9c12e04d7",
+        "dependencies": [
+          "room3d/wardrobe/halloween-texture-e12f422048ae.jpg"
+        ]
+      },
+      {
+        "path": "room3d/wardrobe/halloween-ghost-shorts.glb",
+        "bytes": 170636,
+        "sha256": "7e4564576ae5b44c7f3ae24af5f67a7ee99928896c81afdbe0b2c6464f5b6892",
+        "dependencies": [
+          "room3d/wardrobe/halloween-texture-1dbb8a57342a.jpg"
+        ]
+      },
+      {
+        "path": "room3d/wardrobe/halloween-ghost-socks.glb",
+        "bytes": 21944,
+        "sha256": "39a7e0f5283de4a8a7b14608d8eea86edffed1c4101f1b9b6c857a36b42437af",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/halloween-pumpkin-boots.glb",
+        "bytes": 97360,
+        "sha256": "1e79294bcaa2e6b1262b3ffc25fc69db7ce4aaff1d6b00097b06f28afe78a877",
+        "dependencies": [
+          "room3d/wardrobe/halloween-texture-aadd0e185c27.jpg"
+        ]
+      },
+      {
+        "path": "room3d/wardrobe/halloween-pumpkin-hat.glb",
+        "bytes": 192324,
+        "sha256": "309ff4d10944ab7b5e315f14e709cb01dceac38564aca4b6379feb521bbd0221",
+        "dependencies": [
+          "room3d/wardrobe/halloween-texture-aadd0e185c27.jpg"
+        ]
+      },
+      {
+        "path": "room3d/wardrobe/halloween-pumpkin-romper.glb",
+        "bytes": 361328,
+        "sha256": "940cd889028333b1d7b4f87051e352199aaade37a569fed193cadeca41daf38a",
+        "dependencies": [
+          "room3d/wardrobe/halloween-texture-aadd0e185c27.jpg"
+        ]
+      },
+      {
+        "path": "room3d/wardrobe/halloween-pumpkin-sleeves.glb",
+        "bytes": 105876,
+        "sha256": "74b2a04e0e84a73d34db12fb384435613e12ec4419cb48e9c0e21b4fd26b2647",
+        "dependencies": [
+          "room3d/wardrobe/halloween-texture-aadd0e185c27.jpg"
+        ]
+      },
+      {
+        "path": "room3d/wardrobe/halloween-pumpkin-socks.glb",
+        "bytes": 27708,
+        "sha256": "7704eba709a3930ccf33f52ece45d2239b3f78a461fd192a5834729c3d191c11",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/halloween-shorts-shorts.glb",
+        "bytes": 273296,
+        "sha256": "ab059747b66735010d3addae027a48df588c5cca321b239bd4a9765a52ac9fca",
+        "dependencies": [
+          "room3d/wardrobe/halloween-texture-efdfbe3287c0.jpg"
+        ]
+      },
+      {
+        "path": "room3d/wardrobe/halloween-texture-1dbb8a57342a.jpg",
+        "bytes": 191948,
+        "sha256": "1dbb8a57342ae20d6cbad3a5e54df3f1b23a3105e3e623ce74ed0a513ae628b9",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/halloween-texture-31ee4b62cd29.jpg",
+        "bytes": 367542,
+        "sha256": "31ee4b62cd295b963ffb684434ba69aa689a11f18925e455c8ed4afca56b0353",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/halloween-texture-3ae783e5b0e4.jpg",
+        "bytes": 334740,
+        "sha256": "3ae783e5b0e4a8cd74f02610ee411a81efd1adbfd9b009283b47751ee7977280",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/halloween-texture-4db03737518d.jpg",
+        "bytes": 517277,
+        "sha256": "4db03737518d0a8f325056b84f44a4d1ff17cc1953a44205e22df64a23ac7142",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/halloween-texture-78071d744724.jpg",
+        "bytes": 442375,
+        "sha256": "78071d7447244f75893713b45d40f95c15e9456369b8b3776796d5a27df7c338",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/halloween-texture-aadd0e185c27.jpg",
+        "bytes": 441099,
+        "sha256": "aadd0e185c270c22e3e122cc7944e00e19b4ad94162d98c757c8f52c7e8aeb25",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/halloween-texture-e12f422048ae.jpg",
+        "bytes": 241353,
+        "sha256": "e12f422048aebeba511c4ffc61186edaf16f9945b2fad069b84a70e61c1bbe9b",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/halloween-texture-efdfbe3287c0.jpg",
+        "bytes": 277912,
+        "sha256": "efdfbe3287c0a2f2766836a9dd64a059dec11d6b7aef47ec9e0590854f7d24fd",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/halloween-witch-boots.glb",
+        "bytes": 80772,
+        "sha256": "aaf36d6cc2de78b6c41199be73f9967e5b6e07f6883c7a295ead90c916723b1c",
+        "dependencies": [
+          "room3d/wardrobe/halloween-texture-4db03737518d.jpg"
+        ]
+      },
+      {
+        "path": "room3d/wardrobe/halloween-witch-dress.glb",
+        "bytes": 840416,
+        "sha256": "b65a1950b8fc387c3ac08a315f65e0dbf8c3f4b2270da3194456fd465a208da5",
+        "dependencies": [
+          "room3d/wardrobe/halloween-texture-4db03737518d.jpg"
+        ]
+      },
+      {
+        "path": "room3d/wardrobe/halloween-witch-hat.glb",
+        "bytes": 109972,
+        "sha256": "fe780637feb2514f4ca55d3a32177b1e0253db9f35b231435a2597190efa6668",
+        "dependencies": [
+          "room3d/wardrobe/halloween-texture-4db03737518d.jpg"
+        ]
+      },
+      {
+        "path": "room3d/wardrobe/halloween-witch-socks.glb",
+        "bytes": 27052,
+        "sha256": "09a88ea58c052b95430f327e57b96b13024649abcf67f6dc6f73e14c15195644",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/thumbnails/halloween-apprentice-apron.png",
+        "bytes": 186676,
+        "sha256": "3455bfdb96a0302628c0c3d74ffb49cc44777f8d36ab666d13b8fd42729b605a",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/thumbnails/halloween-apprentice-boots.png",
+        "bytes": 227457,
+        "sha256": "c4f403c5195e7fd4609fe05455aef170a5b51fa1c9b1ee1b50046e431ad906b5",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/thumbnails/halloween-apprentice-cap.png",
+        "bytes": 150260,
+        "sha256": "b4638577461e324edc2404e9944ae740281be02cf25cab2afeef2dcea94f8f8a",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/thumbnails/halloween-apprentice-coat.png",
+        "bytes": 180636,
+        "sha256": "52a9bd095ba52a0090c34d926f1aab330774c850baee0b3f3a4f216a9984e07a",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/thumbnails/halloween-apprentice-shorts.png",
+        "bytes": 176739,
+        "sha256": "10cfe7290c1d0f5506eb00a122792b4c235a426c6b249c54901773e246ee18ca",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/thumbnails/halloween-apprentice-socks.png",
+        "bytes": 51381,
+        "sha256": "dce527fff275855c6c43c59064cf8a1815049f3c02e0d33f63249e2d8c9a6922",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/thumbnails/halloween-count-boots.png",
+        "bytes": 205283,
+        "sha256": "3646eba1300cc12cf3edb7afd95fdcdea22863094be651a9d088e2a14167609c",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/thumbnails/halloween-count-cravat.png",
+        "bytes": 206496,
+        "sha256": "882dbfc943d054eb9deec75559dc90de3b537a96db0237b1020efee1ad043d74",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/thumbnails/halloween-count-tailcoat.png",
+        "bytes": 171322,
+        "sha256": "740738460eb59c7dff95fbaf3cea399b604671c45aa9ef08b2d70f5f591569db",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/thumbnails/halloween-count-trousers.png",
+        "bytes": 139484,
+        "sha256": "d3f1e54f03ef8a851c9a432e4338ada6b1c154e9409c62ceee68c890b0d6c65a",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/thumbnails/halloween-count-waistcoat.png",
+        "bytes": 165377,
+        "sha256": "52d48ba3310f25bf7fd0dc6a0d941d9203df5ad3e7268f7f054b3ef34b066faa",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/thumbnails/halloween-ghost-hooded-top.png",
+        "bytes": 165517,
+        "sha256": "d62e85c1b580f58c64c58ebd82d3781bbc220eb9c0d2c7443d7c767ce065a814",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/thumbnails/halloween-ghost-shoes.png",
+        "bytes": 120729,
+        "sha256": "a17b9c7e45f21a4ed9234aed59f68ef579b508afc6ee6986891baba8ea6e3379",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/thumbnails/halloween-ghost-shorts.png",
+        "bytes": 287706,
+        "sha256": "42378d795e991182f3481c511d6b7381e3c4ba5cdd405eb56bd6428ac9dfc7a7",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/thumbnails/halloween-ghost-socks.png",
+        "bytes": 48398,
+        "sha256": "8666ef84a0226d3218be9441a70024cf2d7de3850f5e9dd6c1e236e3ff745fc6",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/thumbnails/halloween-pumpkin-boots.png",
+        "bytes": 185804,
+        "sha256": "08d4af8785522c0f5286ebc5dfab15681c9fda5eac0a4da2dbfd21e4eefd2f76",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/thumbnails/halloween-pumpkin-hat.png",
+        "bytes": 169880,
+        "sha256": "3e1330d656d83a4eb7cfb737bf37b1f10a351738a4339a5f63c3e854a596d99b",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/thumbnails/halloween-pumpkin-romper.png",
+        "bytes": 308671,
+        "sha256": "e67a16337e699d596685bece7342e907b363ac416c401452ef9307ae1adfdeca",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/thumbnails/halloween-pumpkin-sleeves.png",
+        "bytes": 82927,
+        "sha256": "17b794c72a8352ffc5a898e0c9c8da220fa9078d54321dc3e8af73e87fea668c",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/thumbnails/halloween-pumpkin-socks.png",
+        "bytes": 68174,
+        "sha256": "db25153c6cd42550fa1ceb5cf40a03e223c5e55749ffa99335cb6ee2e78ab78e",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/thumbnails/halloween-shorts-shorts.png",
+        "bytes": 296052,
+        "sha256": "0eb4d600ec109bad9f5f76c702e67e9dd4d05a9331c71172c9061a61a6345e9d",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/thumbnails/halloween-witch-boots.png",
+        "bytes": 161129,
+        "sha256": "ac4565b896a6d8c6beaf5c75a713e65f76e7e4b3e1dca0e551db296c014adcc7",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/thumbnails/halloween-witch-dress.png",
+        "bytes": 189819,
+        "sha256": "481a97c1683219e11225f4c424c3ebd5c43dad02e34f8b52321c9abc3115aa70",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/thumbnails/halloween-witch-hat.png",
+        "bytes": 139579,
+        "sha256": "d8494b4125fedcf589b4864cf8c75f35f786032cc3dd441a05da0d3cf152255a",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/thumbnails/halloween-witch-socks.png",
+        "bytes": 36243,
+        "sha256": "481ca12077475b9915fc165193d976bf49d41de071977946e16966c9785e46c6",
+        "dependencies": []
+      }
+    ]
+  },
+  {
+    "id": "christmas",
+    "name": "圣诞素材包",
+    "description": "圣诞小屋的 10 件家具、6 套服装与预览图",
+    "revision": "c230fafc02b64b8768ee7a457860358868689b7c3d5a07425cd1d19bcd7377da",
+    "bytes": 3871660,
+    "files": [
+      {
+        "path": "room3d/christmas_armchair.glb",
+        "bytes": 30440,
+        "sha256": "1d413f7a91de65940ac9882a3833498b5fb4c154dcacbe0d9beba97db7eb654f",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/christmas_bookcase.glb",
+        "bytes": 119968,
+        "sha256": "84c08b43c8b4042d6fcda983893070a056c8614a28a9b18c796ad801f895250f",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/christmas_fireplace.glb",
+        "bytes": 171764,
+        "sha256": "1f81954907d67cebd5f9517571fd702287f95415b62b78a63a921e12e58ae791",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/christmas_gifts.glb",
+        "bytes": 10372,
+        "sha256": "61d2166c1616a20925c01c2f89691ca05e61b280c25eb8da675be5513821b8f8",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/christmas_rug.glb",
+        "bytes": 23780,
+        "sha256": "35bd793538e66c1584b72b027f3d4d76634cadfb85407465b093deb45a7f3ae6",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/christmas_sofa.glb",
+        "bytes": 124180,
+        "sha256": "1edd956304df6b998d1cbc27f1e8f3e18550c48d5349370b1aafa521ba3c40e2",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/christmas_table.glb",
+        "bytes": 26396,
+        "sha256": "256a470e30bef611b301c47bc5cb9103ff1f67ab0c520b415147dcd00a70fca0",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/christmas_tree.glb",
+        "bytes": 144884,
+        "sha256": "994079c027e56d6a512c7b7d0c7c46034f11f51aa4e03df120b22f8a6f91b0a4",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/christmas_window.glb",
+        "bytes": 154168,
+        "sha256": "723bc7774c7609b76a835b0465678e859c1dd83b96c91b81939680ddcba0dcb7",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/christmas_wreath.glb",
+        "bytes": 20908,
+        "sha256": "7c5a0c4ee590367e73294b4dc2309bcf2f24fccc6e7b58d9ce066dbc5de200e1",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/thumbnails/christmas_armchair.png",
+        "bytes": 8757,
+        "sha256": "63f8e0ea179c39503f529b3be4cafb8386175932d3c1719bb2a12d75e9dd4270",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/thumbnails/christmas_bookcase.png",
+        "bytes": 8870,
+        "sha256": "a0f8009bafc2eb0cfa998c214e23f2ba639030af365263e24b6da10e9328f92d",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/thumbnails/christmas_fireplace.png",
+        "bytes": 18765,
+        "sha256": "4ff0d9a375b7b03b5d8ad34db2f0f56f0677276f66e64fc85e1ec4d1cde54779",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/thumbnails/christmas_gifts.png",
+        "bytes": 8663,
+        "sha256": "51a722bcc8a81e2c3599b1b41e7873d309d998c10692ddd3e970fcad85fb29ed",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/thumbnails/christmas_rug.png",
+        "bytes": 5399,
+        "sha256": "727e752352cb96d64fd51b65c43b587707f5676bf901812e3a4d18b86e88bac4",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/thumbnails/christmas_sofa.png",
+        "bytes": 14490,
+        "sha256": "9bb2d85c45cf35e05a37a4da90c78c8675b8a65b8663dbf97518168f77ba573b",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/thumbnails/christmas_table.png",
+        "bytes": 5595,
+        "sha256": "76351897e33b6ceb00ed0d18baf2a6942315cc8e9fcf7b526c87e50f5b333596",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/thumbnails/christmas_tree.png",
+        "bytes": 7195,
+        "sha256": "4d443066974b8b709c3b86071dc0519fd6f8bf71ad8d7591ef4f8a36056d28d4",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/thumbnails/christmas_window.png",
+        "bytes": 18379,
+        "sha256": "162733ada8060aba7ed78ea5e0b61f3ea9546e9db9e415af08979e824757e15a",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/thumbnails/christmas_wreath.png",
+        "bytes": 13270,
+        "sha256": "bacc934fd8a2dbc883f36f7f1f394b28a17e7c86c485df004ffe009ce8496642",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/christmas-antlers.glb",
+        "bytes": 118716,
+        "sha256": "16c97fad9619b3d7bc1e03511dedb15bd02c0d78a12cbcaf87a6075f4d3e17f0",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/christmas-deer.glb",
+        "bytes": 207116,
+        "sha256": "0a56c58f55ceb199719e335165f6ba823f826e38f8c99466d7ecd9d7f8ab07a5",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/noel-berry-bow.glb",
+        "bytes": 40824,
+        "sha256": "47ed82aa720e3942262204eaae11871d6a40ed7cb7d4420360b7d68c134e6de1",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/noel-berry-coat.glb",
+        "bytes": 41736,
+        "sha256": "5c4c8adc4f95b0945f5e365586a2ece7c977b274b3c1058ef5f2abd41abbed5e",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/noel-berry-shoes.glb",
+        "bytes": 46696,
+        "sha256": "53137dce9e64e12cb94eb639a342fe8d0583811cb41358319ef6aabe5c231753",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/noel-berry-skirt.glb",
+        "bytes": 86188,
+        "sha256": "5ae3d91efc9b00ceb224858fe8e796f2fb3bcadb4a48781e19cadd251b57f6e8",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/noel-berry-socks.glb",
+        "bytes": 38756,
+        "sha256": "fbcd5a9c150d76080245fec0734f61964cd7147d6df1ee4364d5f17185ef3a85",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/noel-bridal-bodice.glb",
+        "bytes": 57708,
+        "sha256": "2541fe261bda2d9883d00e71f7490d21442a72bdc382ceea1926214684729ff6",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/noel-bridal-boots.glb",
+        "bytes": 56016,
+        "sha256": "d2f1ed71d5854012eb7e902ae306f1af9ae3e33519738fd49d499a863cf9db89",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/noel-bridal-roses.glb",
+        "bytes": 83104,
+        "sha256": "89058d8d697ad5b678b757432bd42b53a6187e6c8e147d3fa6c5a5a5cee8b0dd",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/noel-bridal-skirt.glb",
+        "bytes": 70320,
+        "sha256": "548a693493304869662e91d1cf25605053758b5f97a0c542ae70da61b6e5c7d8",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/noel-bridal-socks.glb",
+        "bytes": 36576,
+        "sha256": "9ddf2520332a23680e297e13e486d73c2aa7288724b5072127e0b6e6bb8e5d07",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/noel-bridal-star.glb",
+        "bytes": 47656,
+        "sha256": "2f13995da3a242044ca0df5e3423e133978b931b394a7f1d9fcfd02302be7cb8",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/noel-bridal-tiara.glb",
+        "bytes": 64376,
+        "sha256": "395c13a8ad914db0e9ab7f4aeb82126ca5f1c300301c4a3d651cd8fd75cef536",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/noel-candy-bow.glb",
+        "bytes": 14980,
+        "sha256": "91b46b5d5a2c709d7c48a331d8f401c991a5f7835b189dff578e76db5e2a8f37",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/noel-capelet.glb",
+        "bytes": 29900,
+        "sha256": "c67bcbe4ab506e897d162ea55daff055cc7445845de956cb0e388f614a50e18d",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/noel-ceremony-boots.glb",
+        "bytes": 55552,
+        "sha256": "ec6e8fd2b38f9a5c6e4cf898116b2d1f78002702de508ea9ad77488cdfc431b0",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/noel-cranberry.glb",
+        "bytes": 38324,
+        "sha256": "5df039a8ababdf6a27c248c291f0c2339a7638673a678280da60e0feb75d498b",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/noel-guard-socks.glb",
+        "bytes": 29612,
+        "sha256": "25bb2557a0a02f718df61f7eca8a24ebbf6b44fad30c37a9cb9632923c222255",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/noel-holly-antlers.glb",
+        "bytes": 31388,
+        "sha256": "1143b8d3236251c9e38842a259489fbba0803e3dc2b5435973eb04c4ebef261c",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/noel-holly-coat.glb",
+        "bytes": 59108,
+        "sha256": "1ed423ef56c1ddb2a12d0d2183a4694c896295bb1f668195319b5cf54b1bf5c8",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/noel-holly-shoes.glb",
+        "bytes": 35264,
+        "sha256": "0279bd448227dedb88daee88f6e7e174c86a632fe7660c009bb4a27452d58999",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/noel-holly-socks.glb",
+        "bytes": 29460,
+        "sha256": "3b3f9e545a99f46ac1a3593b9ea5e865e45e52b581e9e2c464dfbe59d2ae31b4",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/noel-lace-bow.glb",
+        "bytes": 54416,
+        "sha256": "f988130a10ac8ec7d86784604cdea9005dbead0ff353ac12fa7c3782ec8ce0cb",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/noel-letter-coat.glb",
+        "bytes": 61004,
+        "sha256": "65fe2e777cf8615b55ad096ca544d19b66b1a906af21548eb7e839c788f5a794",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/noel-meringue.glb",
+        "bytes": 39520,
+        "sha256": "fd0f27936958b98401ff5b1dbf48a58078d99afd32adf99561901bbac8ab9f8e",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/noel-mocha.glb",
+        "bytes": 29128,
+        "sha256": "0a4e13c6d567b9fffe6770343e9787e4444edf293b7a17dc5c8e7fadc7d1f381",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/noel-parade-cord.glb",
+        "bytes": 45576,
+        "sha256": "7157325e33ee74bd07908ff2c4a4fe50017fe1772c33d6628f6d1c3f17868fde",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/noel-parade-tails.glb",
+        "bytes": 55148,
+        "sha256": "8fba6db9b9e8cd1de55f5dbc3bdf9fea83b934fffc89a47f4027efe6bcfd5e59",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/noel-parade-tunic.glb",
+        "bytes": 46940,
+        "sha256": "2baf2d85fe044c2ff036ecae1ec8e80f5cada8ec14c895be31228d45f5992716",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/noel-ribbon.glb",
+        "bytes": 15572,
+        "sha256": "02e4b0920245f0ca4a634e50dd8a9b8874462f14c37a4cf9c980ac6fbdba422b",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/noel-snow-cap.glb",
+        "bytes": 41060,
+        "sha256": "71c95e7c93a61cd63e6f7447d0886a5b6859f5ba96082e7f5952368c305367c7",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/noel-waistcoat.glb",
+        "bytes": 31768,
+        "sha256": "07b222ffdc4c6303b1a2bc841aee89a46ff345aad603a9594fcb6bebcc2915c5",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/thumbnails/christmas-antlers.png",
+        "bytes": 61413,
+        "sha256": "690c8797f1190f1c96d29c2459e318ef3fa96b477f759bed97e8b1b49d33a43d",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/thumbnails/christmas-deer.png",
+        "bytes": 62524,
+        "sha256": "b04ae16deefdc6fd5f3ecfc9537d9c2fd86186728e08ace6e12ccdd8f4c510ec",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/thumbnails/noel-berry-bow.png",
+        "bytes": 40705,
+        "sha256": "a80447f56820fd03cc2dd752380b911b7d583001c9b35ae3f80638c971ad4f94",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/thumbnails/noel-berry-coat.png",
+        "bytes": 41714,
+        "sha256": "40833ce349d2a718aa5a04ffbe093f7e9320e166ad68a29e145ca8e096e663f6",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/thumbnails/noel-berry-shoes.png",
+        "bytes": 56098,
+        "sha256": "339168ce74e1898f5ed4e49186e788f98e409902a619eb327b80180087f34aae",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/thumbnails/noel-berry-skirt.png",
+        "bytes": 28252,
+        "sha256": "b78a59efb550e9883aee70329271861bfacb6cf43776a38bfe89ff82bc0d3b9b",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/thumbnails/noel-berry-socks.png",
+        "bytes": 28481,
+        "sha256": "d143ecaba0043cb1311453ed292a48ab3d7ca649d046423e65dc7632905023eb",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/thumbnails/noel-bridal-bodice.png",
+        "bytes": 34562,
+        "sha256": "708615a09f6865defd392d90c1115bfb9a9a4af841b04fd24e0769008cbadafa",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/thumbnails/noel-bridal-boots.png",
+        "bytes": 66708,
+        "sha256": "5ff661796822a8019f3819d45cb5a7b2b495bb0cca3f54d6fc94f72aef9da2d4",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/thumbnails/noel-bridal-roses.png",
+        "bytes": 45852,
+        "sha256": "8ad9ea4c33903281e0c6065010f9e598595809fec525aaf085f7e8271dc8b202",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/thumbnails/noel-bridal-skirt.png",
+        "bytes": 43567,
+        "sha256": "fe553670e5e82cd392db2800e692ed568bd11990c6b580867247b3d4b035c776",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/thumbnails/noel-bridal-socks.png",
+        "bytes": 19875,
+        "sha256": "22e603a97cd46a1866876fde2e473a7acc6c56ab7c9a698d0f420eef316015d8",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/thumbnails/noel-bridal-star.png",
+        "bytes": 26744,
+        "sha256": "556fe9096eced33444c2b9ff11b41d38ef552333f06130c1c81c66b0cc383cc8",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/thumbnails/noel-bridal-tiara.png",
+        "bytes": 65321,
+        "sha256": "16a879afcb6a344a1d501dca5f571a65d15d5622517cce761b119069755a5fc3",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/thumbnails/noel-candy-bow.png",
+        "bytes": 25322,
+        "sha256": "2d004622e47b0dab346625e9e923243d0cb24cfe8e65d6cede80e5918e963908",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/thumbnails/noel-capelet.png",
+        "bytes": 17859,
+        "sha256": "08186cf9a308b1b5c8dd2105fd3c891042c196e82d3ef2bf3c67d07a095df5eb",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/thumbnails/noel-ceremony-boots.png",
+        "bytes": 69975,
+        "sha256": "1501fc864daa7eb4857d52ca049e4f60f16bd9ebd5c917f142046f38c63e5663",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/thumbnails/noel-cranberry.png",
+        "bytes": 20043,
+        "sha256": "ef5c4f9ffb99e1c1167101cc238a0b16bc1b8b4ca74fd3c7d6566efa10135d37",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/thumbnails/noel-guard-socks.png",
+        "bytes": 16958,
+        "sha256": "4c5b4a29428ec5858e9f4e1bedd721b4e51b0a8bc8a6c7387b50482ac3cf4214",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/thumbnails/noel-holly-antlers.png",
+        "bytes": 27954,
+        "sha256": "077df582e3da6cbaa396cd874e3fb150da86d35e758725b73677ac9eed825d09",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/thumbnails/noel-holly-coat.png",
+        "bytes": 41948,
+        "sha256": "0ed625ee9a863279bbbf1711b2ace0a6daaf7a9ee069a0bce7d6cce5b5b6b4e2",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/thumbnails/noel-holly-shoes.png",
+        "bytes": 27653,
+        "sha256": "c36cd1046f6498d38230e9da1a44733ba7b77131739e844ce7e02512856cc9c7",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/thumbnails/noel-holly-socks.png",
+        "bytes": 18239,
+        "sha256": "a31f9a043b1e986639145d4c0d3ed97e201074f38d653b84aa134d3bdb5d0c7c",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/thumbnails/noel-lace-bow.png",
+        "bytes": 34183,
+        "sha256": "0e46ef7188b8d400192930d0bbee27a948ff2bd9a33df6be56ceda52dfa558c0",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/thumbnails/noel-letter-coat.png",
+        "bytes": 37911,
+        "sha256": "f963821d38424fb9de4558ce70b387c70d4f0b13a01a4f12092776525354c5cc",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/thumbnails/noel-meringue.png",
+        "bytes": 24867,
+        "sha256": "0d09dff56b3ec4299cf6bb5c290316509a1e543c443bfee087acf2a7fc097b9b",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/thumbnails/noel-mocha.png",
+        "bytes": 10660,
+        "sha256": "80b46cab8f3a09abcd8abefce29cc40377759ceef166e261807cd5f4aff7a3ec",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/thumbnails/noel-parade-cord.png",
+        "bytes": 45939,
+        "sha256": "d6af0f0d37a15754f289e130508ebd6f176d62df60e766ef649fc242a130d2f3",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/thumbnails/noel-parade-tails.png",
+        "bytes": 37093,
+        "sha256": "6b9ae6c02a1ecd0cb63c2dfb6a26086f425b2569cc179d3ad758af63b6a46e65",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/thumbnails/noel-parade-tunic.png",
+        "bytes": 32909,
+        "sha256": "84f40db1244457269ccb370a2a62d963984fea92704b49fbeb35278e40e86fe1",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/thumbnails/noel-ribbon.png",
+        "bytes": 22075,
+        "sha256": "2002b30401f26df255f75de9a1a2b19096801868034549622c3c0d5474f58b20",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/thumbnails/noel-snow-cap.png",
+        "bytes": 36765,
+        "sha256": "b3c0d248a8da1ddd2c40cbab367ee14a6ff6e063b5c26fcea159e13fe6590aa5",
+        "dependencies": []
+      },
+      {
+        "path": "room3d/wardrobe/thumbnails/noel-waistcoat.png",
+        "bytes": 25740,
+        "sha256": "cc8d16cc197a73091117ff9747202030a85e9d31375d3dfe9501e30fa2260a51",
+        "dependencies": []
+      }
+    ]
+  }
+]

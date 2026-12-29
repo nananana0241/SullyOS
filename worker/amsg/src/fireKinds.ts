@@ -16,13 +16,22 @@
 
 import { readTaskKind } from '../../../utils/amsgTaskKinds';
 import { PLATE_CONSOLIDATE_KIND } from '../../../utils/amsgPlateJob';
+import { CLOUD_GEN_KIND, type CloudGenMessage } from '../../../utils/amsgCloudGenJob';
 import { plateConsolidateHandler } from './plateFire';
+import { cloudGenHandler } from './cloudGenFire';
+import { reproductionHandler } from './reproduction';
 
 /** client_state 的写入口（value 传 null 即删除该 key）。 */
 export type KindWriteState = (
   namespace: string,
   entries: Array<{ key: string; value: string | null; updatedAt?: number }>,
 ) => Promise<{ upserted: number; skipped: number; deleted: number }>;
+
+/** 本次触发的不可变附件（amsg:attachments），返回放进结果里的完整引用。 */
+export type KindStoreAttachment = (
+  value: string,
+  options?: { owner?: { type: string; id: string }; kind?: string },
+) => Promise<{ version: 1; namespace: string; key: string; taskUuid: string; occurrenceMs: number; expiresAt: number }>;
 
 /**
  * handler 用得上的那部分 fire ctx。
@@ -36,8 +45,9 @@ export interface KindFireCtx {
     uuid?: string | null;
     metadata?: Record<string, unknown>;
   };
-  readState: (namespace: string) => Promise<Array<{ key: string; value: string }>>;
+  readState: (namespace: string, options?: { key?: string; keys?: string[] }) => Promise<Array<{ key: string; value: string }>>;
   writeState?: KindWriteState;
+  storeAttachment?: KindStoreAttachment;
   now: Date;
   scratch: Record<string, unknown>;
 }
@@ -51,6 +61,8 @@ export interface KindSessionCtx {
   llmResponse?: unknown;
   scratch?: Record<string, unknown>;
   writeState?: KindWriteState;
+  /** 存一份附件，结果里只带引用（大于推送上限的产物走这里）。老部署上不存在。 */
+  storeAttachment?: KindStoreAttachment;
   /**
    * 往客户端送一条**不是聊天内容**的结果（amsg-server 2.6.0-next.21+）。
    * 一条结果落进服务端收件箱（到达的保证）+ 视通知策略发一条 Web Push（及时性）。
@@ -63,15 +75,16 @@ export interface KindSessionCtx {
 export type KindFirePlan =
   | { skip: true; reason: string }
   | {
-      messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>;
+      messages: CloudGenMessage[];
       /** 跨到 onLLMOutput 的上下文，库把它原样挂在 scratch 上带过去 */
       state: unknown;
       /** 这一次 fire 单独放宽超时（要同步调 claimLeaseMs 的那个值，库自己管） */
       totalTimeoutMs?: number;
     };
 
-/** LLM 回来这一步的结论。非聊天任务不发聊天正文，所以只用得上 skip-push。 */
-export type KindDecision = { decision: 'skip-push'; reason: string };
+/** LLM 回来这一步的结论；诊断消息用正式推送，其他后台产物通常走 emitResult。 */
+export type KindDecision = { decision: 'skip-push'; reason: string }
+  | { decision: 'finish'; pushPayloads: Array<Record<string, unknown>> };
 
 export interface FireKindHandler {
   /**
@@ -107,7 +120,11 @@ export interface FireKindHandler {
  */
 export const FIRE_KIND_HANDLERS: Record<string, FireKindHandler> = Object.assign(
   Object.create(null) as Record<string, FireKindHandler>,
-  { [PLATE_CONSOLIDATE_KIND]: plateConsolidateHandler },
+  {
+    [PLATE_CONSOLIDATE_KIND]: plateConsolidateHandler,
+    [CLOUD_GEN_KIND]: cloudGenHandler,
+    diagnostic: reproductionHandler,
+  },
 );
 
 /** 挂在 scratch 上跨 hook 传递的键。 */

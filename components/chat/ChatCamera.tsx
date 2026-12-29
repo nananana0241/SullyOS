@@ -6,7 +6,9 @@ import { createCameraAnalytics } from '../../utils/cameraAnalytics';
 import type { CharacterProfile } from '../../types';
 import { cameraStickerSources, type CameraStickerGroup, type CameraStickerSource } from '../../utils/cameraStickerSources';
 import TokenImg from '../os/TokenImg';
+import Switch from '../os/Switch';
 import { getBlobForRef, isBlobRef } from '../../utils/blobRef';
+import { resolveBuiltinSullyAssetUrl } from '../../utils/builtinSullyAssets';
 import { lightCameraSticker, trimCameraSticker } from '../../utils/cameraLighting';
 import { applyCameraPhotoEffects, CAMERA_FILTERS, DEFAULT_CAMERA_EFFECTS } from '../../utils/cameraPhotoEffects';
 import { CAMERA_DECORATIONS } from '../../utils/cameraDecorations';
@@ -15,6 +17,7 @@ import { CAMERA_FRAMES as FRAMES, cameraFrameLayout, drawCameraFrame } from '../
 import { CameraStickerGesture, type StickerTransform } from '../../utils/cameraStickerGesture';
 import { cameraCaptureLayout, cameraIsPortrait } from '../../utils/cameraCapture';
 import { createCameraPreview } from '../../utils/cameraPreview';
+import { IS_PACKAGED_APP } from '../../utils/iosPackage';
 import { applyCameraZoom, cameraZoomRange, type CameraZoom } from '../../utils/cameraZoom';
 
 const Live2DAvatarCanvas = lazy(() => import('../call/Live2DAvatarCanvas'));
@@ -26,7 +29,9 @@ export default function ChatCamera({ onClose, onGallery, onCapture, character }:
 }) {
     const [mode, setMode] = useState<'choose' | 'camera'>('choose');
     const [trackCamera] = useState(createCameraAnalytics);
-    const openGallery = () => { trackCamera('gallery'); onGallery(); };
+    // 转交浏览器原生文件选择器时不恢复旧焦点，避免与系统选图器抢焦点或重新聚焦输入框收起工具栏。
+    const restoreFocusRef = useRef(true);
+    const openGallery = () => { restoreFocusRef.current = false; trackCamera('gallery'); onGallery(); };
     const [facing, setFacing] = useState<'user' | 'environment'>('environment');
     const [portrait, setPortrait] = useState(cameraIsPortrait);
     const [viewfinder, setViewfinder] = useState({ width: 0, height: 0 });
@@ -74,7 +79,7 @@ export default function ChatCamera({ onClose, onGallery, onCapture, character }:
     const preview = useMemo(() => createCameraPreview({
         video: () => video.current,
         getUserMedia: constraints => {
-            if (!navigator.mediaDevices?.getUserMedia) return Promise.reject(new Error('当前环境无法使用站内相机，请使用 HTTPS 浏览器打开。'));
+            if (!navigator.mediaDevices?.getUserMedia) return Promise.reject(new Error(IS_PACKAGED_APP ? '当前设备无法使用相机。' : '当前环境无法使用站内相机，请使用 HTTPS 浏览器打开。'));
             return navigator.mediaDevices.getUserMedia(constraints);
         },
         ready: setReady, error: setError, status: setCameraStatus, track: setCameraTrack, portrait: cameraIsPortrait,
@@ -125,7 +130,7 @@ export default function ChatCamera({ onClose, onGallery, onCapture, character }:
         zoomQueue.current = zoomQueue.current.catch(() => {}).then(async () => {
             if (cameraTrack.readyState !== 'live' || currentCameraTrack.current !== cameraTrack) return;
             try { await applyCameraZoom(cameraTrack, value); if(currentCameraTrack.current === cameraTrack) setZoom(current => ({ ...current, value })); }
-            catch { if(currentCameraTrack.current === cameraTrack) setError('这个镜头无法调整变焦，请切换镜头或重试。'); }
+            catch { if(currentCameraTrack.current === cameraTrack) setError('当前镜头无法调整变焦，请切换镜头或重试。'); }
         });
     };
 
@@ -173,7 +178,7 @@ export default function ChatCamera({ onClose, onGallery, onCapture, character }:
         alive.current = true;
         const previous = document.activeElement as HTMLElement | null;
         dialog.current?.focus();
-        return () => { alive.current = false; stop(); previous?.focus(); const pending = gpu.current; gpu.current = null; void pending?.then(renderer => renderer.destroy()).catch(() => {}); };
+        return () => { alive.current = false; stop(); if (restoreFocusRef.current) previous?.focus(); const pending = gpu.current; gpu.current = null; void pending?.then(renderer => renderer.destroy()).catch(() => {}); };
     }, []);
 
     useEffect(() => {
@@ -297,7 +302,7 @@ export default function ChatCamera({ onClose, onGallery, onCapture, character }:
         let localUrl: string | undefined;
         try {
             const image = new window.Image(); image.crossOrigin = 'anonymous';
-            let sourceUrl = item.image;
+            let sourceUrl = resolveBuiltinSullyAssetUrl(item.image) ?? item.image;
             if (isBlobRef(sourceUrl)) {
                 const blob = await getBlobForRef(sourceUrl);
                 if (!blob) throw new Error('贴纸素材已丢失');
@@ -314,7 +319,7 @@ export default function ChatCamera({ onClose, onGallery, onCapture, character }:
             ctx.drawImage(image, 0, 0, source.width, source.height);
             addImage(source, item.name, decoration); setSourcePicker(false);
             trackCamera(uploaded ? 'upload' : decoration ? 'decoration' : 'stickers');
-        } catch { if (alive.current) setError('无法读取图片，请换一张浏览器支持的图片重试；远程图片需要允许跨域读取。'); }
+        } catch { if (alive.current) setError('无法读取图片，请更换为受支持的图片后重试；远程图片需要允许跨域读取。'); }
         finally { if (localUrl) URL.revokeObjectURL(localUrl); if (alive.current) setLoadingSticker(false); }
     };
     const uploadSticker = async (file?: File) => {
@@ -414,7 +419,7 @@ export default function ChatCamera({ onClose, onGallery, onCapture, character }:
                         <button type="button" disabled={loadingSticker || stickers.length >= 12} onClick={() => stickerUpload.current?.click()}><ImageSquare size={18} />上传图片</button>
                         {sources.length > 0 && <button type="button" aria-expanded={sourcePicker} disabled={loadingSticker || stickers.length >= 12} onClick={() => { setSourcePicker(v => !v); setLivePreview(false); }}>{loadingSticker ? '读取中…' : '角色贴纸'}</button>}
                         {liveConfig && <button type="button" disabled={stickers.length >= 12} onClick={() => { setLivePreview(v => !v); setLiveReady(false); }}>Live2D</button>}
-                        {active?.image && <label><input type="checkbox" checked={!!active.light} onChange={e => { if (e.target.checked) trackCamera('lighting'); updateSticker({ light: e.target.checked }); }} />匹配环境光</label>}
+                        {active?.image && <label><Switch size="sm" checked={!!active.light} onChange={next => { if (next) trackCamera('lighting'); updateSticker({ light: next }); }} />匹配环境光</label>}
                     </div>
                     {sourcePicker && <div className="chat-camera-source-picker">
                         <select aria-label="贴纸来源" value={shownGroup} onChange={e => setSourceGroup(e.target.value as CameraStickerGroup)}>{sourceGroups.map(group => <option key={group}>{group}</option>)}</select>

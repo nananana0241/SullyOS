@@ -1,5 +1,7 @@
 import {createLocalId} from '../../utils/localId.js';
-import {normalizePetLife} from './petState.js';
+import {activityTheme} from './activityThemes.js';
+import {normalizeRomanticPairs,normalizeUserRomanceDisabledIds} from './homeRomance';
+import {migratePetColors,normalizePetLife} from './petState.js';
 import {furnitureGroup,dockCandidates,dockSlots,isDockChair,isDockTable} from './furnitureDock.js';
 import {validateFinishes} from './finishes.js';
 import {ROOM_HALF,ROOM_SIZE_VERSION,MAX_BUILDING_LENGTH,migrateRoomSize} from './dimensions.js';
@@ -22,11 +24,16 @@ function addStarterProps(room,catalog){
 export function validateHome(raw,catalog){
  if(!raw||raw.version!==1||!Array.isArray(raw.rooms)||raw.rooms.length<1||raw.rooms.length>24)throw Error('小屋存档格式不正确');
  raw=structuredClone(raw);
- if(raw.roomSizeVersion!=null&&![1,ROOM_SIZE_VERSION].includes(raw.roomSizeVersion))throw Error('不支持这个房间尺寸版本');
+ if(raw.romanticPairs!==undefined)raw.romanticPairs=normalizeRomanticPairs(raw.romanticPairs);
+ if(raw.userRomanceDisabledIds!==undefined)raw.userRomanceDisabledIds=normalizeUserRomanceDisabledIds(raw.userRomanceDisabledIds);
+ if(raw.socialMemberIds!==undefined){if(!Array.isArray(raw.socialMemberIds)||raw.socialMemberIds.some(id=>typeof id!=='string'||!id))throw Error('小屋邀请名单格式不正确');raw.socialMemberIds=[...new Set(raw.socialMemberIds)].slice(0,3);}
+ if(raw.roomSizeVersion!=null&&![1,ROOM_SIZE_VERSION].includes(raw.roomSizeVersion))throw Error('不支持此房间尺寸版本');
  const assets=new Set(catalog.map(a=>a.id)),cells=new Set(),ids=new Set();
  for(const r of raw.rooms){
   if(typeof r.id!=='string'||ids.has(r.id)||typeof r.name!=='string'||r.name.length>40||![r.x,r.z,r.level].every(Number.isInteger)||Math.abs(r.x)>12||Math.abs(r.z)>12||r.level<0||r.level>5)throw Error('房间信息不正确');
   ids.add(r.id);const key=[r.x,r.z,r.level].join();if(cells.has(key))throw Error('房间位置重复');cells.add(key);
+  if(r.fixedPalette!=null&&!activityTheme(r.fixedPalette))throw Error('房间主题配色不正确');
+  if(r.activityRoom!=null&&(!activityTheme(r.activityRoom)||r.level!==0||raw.rooms.filter(v=>v.activityRoom===r.activityRoom).length!==1))throw Error('活动别馆信息不正确');
   if(!/^#[0-9a-f]{6}$/i.test(r.wall)||!Array.isArray(r.items)||r.items.length>100)throw Error('房间内容不正确');
   for(const part of ['trim','floor'])if(r[part]!=null&&!/^#[0-9a-f]{6}$/i.test(r[part]))throw Error('房屋颜色不正确');
   validateFinishes(r);
@@ -34,13 +41,17 @@ export function validateHome(raw,catalog){
    if(i.assetId==='wooden_window_left'&&assets.has('wooden_window')){i.assetId='wooden_window';i.rotation=(i.rotation+90)%360;}
    if(typeof i.id!=='string'||ids.has(i.id)||!assets.has(i.assetId)||i.assetId==='shell'||![i.x,i.y,i.z,i.rotation].every(Number.isFinite)||Math.abs(i.x)>8||Math.abs(i.z)>8||i.y<-.5||i.y>8||![0,90,180,270].includes(i.rotation)||typeof i.stored!=='boolean'||i.color!==null&&!/^#[0-9a-f]{6}$/i.test(i.color))throw Error('家具信息不正确');
    ids.add(i.id);
-   if(i.materialColors!=null){const allowed=new Set((catalog.find(a=>a.id===i.assetId)?.colorParts||[]).map(p=>p.material));if(typeof i.materialColors!=='object'||Array.isArray(i.materialColors)||Object.entries(i.materialColors).some(([name,color])=>!allowed.has(name)||typeof color!=='string'||!/^#[0-9a-f]{6}$/i.test(color)))throw Error('家具局部配色不正确');}
+   if(i.materialColors!=null){
+    const asset=catalog.find(a=>a.id===i.assetId),allowed=new Set((asset.colorParts||[]).map(p=>p.material));
+    if(asset.petSpecies)i.materialColors=migratePetColors(asset,i.materialColors);
+    if(typeof i.materialColors!=='object'||Array.isArray(i.materialColors)||Object.entries(i.materialColors).some(([name,color])=>!allowed.has(name)||typeof color!=='string'||!/^#[0-9a-f]{6}$/i.test(color)))throw Error('家具局部配色不正确');
+   }
    if(i.length!=null&&(!catalog.find(a=>a.id===i.assetId)?.building||!Number.isFinite(i.length)||i.length<.4||i.length>MAX_BUILDING_LENGTH))throw Error('墙段长度需要在 0.4 到 10 之间');
   }
  }
  migrateRoomSize(raw,catalog);
  validateBoundaries(raw);
- if(!raw.rooms.some(r=>r.id===raw.activeRoomId))throw Error('找不到当前房间');
+ if(!raw.rooms.some(r=>r.id===raw.activeRoomId))throw Error('未找到当前房间');
  const result=clone(raw);
  for(const room of result.rooms){
   for(const i of room.items){const a=catalog.find(a=>a.id===i.assetId);if(a?.surface==='wall'&&!i.stored&&wallPlacementError(i,a,room,catalog)){const snapped=snapToWall(i,a,room,catalog);if(snapped)Object.assign(i,snapped);else i.stored=true;}}
@@ -121,7 +132,7 @@ export function snapToFurniture(item,room,catalog){
  return dockCandidates(free,room,catalog).find(next=>!placementError(next,{...room,items:room.items.map(i=>i.id===item.id?next:i)},catalog))||free;
 }
 export function moveFurniture(room,id,patch,catalog){
- const original=room.items.find(i=>i.id===id);if(!original)throw Error('找不到家具');
+ const original=room.items.find(i=>i.id===id);if(!original)throw Error('未找到家具');
  const a=catalog.find(a=>a.id===original.assetId),proposed={...original,...patch};
  let next=a?.surface==='wall'?snapToWall(proposed,a,room,catalog):snapToSupport(proposed,room,catalog);if(!next)throw Error('没有能放下这件物品的高墙');
  next=snapToFurniture(next,room,catalog);
@@ -132,7 +143,7 @@ export function moveFurniture(room,id,patch,catalog){
 // Visual placement only: transform the item and its supported props together,
 // without collision rejection or changing the saved layout.
 export function previewFurniture(room,id,patch){
- const original=room.items.find(i=>i.id===id);if(!original)throw Error('找不到家具');
+ const original=room.items.find(i=>i.id===id);if(!original)throw Error('未找到家具');
  const members=new Set(furnitureGroup(room,id).map(i=>i.id));
  const next={...original,...patch},angle=(next.rotation-original.rotation)*Math.PI/180,c=Math.cos(angle),s=Math.sin(angle);
  return {...room,items:room.items.map(i=>i.id===id?next:members.has(i.id)?{...i,x:next.x+c*(i.x-original.x)+s*(i.z-original.z),z:next.z-s*(i.x-original.x)+c*(i.z-original.z),y:i.y+next.y-original.y,rotation:(i.rotation+next.rotation-original.rotation+360)%360}:i)};
@@ -167,7 +178,7 @@ export function boxes(item,asset){
  });
 }
 export function placementError(item,room,catalog){
- const a=catalog.find(a=>a.id===item.assetId);if(!a)return '找不到这件家具';
+ const a=catalog.find(a=>a.id===item.assetId);if(!a)return '未找到该家具';
  if(a.building&&item.length!=null&&(!Number.isFinite(item.length)||item.length<.4||item.length>MAX_BUILDING_LENGTH))return '墙段长度需要在 0.4 到 10 之间';
  if(a.surface==='tabletop'){const why=supportError(item,room,catalog);if(why)return why}
  if(a.surface==='wall'){const why=wallPlacementError(item,a,room,catalog);if(why)return why}

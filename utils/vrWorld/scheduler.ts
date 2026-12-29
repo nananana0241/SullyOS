@@ -1,17 +1,15 @@
 /**
  * 「彼方」自主登入调度器。
  *
- * 复用 proactiveChat.ts 经过验证的稳态定时模式：
+ * 稳态定时模式：
  *   - 前台：单个精确 setTimeout 命中下一个到期时刻（前台计时器准）
  *   - visibilitychange / focus：回到前台时立刻补火 + 重排（后台节流会延迟）
  *   - 主线程 20s 轮询：最后兜底，防止精确计时器被后台节流卡死
  *
- * 但用**独立的存储键**（vr_schedules / vr_last_fire），和主动发消息
- * (proactive_schedules) 各自独立、互不挤占触发。
+ * 排程存在独立的存储键（vr_schedules / vr_last_fire）。
  *
- * 说明：v1 不接 Service Worker / Cloudflare 云端唤醒（那套 channel 与
- * proactive 强绑定）。前台精确计时 + 可见性补火已能覆盖"用户打开 App 时
- * 角色按时登入"的核心诉求；云端加速可后续叠加。
+ * 不接 Service Worker / Cloudflare 云端唤醒：前台精确计时 + 可见性补火已能覆盖
+ * "用户打开 App 时角色按时登入"的核心诉求。
  */
 
 import type { VRSARActivity } from '../../types';
@@ -78,6 +76,11 @@ function setLastFire(charId: string, ts: number) {
     m[charId] = ts;
     saveLastFire(m);
 }
+/** 某排程下次到点的时刻：上次触发 + 间隔。还没有触发记录时为 null（这时精确定时器从「现在」起算）。 */
+function dueAt(s: VRSchedule): number | null {
+    const lastFire = getLastFire(s.charId);
+    return lastFire > 0 ? lastFire + s.intervalMs : null;
+}
 function removeLastFire(charId: string) {
     const m = loadLastFire();
     delete m[charId];
@@ -97,8 +100,8 @@ function checkOverdue() {
     const schedules = Object.values(loadSchedules());
     const now = Date.now();
     for (const s of schedules) {
-        const lastFire = getLastFire(s.charId);
-        if (lastFire > 0 && now - lastFire >= s.intervalMs) {
+        const due = dueAt(s);
+        if (due !== null && now >= due) {
             setLastFire(s.charId, now);
             void triggerCallback(s.charId);
         }
@@ -118,9 +121,7 @@ function schedulePreciseTimer() {
     const now = Date.now();
     let nextDue = Infinity;
     for (const s of schedules) {
-        const lastFire = getLastFire(s.charId);
-        const base = lastFire > 0 ? lastFire : now;
-        const due = base + s.intervalMs;
+        const due = dueAt(s) ?? now + s.intervalMs;
         if (due < nextDue) nextDue = due;
     }
     if (!Number.isFinite(nextDue)) return;
@@ -294,6 +295,12 @@ export const VRScheduler = {
     getIntervalMinutes(charId: string): number | null {
         const s = loadSchedules()[charId];
         return s ? s.intervalMs / 60000 : null;
+    },
+
+    /** 下次自主登入的时刻（和调度器判断到点用同一份计算）；没有排程或还没有触发记录时为 null。 */
+    getNextFireAt(charId: string): number | null {
+        const s = loadSchedules()[charId];
+        return s ? dueAt(s) : null;
     },
 
     /** 立刻触发一次（UI 上"现在去逛逛"按钮用），不影响计划。room 可指定房间，省略则随机；letterId 可指定要回复的来信。 */

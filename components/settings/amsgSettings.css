@@ -1,0 +1,197 @@
+/* 系统设置界面跟随主题色（docs/ui-conventions.md 第二节）：主按钮、开关打开态、选中态、聚焦框都取这几个值 */
+:root {
+  --amsg-accent: hsl(var(--primary-hue), var(--primary-sat), var(--primary-lightness));
+  --amsg-accent-wash: hsl(var(--primary-hue) var(--primary-sat) var(--primary-lightness) / .1);
+}
+
+/* ── 子页外壳：设置里所有用 SettingsDetailPage 的页面共用 ──────────────────────────
+   设计系统的系统页：白顶栏 + 浅灰页面底（#f3f4f8）+ 一张张分区卡片。卡片和行的样式写在
+   components/os/fieldStyles.ts 的 CARD_* / ROW_* 常量里，这里只管外壳，不按类名改写内容区。 */
+.amsg-detail-page {
+  position: absolute;
+  inset: 0;
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: #f3f4f8;
+  color: #334155;
+  font-family: 'CustomUserFont', 'Quicksand', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif;
+  animation: amsg-page-in 160ms ease-out;
+}
+.amsg-detail-page[hidden] { display: none; }
+/* 顶栏和设置首页同一个样子（白底细线、左上返回、左对齐标题），排版写在 SettingsDetailPage 的 class 里 */
+.amsg-detail-header { flex: none; padding-top: var(--chrome-top, var(--safe-top, 0px)); background: #fffefe; border-bottom: 1px solid #e2e8f0; }
+.amsg-back { flex-shrink: 0; }
+.amsg-back:focus-visible { outline: 2px solid var(--amsg-accent); outline-offset: 2px; }
+.amsg-detail-scroll { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; }
+/* Hide only the scrollbar chrome; retain native touch, wheel and keyboard scrolling. */
+.amsg-detail-scroll, .amsg-sidebar, .amsg-config-tabs { scrollbar-width: none; }
+.amsg-detail-scroll::-webkit-scrollbar, .amsg-sidebar::-webkit-scrollbar, .amsg-config-tabs::-webkit-scrollbar { display: none; }
+.amsg-detail-content { max-width: 712px; margin: 0 auto; padding: 20px 20px calc(28px + var(--safe-bottom, 0px)); overflow-wrap: anywhere; }
+.amsg-detail-footer { flex: none; padding: 12px 20px calc(12px + var(--safe-bottom, 0px)); background: #fffefe; border-top: 1px solid #e2e8f0; }
+
+/* 设置首页里的入口行（主动消息 2.0、使用情况） */
+.amsg-settings-entry { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 74px; padding: 20px; background: #fffefe; border: 1px solid #e2e8f0cc; border-radius: 24px; box-shadow: 0 8px 24px #0f172a0d; transition: background-color 140ms; }
+.amsg-settings-entry:hover { background: #f8fafc; }
+.amsg-settings-entry-row { position: relative; }
+.amsg-settings-entry[data-has-toggle] { padding-right: 112px; }
+.amsg-settings-entry[data-has-toggle] .amsg-entry-chevron { position: absolute; right: 20px; }
+.amsg-settings-entry-row > .amsg-entry-switch { position: absolute; top: 50%; right: 49px; transform: translateY(-50%); }
+.amsg-entry-icon { display: grid; place-items: center; flex-shrink: 0; width: 32px; height: 32px; border-radius: 12px; color: #475569; background: #f1f5f9; }
+.amsg-entry-icon svg { width: 16px; height: 16px; }
+.amsg-entry-chevron { width: 18px; height: 18px; flex-shrink: 0; color: #94a3b8; }
+.amsg-settings-entry:focus-visible, .amsg-config-tabs button:focus-visible { outline: 2px solid var(--amsg-accent); outline-offset: -2px; }
+
+/* 带导航的子页：顶栏下方一条白底页签栏，内容区在下面 */
+.amsg-workspace-page > .amsg-detail-header { border-bottom: 0; }
+.amsg-workspace { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+.amsg-sidebar { flex: none; padding: 0 18px; border-bottom: 1px solid #e2e8f0; background: #fffefe; overflow: visible; }
+.amsg-workspace-content { position: relative; flex: 1; width: 100%; min-width: 0; min-height: 0; }
+.amsg-primary-panel { position: absolute; inset: 0; min-width: 0; }
+.amsg-primary-panel[hidden], .amsg-embedded-page[hidden] { display: none; }
+.amsg-embedded-page { display: flex; flex-direction: column; height: 100%; min-height: 0; min-width: 0; }
+.amsg-embedded-header { padding: 18px 14px 0; flex-shrink: 0; }
+.amsg-embedded-header h2 { font-size: 15px; font-weight: 600; color: #334155; }
+.amsg-embedded-page .amsg-detail-content { max-width: 760px; padding: 16px 16px calc(32px + var(--safe-bottom, 0px)); }
+.amsg-embedded-page .amsg-detail-footer { padding: 12px 16px calc(12px + var(--safe-bottom, 0px)); }
+
+/* 页签栏：下划线式，五个及以上页签时随屏宽收窄间距，窄屏也能一行放下（滚动条是隐藏的，挤出去的页签用户看不到） */
+.amsg-config-tabs { display: flex; gap: 22px; overflow-x: auto; overscroll-behavior-x: contain; border-bottom: 1px solid #e2e8f0; margin: 0; }
+.amsg-config-tabs:has(> :nth-child(5)) { gap: clamp(10px, 4vw - 4px, 22px); }
+.amsg-config-tabs button { position: relative; flex-shrink: 0; min-height: 46px; padding: 8px 0 12px; color: #64748b; font-size: 13px; border-bottom: 2px solid transparent; white-space: nowrap; transition: color 140ms, border-color 140ms; }
+.amsg-config-tabs button[aria-selected="true"] { color: var(--primary-text); font-weight: 600; border-bottom-color: var(--primary-text); }
+.amsg-tab-attention { display: inline-block; width: 5px; height: 5px; margin: 0 0 6px 3px; border-radius: 50%; background: #ea580c; }
+/* 顶栏下的三个主分区：等分三格，选中项下面一条短横线 */
+.amsg-sidebar .amsg-config-tabs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; max-width: 720px; margin: 0 auto; overflow: visible; border: 0; }
+.amsg-sidebar .amsg-config-tabs button { position: relative; display: flex; align-items: center; justify-content: center; padding: 4px 0 10px; border: 0; border-radius: 0; font-size: 13px; line-height: 1.6; font-weight: 400; min-height: 50px; color: #64748b; white-space: nowrap; background: transparent; transition: color 140ms; }
+.amsg-sidebar .amsg-tab-label { padding: 7px 8px; }
+.amsg-sidebar .amsg-config-tabs button::after { content: ''; position: absolute; bottom: 0; left: calc(50% - 11px); width: 22px; height: 2px; border-radius: 2px 2px 0 0; background: var(--primary-text); opacity: 0; transform: scaleX(.65); transition: opacity 140ms, transform 140ms; }
+.amsg-sidebar .amsg-config-tabs button[aria-selected="true"] { color: var(--primary-text); font-weight: 600; }
+.amsg-sidebar .amsg-config-tabs button[aria-selected="true"]::after { opacity: 1; transform: scaleX(1); }
+.amsg-sidebar .amsg-config-tabs button:hover { color: var(--primary-text); }
+.amsg-sidebar .amsg-config-tabs button:focus-visible { outline: 2px solid var(--amsg-accent); outline-offset: -4px; border-radius: 5px; }
+
+/* 旧版单页面板（没有分区导航时）的页签内容 */
+.amsg-config-panel { padding-top: 4px; }
+.amsg-config-panel h3 { font-size: 13px; font-weight: 600; color: #334155; }
+.amsg-config-panel > .space-y-3 { min-width: 0; }
+
+@media (min-width: 700px) {
+  .amsg-sidebar { padding: 0 32px; }
+  .amsg-sidebar .amsg-config-tabs button { font-size: 14px; min-height: 49px; }
+  .amsg-embedded-header { max-width: 712px; width: 100%; margin: 0 auto; padding: 24px 24px 0; }
+  .amsg-embedded-page .amsg-detail-content { padding: 32px 40px 48px; }
+}
+@media (max-width: 350px) {
+  .amsg-sidebar { padding: 0 14px; }
+  .amsg-sidebar .amsg-config-tabs { gap: 4px; }
+  .amsg-sidebar .amsg-config-tabs button { font-size: 12px; }
+  .amsg-sidebar .amsg-tab-label { padding-inline: 4px; }
+  .amsg-embedded-page .amsg-detail-content { padding: 20px 16px 32px; }
+}
+@keyframes amsg-page-in { from { opacity: 0; } to { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .amsg-detail-page { animation: none; } .amsg-settings-entry, .amsg-config-tabs button, .amsg-sidebar .amsg-config-tabs button::after { transition: none; } }
+
+/* ── 主动消息 2.0 分区内容 ─────────────────────────────────────────────────────── */
+.amsg-modern-content { color: #475569; font-size: 14px; line-height: 1.6; }
+.amsg-section-body { min-width: 0; display: flex; flex-direction: column; gap: 16px; animation: amsg-content-in 180ms ease-out; }
+.amsg-section-body[hidden], .amsg-feature-content[hidden] { display: none; }
+.amsg-feature-content { padding-top: 2px; }
+@keyframes amsg-content-in { from { opacity: .65; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
+@media (prefers-reduced-motion: reduce) { .amsg-section-body { animation: none; } }
+.amsg-icon { width: 22px; height: 22px; flex-shrink: 0; vertical-align: middle; }
+.amsg-modern-content .amsg-caption { font-size: 12px; line-height: 18px; color: #64748b; }
+.amsg-eyebrow { display: block; color: #64748b; font-size: 11px; font-weight: 600; letter-spacing: .06em; }
+/* 后台连接卡片头：状态圆点 + 「已保存后台连接」 */
+.amsg-connection-state { display: flex; align-items: center; gap: 8px; }
+.amsg-connection-state i { flex: none; height: 6px; width: 6px; border-radius: 50%; background: #10b981; }
+/* 「第一次用：一键部署」后面的推荐标 */
+.amsg-option-badge { display: inline-block; margin-left: 8px; padding: 1px 7px; border-radius: 999px; background: var(--amsg-accent-wash); color: var(--primary-text); font-size: 11px; font-style: normal; font-weight: 600; vertical-align: 1px; }
+/* 子页左上角返回 + 标题 */
+.amsg-subpage-head { display: flex; align-items: center; gap: 4px; margin-bottom: -8px; color: #334155; }
+.amsg-subpage-head h4 { font-size: 16px; font-weight: 600; }
+
+/* 输入框、下拉和 components/os/fieldStyles.ts 的 FIELD_CLASS 同一个样子：白底、细描边带一层浅阴影、圆角 16px、聚焦时主题色描边。
+   换机表单和别的分区里有没带 className 的输入框，靠这条对齐 */
+.amsg-modern-content input:not([type="checkbox"]):not([type="radio"]):not([type="search"]), .amsg-modern-content textarea, .amsg-discovery-actions select { width: 100%; min-width: 0; min-height: 44px; padding: 10px 16px; border: 0; border-radius: 16px; background: #fff; color: #1e293b; font-size: 14px; outline: none; box-shadow: 0 0 0 1px #e2e8f0, 0 1px 2px rgba(15, 23, 42, .06); transition: box-shadow 140ms; }
+.amsg-modern-content input:not([type="checkbox"]):not([type="radio"]):not([type="search"]):focus, .amsg-modern-content textarea:focus, .amsg-discovery-actions select:focus { outline: none; box-shadow: 0 0 0 1.5px var(--primary-text), 0 1px 2px rgba(15, 23, 42, .06); }
+.amsg-modern-content input::placeholder, .amsg-modern-content textarea::placeholder { color: #94a3b8; }
+.amsg-modern-content input:disabled, .amsg-modern-content textarea:disabled { opacity: .5; }
+.amsg-modern-content textarea { resize: vertical; line-height: 1.6; }
+.amsg-modern-content button:disabled { opacity: .45; cursor: not-allowed; }
+
+/* 整宽按钮的旧写法，和 Modal.tsx 的 MODAL_PRIMARY / SECONDARY_BUTTON_CLASS 同一个样子；新代码直接用那两个常量 */
+
+.amsg-text-button { color: var(--primary-text); font-size: 13px; font-weight: 600; min-height: 44px; text-align: left; }
+
+/* 卡片里的折叠行：上方细分隔线，标题在左、箭头在右（和 fieldStyles.ts 的 COLLAPSE_ROW_CLASS 同一个样子） */
+.amsg-disclosure { border-top: 1px solid #f1f5f9; font-size: 13px; }
+.amsg-disclosure > summary { min-height: 44px; padding: 10px 0; color: #475569; font-size: 13px; font-weight: 600; }
+.amsg-disclosure > p { margin: 0 0 16px; }
+.amsg-disclosure > .space-y-4 { padding-top: 4px; }
+/* 折叠行不露原生三角：箭头和总览页「有什么区别」那行一致，展开时转 90° */
+.amsg-details > summary { display: flex; align-items: center; gap: 6px; list-style: none; cursor: pointer; }
+.amsg-details > summary::-webkit-details-marker { display: none; }
+.amsg-details > summary > .amsg-details-chevron { flex: none; width: 14px; height: 14px; color: #94a3b8; transition: transform 140ms; }
+.amsg-details[open] > summary > .amsg-details-chevron { transform: rotate(90deg); }
+/* 换机页「数据与备份说明」展开后的小节 */
+.amsg-backup-note h5 { font-size: 13px; font-weight: 600; color: #475569; }
+.amsg-backup-note p { font-size: 12px; line-height: 18px; color: #64748b; }
+
+/* 换机与接回：最外层的表单是一张卡片（className 里带 CARD_CLASS），里面的小节靠间距和细线分开 */
+.amsg-transfer { display: flex; flex-direction: column; gap: 16px; }
+.amsg-transfer > .amsg-form-error, .amsg-transfer > .amsg-form-notice { margin-top: 0; }
+.amsg-transfer-form { display: flex; flex-direction: column; gap: 16px; font-size: 13px; color: #475569; }
+.amsg-transfer-form h3 { font-size: 15px; font-weight: 700; color: #334155; }
+.amsg-transfer-form label { display: flex; flex-direction: column; gap: 6px; font-size: 12px; font-weight: 600; color: #64748b; }
+.amsg-disclosure > .amsg-transfer-form, .amsg-disclosure > .amsg-discovery-actions { padding-bottom: 16px; }
+.amsg-discovery-actions, .amsg-redeploy-confirm { display: flex; flex-direction: column; gap: 12px; padding-top: 4px; }
+.amsg-discovery-actions:focus { outline: none; }
+.amsg-discovery-actions h4, .amsg-redeploy-confirm h4 { font-size: 15px; font-weight: 700; color: #334155; }
+.amsg-discovered-backend { padding-bottom: 4px; font-size: 12px; color: #64748b; overflow-wrap: anywhere; }
+.amsg-discovered-backend strong { display: block; margin-bottom: 4px; font-weight: 600; color: #475569; }
+.amsg-discovery-actions label { font-size: 12px; }
+.amsg-discovery-actions select { margin-top: 6px; }
+.amsg-redeploy-confirm p { font-size: 13px; line-height: 1.7; }
+.amsg-connection-preview { border-left: 2px solid #e2e8f0; padding-left: 14px; display: flex; flex-direction: column; gap: 14px; }
+.amsg-connection-preview strong { color: #334155; font-size: 15px; }
+.amsg-discovery-results { border-left: 2px solid #e2e8f0; padding-left: 14px; display: grid; gap: 12px; }
+.amsg-discovery-results h4 { font-weight: 600; color: #334155; }
+.amsg-form-error { color: #b91c1c; font-size: 13px; margin-top: 12px; }
+/* 和 fieldStyles.ts 的 CALLOUT_INFO_CLASS 同一个样子 */
+.amsg-form-notice { color: #475569; font-size: 13px; line-height: 20px; background: #f8fafc; padding: 12px 16px; border-radius: 16px; margin-top: 12px; }
+
+/* 没连上后台时各分区顶上的提示条 */
+.amsg-connect-notice { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 14px; padding: 12px 16px; background: var(--amsg-accent-wash); border-radius: 16px; }
+.amsg-connect-notice strong { font-size: 14px; font-weight: 600; color: #334155; }
+.amsg-connect-notice p { font-size: 12px; color: #64748b; margin: 4px 0 0; }
+.amsg-connect-notice button { display: inline-flex; align-items: center; gap: 2px; min-height: 44px; font-size: 13px; font-weight: 600; color: var(--primary-text); text-align: left; }
+.amsg-connect-notice button:focus-visible { outline: 2px solid var(--amsg-accent); outline-offset: 3px; border-radius: 4px; }
+.amsg-connection-gated { min-width: 0; margin: 0; padding: 0; border: 0; display: flex; flex-direction: column; gap: 20px; }
+.amsg-connection-gated[disabled] { opacity: .38; filter: grayscale(.65); pointer-events: none; user-select: none; }
+
+/* ── 以下几块的类只在功能总览、通知方式、推送状态、角色设置这几个文件里用 ─────────── */
+
+/* Frequency settings use the same small controls as the two character switches. */
+
+/* 行内的窄下拉：圆角和字号收一档 */
+
+@media (prefers-reduced-motion: reduce) {  .amsg-sidebar .amsg-tab-label { transition: none; } }
+
+/* 推送订阅面板（PushSubscriptionPanel）里的状态行 */
+
+/* 功能总览 · 能力表：左能力、右勾叉，窄屏也只两列 */
+
+/* 云端生成：按功能的开关列表。私聊一个开关；日程、人格模拟、梦境各带一行缩进的「完成时通知」。 */
+
+
+/* 横过来的手机：顶栏、分区栏、底部按钮栏收紧，高度留给正文 */
+html[data-sully-short] .amsg-sidebar .amsg-config-tabs button { min-height: 36px; padding: 0 0 4px; }
+html[data-sully-short] .amsg-sidebar .amsg-tab-label { padding-block: 3px; }
+html[data-sully-short] :is(.amsg-detail-content, .amsg-embedded-page .amsg-detail-content) { padding-top: 12px; }
+html[data-sully-short] :is(.amsg-detail-footer, .amsg-embedded-page .amsg-detail-footer) { padding-top: 6px; padding-bottom: calc(6px + var(--safe-bottom, 0px)); }
+html[data-sully-short] .amsg-config-tabs button { min-height: 36px; padding: 4px 0 6px; }
+/* 横屏键盘弹出时收起顶栏和页签，把高度让给输入框和底部按钮。 */
+html[data-sully-short] body.ios-keyboard-open :is(.amsg-detail-header, .amsg-sidebar, .amsg-embedded-header) { display: none; }
+html[data-sully-short] body.ios-keyboard-open .amsg-detail-page .amsg-detail-footer { padding-block: 4px; }

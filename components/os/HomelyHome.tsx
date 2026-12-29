@@ -5,24 +5,35 @@ import {resolveHomelyResident} from '../../utils/homelyResident';
 import {useOS} from '../../context/OSContext';
 import {AppID} from '../../types';
 import {INSTALLED_APPS} from '../../constants';
+import {useDisabledApps} from '../../utils/disabledApps';
 import Home3DSetupEntry from '../../apps/room3d/Home3DSetupEntry';
 import TokenImg from './TokenImg';
 import {roomLaunch} from '../../utils/roomLaunch';
 import AppIcon from './AppIcon';
+import {matchesAppSearch,useHomeShortcutOpen,useHomeShortcuts} from './HomeShortcuts';
+import SearchField from './SearchField';
 import './homelyHome.css';
 import type {HomeEditor} from '../../apps/room3d/editor';
 
-export default function HomelyHome({onEditor}:{onEditor?:(editor:HomeEditor)=>void} = {}) {
-  const {characters, activeCharacterId, setActiveCharacterId, updateCharacter, openApp, isLocked, theme, updateTheme} = useOS();
+export default function HomelyHome({onEditor, covered=false}:{onEditor?:(editor:HomeEditor)=>void; covered?:boolean} = {}) {
+  const {characters, activeCharacterId, setActiveCharacterId, updateCharacter, openApp, isLocked, theme, updateTheme, unreadMessages} = useOS();
+  const shortcut = useHomeShortcuts();
+  const replacing = useHomeShortcutOpen();
   const character = resolveHomelyResident(characters, activeCharacterId, theme.homelyLockedCharacterId);
   const pinned = !!character && character.id === theme.homelyLockedCharacterId;
   const [drawer, setDrawer] = useState<'apps' | 'residents' | 'palette' | null>(null);
   const [appSearch, setAppSearch] = useState('');
   useEffect(() => {if(drawer!=='apps')setAppSearch('');}, [drawer]);
-  const apps = INSTALLED_APPS.filter(app => app.id!==AppID.Launcher && app.name.toLocaleLowerCase().includes(appSearch.trim().toLocaleLowerCase()));
+  const disabledApps=useDisabledApps();
+  const apps=React.useMemo(()=>{
+    if(drawer!=='apps')return [];
+    return INSTALLED_APPS.filter(app=>app.id!==AppID.Launcher && !disabledApps.has(app.id) && matchesAppSearch(app,appSearch));
+  },[drawer,appSearch,disabledApps]);
   const launchForResident = (app:AppID) => {
-    if (!character) return;
-    setActiveCharacterId(character.id);
+    if (app===AppID.Call || app===AppID.CheckPhone || app===AppID.Date || app===AppID.Chat) {
+      if (!character) return;
+      setActiveCharacterId(character.id);
+    }
     openApp(app);
   };
   const visit = () => {
@@ -30,17 +41,28 @@ export default function HomelyHome({onEditor}:{onEditor?:(editor:HomeEditor)=>vo
     roomLaunch.request({tab:'home3D', charId:character.id});
     openApp(AppID.Room);
   };
-  return <main className="homely-desktop home-island" aria-label="居家桌面" style={homelyPaletteStyle(theme.homelyPalette)}>
+  return <main className="homely-desktop home-island" aria-label="居家桌面" style={homelyPaletteStyle(theme.homelyPalette)}
+    data-home-overlay-open={drawer ? '' : undefined} data-home-gesture={drawer ? '' : undefined}>
     {character ? <Home3DSetupEntry key={character.id} presentation="homely" character={character}
-      suspended={isLocked} value={character.home3D} onEditor={onEditor}
+      suspended={isLocked} covered={covered || replacing || drawer!==null} value={character.home3D} onEditor={onEditor}
       onChange={home3D => updateCharacter(character.id, {home3D})}
       onDefinitionChange={homeDefinition => updateCharacter(character.id, {homeDefinition})}
       onBack={() => openApp(AppID.Appearance)} /> : <div className="homely-empty"><House size={48} weight="thin"/><h1>让这里住进一个人</h1><p>选择角色，布置小屋，把日常留在桌面。</p><button onClick={() => openApp(AppID.Character)}>选择角色</button></div>}
-    <nav className="homely-launcher" aria-label="桌面导航">
+    <nav data-pet-ledge="" className="homely-launcher" aria-label="桌面导航">
       <div className="homely-quick-apps" aria-label="常用应用">
-        <button onClick={()=>launchForResident(AppID.Call)} disabled={!character}><Phone size={21}/><span>电话</span></button>
-        <button onClick={()=>launchForResident(AppID.CheckPhone)} disabled={!character}><DeviceMobile size={21}/><span>查手机</span></button>
-        <button onClick={()=>launchForResident(AppID.Date)} disabled={!character}><Heart size={21}/><span>见面</span></button>
+        {[
+          {id:AppID.Call, icon:Phone, label:'电话'},
+          {id:AppID.CheckPhone, icon:DeviceMobile, label:'查手机'},
+          {id:AppID.Date, icon:Heart, label:'见面'},
+        ].map(({id,icon:Icon,label})=>{
+          const item=shortcut('homely-'+id,id,launchForResident);
+          return <button key={id} {...item.props} className="relative min-w-0">
+            {item.replaced ? <span className="shrink-0 text-[21px]">{item.icon}</span> : <Icon size={21}/>}
+            <span className="truncate">{item.replaced ? item.app.name : label}</span>
+            {item.id===AppID.Chat && character && unreadMessages[character.id]>0 &&
+              <span className="absolute top-0 right-0 h-2 w-2 rounded-full bg-red-500" aria-label="有未读消息"/>}
+          </button>;
+        })}
       </div>
       <button className="homely-resident-launch" onClick={() => setDrawer('residents')} aria-label="切换居家角色"><span className="homely-avatar">{character?.avatar ? <TokenImg value={character.avatar}/> : <House size={22}/>}</span><span>{character?.name ?? '选择角色'}</span>{pinned?<LockSimple size={13} aria-label="已锁定"/>:<CaretDown size={12}/>}</button>
       <button className="homely-apps-launch" onClick={() => setDrawer('apps')} aria-label="打开全部应用" title="全部应用" aria-haspopup="dialog" aria-expanded={drawer==='apps'}><span className="homely-apps-dots" aria-hidden="true"><i/><i/><i/><i/></span></button>
@@ -54,9 +76,9 @@ export default function HomelyHome({onEditor}:{onEditor?:(editor:HomeEditor)=>vo
         <header><h2>{drawer==='apps'?'全部应用':drawer==='palette'?'居家配色':'和谁一起待着？'}</h2><button autoFocus onClick={() => setDrawer(null)} aria-label="关闭"><X size={22}/></button></header>
         {drawer==='palette' ? <div className="homely-palette-options" role="group" aria-label="居家配色">{HOMELY_PALETTES.map(p=><button key={p.id} aria-pressed={homelyPalette(theme.homelyPalette).id===p.id} onClick={()=>void updateTheme({homelyPalette:p.id})}><span style={{background:`linear-gradient(135deg,${p.paper} 50%,${p.accent} 50%)`,color:p.ink}}>{homelyPalette(theme.homelyPalette).id===p.id&&<Check size={18} weight="bold"/>}</span><small>{p.name}</small></button>)}</div> : <>
         {drawer==='residents'&&character&&<button className="homely-resident-lock" aria-pressed={pinned} onClick={()=>void updateTheme({homelyLockedCharacterId:pinned?undefined:character.id})}>{pinned?<LockSimple size={22}/>:<LockSimpleOpen size={22}/>}<span><strong>{pinned?`已锁定 ${character.name}`:`锁定 ${character.name}`}</strong><small>{pinned?'去和别人聊天，回家仍然是 TA。':'锁定后，居家不随聊天对象切换。'}</small></span></button>}
-        {drawer==='apps'&&<input className="homely-app-search" type="search" aria-label="搜索应用" placeholder="搜索应用" value={appSearch} onChange={e=>setAppSearch(e.target.value)}/>}
-        <div className="homely-app-grid">{drawer==='apps' ? apps.map(app => <AppIcon key={app.id} app={app} onClick={() => {setDrawer(null);openApp(app.id);}} size="sm"/>) : characters.map(c => <button key={c.id} aria-pressed={c.id===character?.id} onClick={() => {if(pinned)void updateTheme({homelyLockedCharacterId:c.id});else setActiveCharacterId(c.id);setDrawer(null);}}><span className="homely-person-icon"><TokenImg value={c.avatar}/></span><span>{c.name}</span></button>)}</div>
-        {drawer==='apps'&&!apps.length&&<p className="homely-search-empty">没有找到这个应用</p>}
+        {drawer==='apps'&&<SearchField className="mb-5" inputClassName="homely-app-search" aria-label="搜索应用" placeholder="搜索应用" value={appSearch} onChange={setAppSearch}/>}
+        <div className="homely-app-grid">{drawer==='apps' ? apps.map(app => <AppIcon key={app.id} app={app} contentColorOverride={homelyPalette(theme.homelyPalette).ink} onClick={() => {setDrawer(null);openApp(app.id);}} size="sm"/>) : characters.map(c => <button key={c.id} aria-pressed={c.id===character?.id} onClick={() => {if(pinned)void updateTheme({homelyLockedCharacterId:c.id});else setActiveCharacterId(c.id);setDrawer(null);}}><span className="homely-person-icon"><TokenImg value={c.avatar}/></span><span>{c.name}</span></button>)}</div>
+        {drawer==='apps'&&!apps.length&&<p className="homely-search-empty">未找到匹配的应用</p>}
         </>}
         {drawer==='residents'&&!characters.length&&<button onClick={() => openApp(AppID.Character)}>添加角色</button>}
       </section>

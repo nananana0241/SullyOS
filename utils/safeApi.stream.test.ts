@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { safeFetchJson } from './safeApi';
+import { safeFetchJson, safeResponseJson } from './safeApi';
 
 // 锁住流式读取路径 (readBodyWithStreaming) 与整包路径的行为一致性：
 //  - SSE 增量正文触发 onDelta，最终拼出与非流式相同结构的 completion 对象
@@ -33,6 +33,80 @@ const lingeringSseResponse = (events: string[], onCancel: () => void) => new Res
 );
 
 afterEach(() => vi.restoreAllMocks());
+
+describe('safeResponseJson stream progress', () => {
+    it('reports text and thinking only, and completes while the usage reader is still open', async () => {
+        const response = lingeringSseResponse([
+            ': keep-alive\n\ndata: {"choices":[{"delta":{"role":"assistant"}}]}\n\n',
+            'data: {"choices":[{"delta":{"reasoning_content":"想想"}}]}\n\n',
+            'data: {"choices":[{"delta":{"content":"正', '文"}}]}\n\n',
+            'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n',
+        ], vi.fn());
+        const usage = response.clone();
+        const onStreamProgress = vi.fn(), info = {};
+        try {
+            const data = await safeResponseJson(response, info, {onStreamProgress});
+            expect(data.choices[0].message).toMatchObject({content:'正文', reasoning_content:'想想'});
+            expect(onStreamProgress.mock.calls).toEqual([[], []]);
+            expect(info).toEqual({status:200,bodyRead:true});
+        } finally {
+            await usage.body!.cancel();
+        }
+    }, 3000);
+
+    it('does not count a buffered JSON response as streamed progress', async () => {
+        const onStreamProgress = vi.fn();
+        const json = JSON.stringify({choices:[{message:{content:'完整回复'}}]});
+        const data = await safeResponseJson(sseResponse([json]), undefined, {onStreamProgress});
+        expect(data.choices[0].message.content).toBe('完整回复');
+        expect(onStreamProgress).not.toHaveBeenCalled();
+    });
+});
+
+describe('compatible thinking response formats', () => {
+    it.each(['reasoning', 'thinking', 'reasoning_details', 'content'])(
+        'normalizes non-stream %s without putting thoughts in the answer', async field => {
+            const message: any = {content:'你好',reasoning_content:''};
+            message[field] = field === 'reasoning_details' ? [{type:'reasoning.summary',summary:'摘要'}]
+                : field === 'content' ? [{text:'摘要',thought:true},{text:'你好'}] : '摘要';
+            vi.stubGlobal('fetch',vi.fn(async () => new Response(JSON.stringify({choices:[{message}]}),
+                {headers:{'content-type':'application/json'}})));
+            const data = await safeFetchJson('https://api.test/v1/chat/completions',{method:'POST',body:'{}'},0,0);
+            expect(data.choices[0].message.content).toBe('你好');
+            expect(data.choices[0].message.reasoning_content).toBe('摘要');
+        },
+    );
+
+    it.each([true,false])('keeps structured SSE summaries separate (stream callbacks: %s)', async streaming => {
+        const deltas = ['First',' ','thought'].map(text => ({reasoning_content:'',reasoning:text,
+            reasoning_details:[{type:'reasoning.text',text}]}));
+        deltas.push({reasoning_details:[{type:'reasoning.encrypted',data:'opaque'}],content:'你好'} as any);
+        const events=deltas.map(delta => `data: ${JSON.stringify({choices:[{delta}]})}\n\n`);
+        events.push('data: [DONE]\n\n');
+        vi.stubGlobal('fetch',vi.fn(async () => sseResponse(events)));
+        const onDelta=vi.fn(), onReasoningDelta=vi.fn();
+        const data=await safeFetchJson('https://api.test/v1/chat/completions',{method:'POST',body:'{}'},0,0,undefined,
+            streaming ? {onDelta,onReasoningDelta} : undefined);
+        expect(data.choices[0].message).toMatchObject({content:'你好',reasoning_content:'First thought'});
+        if (streaming) {
+            expect(onDelta.mock.calls.map(args=>args[0]).join('')).toBe('你好');
+            expect(onReasoningDelta.mock.calls.map(args=>args[0]).join('')).toBe('First thought');
+        }
+    });
+
+    it('reads detail-only increments and one-shot SSE thought content arrays', async () => {
+        const events = [
+            {delta:{reasoning_details:[{type:'reasoning.summary',summary:'先想'}]}},
+            {message:{content:[{text:'后想',thought:true},{type:'text',text:'你好'}]}},
+        ].map(choice=>`data: ${JSON.stringify({choices:[choice]})}\n\n`);
+        events.push('data: [DONE]\n\n');
+        vi.stubGlobal('fetch',vi.fn(async () => sseResponse(events)));
+        const onDelta=vi.fn();
+        const data=await safeFetchJson('https://api.test/v1/chat/completions',{method:'POST',body:'{}'},0,0,undefined,{onDelta});
+        expect(data.choices[0].message).toMatchObject({content:'你好',reasoning_content:'先想后想'});
+        expect(onDelta.mock.calls.map(args=>args[0]).join('')).toBe('你好');
+    });
+});
 
 describe('safeFetchJson streaming', () => {
     it('SSE 增量触发 onDelta 且最终 completion 与整包解析一致', async () => {
@@ -264,5 +338,41 @@ describe('SSE 思考通道的更多字段形状（Claude 官转/CC 渠道）', (
         expect(data.choices[0].message.reasoning_content).toBe('想一下…');
         expect(deltas.join('')).toBe('你好呀');
         expect(reasoningDeltas.join('')).toBe('想一下…');
+    });
+});
+
+describe('SSE 200 OK 流内嵌错误帧与网关异常识别', () => {
+    it('200 OK 流内返回 data: {"error": ...} 时抛出明确上游错误，不伪装成空回复', async () => {
+        const events = [
+            ': OPENROUTER PROCESSING\n\n',
+            'data: {"error":{"message":"Provider returned error: insufficient_quota","code":429}}\n\n',
+            'data: [DONE]\n',
+        ];
+        vi.stubGlobal('fetch', vi.fn(async () => sseResponse(events)));
+        await expect(
+            safeFetchJson('https://api.test/v1/chat/completions', { method: 'POST', body: '{}' }, 0, 0),
+        ).rejects.toThrow(/insufficient_quota/);
+    });
+
+    it('200 OK 流中途吐一半字后返回 event: error 时同样按上游报错抛出，避免残缺半截回复静默入库', async () => {
+        const events = [
+            'data: {"choices":[{"delta":{"content":"说到一半"}}]}\n\n',
+            'event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}\n\n',
+        ];
+        vi.stubGlobal('fetch', vi.fn(async () => sseResponse(events)));
+        await expect(
+            safeFetchJson('https://api.test/v1/chat/completions', { method: 'POST', body: '{}' }, 0, 0, undefined, { onDelta: () => {} }),
+        ).rejects.toThrow(/Overloaded/);
+    });
+
+    it('网关在正常 200 SSE 分块上附带空字符串或空对象 error 占位字段时不误判为流报错', async () => {
+        const events = [
+            'data: {"id":"c1","choices":[{"delta":{"content":"正常"}}],"error":""}\n\n',
+            'data: {"id":"c1","choices":[{"delta":{"content":"回复"},"finish_reason":"stop"}],"error":{}}\n\n',
+            'data: [DONE]\n',
+        ];
+        vi.stubGlobal('fetch', vi.fn(async () => sseResponse(events)));
+        const data = await safeFetchJson('https://api.test/v1/chat/completions', { method: 'POST', body: '{}' }, 0, 0, undefined, { onDelta: () => {} });
+        expect(data.choices[0].message.content).toBe('正常回复');
     });
 });

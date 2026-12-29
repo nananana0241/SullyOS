@@ -1,3 +1,4 @@
+import {FRIEND_FEED_MAIN_PROMPT_PREFIX} from '../../../utils/friendFeedReplyFormat';
 /**
  * 即时对话的云端情绪评估。
  *
@@ -26,6 +27,7 @@ import {
   type EmotionEvalOutcome,
   tagHomeSecretEval,
 } from '../../../utils/emotionEvalCore';
+import type { ReasoningEffort } from '../../../utils/reasoningEffort';
 
 /** 副 API 凭据的两种长相：任务里内联的 { baseUrl, apiKey, model }，或凭据表里的三件套。 */
 export interface AmsgEmotionEvalApi {
@@ -36,9 +38,13 @@ export interface AmsgEmotionEvalApi {
 
 /** 前端塞进任务 metadata.amsgEmotionEval 的那份评估配置。 */
 export interface AmsgEmotionEvalSpec {
-  /** 带两个占位符的评估提示词模板。 */
+  /** 带两个占位符的评估提示词模板。promptInFirePack 时是空串。 */
   prompt: string;
+  /** 模板和这一轮 fire_pack.emotionEval.prompt 逐字相同，任务里不再带一份，到点从包里取。 */
+  promptInFirePack?: true;
   homeSecretRequestId?: string;
+  /** 副 API 自己配的推理强度，没配不带。凭据表那三个字段放不下它，跟着任务走。 */
+  reasoningEffort?: ReasoningEffort;
   /**
    * 副 API 凭据（没单独配就是主 API 那一份）。
    *
@@ -101,13 +107,13 @@ export const amsgEmotionUpdateKey = (clientTaskId: string) => `emotion_update:${
 /**
  * 这份配置能不能用来发请求。
  *
- * 提示词是硬要求；凭据两种给法认一种就行——内联三件套（存量任务 / 老 Worker），
+ * 提示词是硬要求（或者说明了去 fire_pack 里取）；凭据两种给法认一种就行——内联三件套（存量任务 / 老 Worker），
  * 或者整个不带 api、由 `credRefs.emotion` 到点现读（见 resolveEmotionEvalApi）。
  * 带了 api 却配不齐的那种一律判不可用（那份发不出去），和以前一样。
  */
 const isUsableEvalSpec = (spec: unknown): spec is AmsgEmotionEvalSpec => {
   const s = spec as AmsgEmotionEvalSpec | undefined;
-  if (!s || typeof s.prompt !== 'string' || !s.prompt) return false;
+  if (!s || typeof s.prompt !== 'string' || !(s.prompt || s.promptInFirePack === true)) return false;
   if (s.api === undefined || s.api === null) return true;
   return typeof s.api.baseUrl === 'string' && !!s.api.baseUrl
     && typeof s.api.model === 'string' && !!s.api.model;
@@ -208,6 +214,10 @@ export const runAmsgEmotionEval = async (
   timeoutMs: number = EMOTION_EVAL_TIMEOUT_MS,
   signal?: AbortSignal,
 ): Promise<AmsgEmotionEvalOutcome> => {
-  const result = await requestEmotionEval(api, coreRestoreEvalPrompt(spec.prompt, chatMessages, charName), timeoutMs, signal);
+  // User-comment replies belong to the main generation. Keep its separate task
+  // out of the emotion prompt while retaining the shared history and live context.
+  const emotionMessages = chatMessages.filter(message => !(message.role === 'system'
+    && typeof message.content === 'string' && message.content.startsWith(FRIEND_FEED_MAIN_PROMPT_PREFIX)));
+  const result = await requestEmotionEval({ ...api, reasoningEffort: spec.reasoningEffort }, coreRestoreEvalPrompt(spec.prompt, emotionMessages, charName), timeoutMs, signal);
   return result.raw ? {...result, raw: tagHomeSecretEval(result.raw, spec.homeSecretRequestId)} : result;
 };

@@ -74,11 +74,11 @@ export function editDino(s:FishingMarketState,actor:MarketActor,id:string,patch:
   return record({...s,dinosaurGarden:{...g,toys:{...g.toys,[id]:next}}},{...actorFields(actor),kind,toyId:id,toyName:next.name,speciesId:toy.speciesId,summary,words:patch.stage?next.stage.text:undefined},now);
 }
 export function gardenComment(s:FishingMarketState,actor:MarketActor,id:string|undefined,words:string,now=Date.now()):FishingMarketState {
-  const g=garden(s),toy=id?g.toys[id]:undefined;if(id&&!toy)throw new Error('这只恐龙的记录不存在');if(!trim(words,240))throw new Error('先写一句话');
+  const g=garden(s),toy=id?g.toys[id]:undefined;if(id&&!toy)throw new Error('该恐龙的记录不存在');if(!trim(words,240))throw new Error('先写一句话');
   return record(s,{...actorFields(actor),kind:'comment',toyId:id,toyName:toy?.name,speciesId:toy?.speciesId,summary:`${actor.name}给${toy?'「'+toy.name+'」':'箱庭'}留了一张便签。`,words:trim(words,240)},now);
 }
 export function setGardenMap(s:FishingMarketState,mapId:string) {
-  const g=garden(s);if(!g.maps.some(m=>m.id===mapId))throw new Error('这张地图还不存在');
+  const g=garden(s);if(!g.maps.some(m=>m.id===mapId))throw new Error('此地图不存在');
   return {...s,dinosaurGarden:{...g,activeMapId:mapId}};
 }
 export function setGardenVisits(s:FishingMarketState,enabled:boolean,actor:MarketActor,now=Date.now()) {
@@ -88,7 +88,7 @@ export function editGardenProp(s:FishingMarketState,actor:MarketActor,input:{id?
   const g=garden(s),map=activeGardenMap(g),old=map.props.find(p=>p.id===input.id),id=old?.id||marketId('prop');
   const withProps=(props:typeof map.props)=>({...s,dinosaurGarden:{...g,maps:g.maps.map(m=>m.id===map.id?{...m,props}:m)}});
   if(input.remove){if(!old)throw new Error('摆件已经收起来了');return record(withProps(map.props.filter(p=>p.id!==id)),{...actorFields(actor),kind:'prop',summary:`收起了${PROP_LABELS[old.kind]}。`},now);}
-  if(!old&&map.props.length>=MAX_GARDEN_PROPS)throw new Error('这张地图最多放十二件摆件');const kind=old?.kind||input.kind;if(!kind||!Object.hasOwn(PROP_LABELS,kind))throw new Error('请选择摆件');
+  if(!old&&map.props.length>=MAX_GARDEN_PROPS)throw new Error('这张地图最多放十二件摆件');const kind=old?.kind||input.kind;if(!kind||!Object.prototype.hasOwnProperty.call(PROP_LABELS,kind))throw new Error('请选择摆件');
   const pose=input.pose||findGardenSpace(s,id,{x:2,z:2},kind);assertGardenPose(s,pose,id,kind);
   const p={id,kind,...pose};return record(withProps(old?map.props.map(o=>o.id===id?p:o):[...map.props,p]),{...actorFields(actor),kind:'prop',summary:`摆好了${PROP_LABELS[kind]}。`},now);
 }

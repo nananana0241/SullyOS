@@ -24,10 +24,13 @@
 import { useBlobUrl } from '@rei-standard/blob-store/react';
 import { dataUrlToBlob, blobToDataUrl, hashBlob } from '@rei-standard/blob-store';
 import { DB } from './db';
+import { storageKeys } from './storageKeyList';
 import { blobStore } from './blobStore';
 import { REF_SOURCE_STORES } from './blobGc';
-import type { AppearancePreset, ChatTheme } from '../types';
+import type { AppearancePreset, ChatTheme, LauncherWidgetInstance, OSTheme } from '../types';
+import { sanitizeHomeWidgetPage } from './launcherLayout';
 import { resolveBuiltinRoomAssetUrl } from './roomTemplateAssets';
+import { resolveBuiltinSullyAssetUrl } from './builtinSullyAssets';
 
 // 与 SDK 默认前缀一致（DEFAULT_PREFIX），保留字面量避免消费方多绕一层。
 export const BLOBREF_PREFIX = 'blobref:';
@@ -62,6 +65,7 @@ export function isImageValue(value: unknown): value is string {
 
 /** 把 Blob 存进 blob_assets，返回 `blobref:<id>` 令牌（新 id 由 SDK 生成，`b_` 前缀）。 */
 export async function putImageBlob(blob: Blob): Promise<string> {
+    // Keep independent upload handles; the storage adapter deduplicates their bytes.
     return blobStore.put(blob);
 }
 
@@ -84,7 +88,7 @@ export async function restoreBlobRef(token: string, blob: Blob): Promise<void> {
  * 所以调用方需自行确认无人再引用后才删，否则会删出「碎图」。多数消费方从简：不主动删，
  * 残留孤儿 Blob 由后续 GC 处理，宁可占一点空间也不冒破图风险。
  *
- * 少数字段（桌面静态形象 / 视频舞台背景 / 桌面背景 / 通话快照 / 假摄像头图）确实会在
+ * 少数字段（桌面静态形象 / 视频舞台背景 / 桌面背景 / 通话快照 / 静态画面图）确实会在
  * 换图时直接删掉旧 Blob——它们的图来自用户当场选的文件，一份令牌只归自己。这批字段
  * 登记在 utils/blobDedupe.ts 的 collectUnmergeableRefs 里，令牌合并会整组绕开它们。
  * 新增这类裸删调用点时，记得把字段一并登记过去。
@@ -126,8 +130,7 @@ async function isRefStillReferenced(ref: string): Promise<boolean> {
     }
 
     if (typeof localStorage !== 'undefined') {
-        for (let i = 0; i < localStorage.length; i++) {
-            const key = localStorage.key(i);
+        for (const key of storageKeys(localStorage)) {
             if (!key) continue;
             if (localStorage.getItem(key)?.includes(ref)) return true;
         }
@@ -198,8 +201,7 @@ export function clearContentMemo(): void {
  * 存 Blob，但先看看同样内容的是不是已经有了——有就复用它的令牌，不再存第二份。
  * 算不出哈希（非安全上下文没有 crypto.subtle）时退化成普通 put，功能照旧、只是不去重。
  *
- * 只给迁移路径用。用户当场上传的图仍走 putImageBlob 各存各的：那几个字段换图时是
- * 裸删旧 Blob 的，共享会让一次删除波及别人（见 deleteBlobRef 的注释）。
+ * 上传保留独立令牌，迁移可复用令牌；底层共享池在两种情况下都只保存一份文件字节。
  */
 export async function putImageBlobDeduped(blob: Blob): Promise<{ token: string; reused: boolean }> {
     let hash: string | null = null;
@@ -215,7 +217,8 @@ export async function putImageBlobDeduped(blob: Blob): Promise<{ token: string; 
         }
     }
 
-    const token = await putImageBlob(blob);
+    const { putSharedImage } = await import('./spaceAssets');
+    const token = await putSharedImage(blob);
     if (hash) contentMemo.set(hash, token);
     return { token, reused: false };
 }
@@ -246,7 +249,7 @@ export const CHAT_THEME_IMAGE_KEYS = ['backgroundImage', 'decoration', 'avatarDe
  * 后者尤其要紧——应用一个老预设时若把预设里的 base64 原样写回 themes 表，
  * 等于把刚优化掉的图又倒回去，用户会看到「优化完过几天又涨回来了」。
  */
-export async function migrateChatThemeBlobRefs(theme: ChatTheme): Promise<ChatTheme> {
+export async function migrateChatThemeBlobRefs(theme: ChatTheme, migrateImage = migrateDataUrlToRef): Promise<ChatTheme> {
     const migrated: ChatTheme = { ...theme };
     for (const side of ['user', 'ai'] as const) {
         const style = theme[side];
@@ -255,12 +258,76 @@ export async function migrateChatThemeBlobRefs(theme: ChatTheme): Promise<ChatTh
         for (const key of CHAT_THEME_IMAGE_KEYS) {
             const value = next[key];
             if (typeof value === 'string' && value.startsWith('data:')) {
-                next[key] = await migrateDataUrlToRef(value);
+                next[key] = await migrateImage(value);
             }
         }
         migrated[side] = next;
     }
     return migrated;
+}
+
+type WidgetInstances = Record<string, LauncherWidgetInstance>;
+
+const isInlineImage = (value: unknown): value is string =>
+    typeof value === 'string' && (value.startsWith('data:') || value.startsWith('blob:'));
+
+/**
+ * 桌面组件实例的图片（`launcherWidgetInstances[*].config.image`，照片组件用）里去掉 data: 和 blob: 值。
+ * 写 localStorage 的 os_theme 前用：data: 会撑爆配额，blob: 是本次会话的临时地址、重启就失效。
+ * 没有要去掉的返回原对象。
+ */
+export function stripInlineWidgetInstanceImages<T extends WidgetInstances | undefined>(instances: T): T {
+    if (!instances || typeof instances !== 'object') return instances;
+    let next: WidgetInstances | undefined;
+    for (const [id, instance] of Object.entries(instances)) {
+        if (!isInlineImage(instance?.config?.image)) continue;
+        const { image: _drop, ...rest } = instance.config!;
+        next ??= { ...instances };
+        next[id] = { ...instance, config: rest };
+    }
+    return (next ?? instances) as T;
+}
+
+/**
+ * 桌面组件实例的图片在进主题之前统一成令牌：data: 转成令牌，转不动的和 blob: 去掉这个键（照片回到「没图」）。
+ * 槽位图（launcherWidgets）的 data: 只在写 localStorage 时剥掉，因为它在 assets 表的 widget_* 里还有一份；
+ * 实例图只存在 os_theme 里，剥了重启就丢，所以要在进主题前就转好。没有要处理的返回原对象。
+ */
+export async function migrateWidgetInstanceImages<T extends WidgetInstances | undefined>(instances: T, migrateImage = migrateDataUrlToRef): Promise<T> {
+    if (stripInlineWidgetInstanceImages(instances) === instances) return instances;
+    const next: WidgetInstances = { ...instances! };
+    for (const [id, instance] of Object.entries(next)) {
+        const image = instance?.config?.image;
+        if (!isInlineImage(image)) continue;
+        const token = image.startsWith('data:') ? await migrateImage(image) : image;
+        // 旧预设的原图还在库里，优化写入失败时不能连同这一项一起清空。
+        if (migrateImage !== migrateDataUrlToRef && token === image && image.startsWith('data:')) continue;
+        const { image: _drop, ...rest } = instance.config!;
+        next[id] = { ...instance, config: isBlobRef(token) ? { ...rest, image: token } : rest };
+    }
+    return next as T;
+}
+
+// 实例 id 只在自己的桌面内唯一，两张表分别处理，不能先合并再拆开。
+type WidgetTheme = Pick<OSTheme, 'launcherWidgetInstances' | 'homeWidgetPage'>;
+function withWidgetTables<T extends WidgetTheme>(theme: T, main?: WidgetInstances, extra?: WidgetInstances): T {
+    if (theme.launcherWidgetInstances === main && theme.homeWidgetPage?.launcherWidgetInstances === extra) return theme;
+    const next = { ...theme };
+    if (theme.launcherWidgetInstances !== main) next.launcherWidgetInstances = main;
+    if (theme.homeWidgetPage && theme.homeWidgetPage.launcherWidgetInstances !== extra) {
+        next.homeWidgetPage = { ...theme.homeWidgetPage, launcherWidgetInstances: extra };
+    }
+    return next;
+}
+
+export function stripInlineThemeWidgetImages<T extends WidgetTheme>(theme: T): T {
+    return withWidgetTables(theme, stripInlineWidgetInstanceImages(theme.launcherWidgetInstances),
+        stripInlineWidgetInstanceImages(theme.homeWidgetPage?.launcherWidgetInstances));
+}
+
+export async function migrateThemeWidgetImages<T extends WidgetTheme>(theme: T, migrateImage = migrateDataUrlToRef): Promise<T> {
+    return withWidgetTables(theme, await migrateWidgetInstanceImages(theme.launcherWidgetInstances, migrateImage),
+        await migrateWidgetInstanceImages(theme.homeWidgetPage?.launcherWidgetInstances, migrateImage));
 }
 
 /**
@@ -272,13 +339,14 @@ export async function migrateChatThemeBlobRefs(theme: ChatTheme): Promise<ChatTh
  */
 export async function migrateAppearancePresetBlobRefs(
     preset: AppearancePreset,
+    migrateImage = migrateDataUrlToRef,
 ): Promise<AppearancePreset> {
     const migrate = async (value: string | undefined): Promise<string | undefined> => {
         if (!value?.startsWith('data:')) return value;
-        return await migrateDataUrlToRef(value);
+        return await migrateImage(value);
     };
 
-    const theme = { ...preset.theme };
+    let theme = { ...preset.theme };
     theme.wallpaper = (await migrate(theme.wallpaper)) || theme.wallpaper;
     if ('lockWallpaper' in theme) theme.lockWallpaper = await migrate(theme.lockWallpaper);
 
@@ -292,10 +360,23 @@ export async function migrateAppearancePresetBlobRefs(
         theme.launcherWidgets = widgets;
     }
 
+    // 照片组件各实例的图（导出时被解析成了 data URL）。
+    if ('homeWidgetPage' in theme && migrateImage === migrateDataUrlToRef) theme.homeWidgetPage = sanitizeHomeWidgetPage(theme.homeWidgetPage);
+    theme = await migrateThemeWidgetImages(theme, migrateImage);
+
     // launcherWidgetImage 是死字段：types.ts 标了 DEPRECATED，OSContext 加载 / 应用预设时
     // 一律剥掉，永远不会渲染。老美化包的预设里还压着一张几百 KB 的 base64，转成令牌只是
     // 把死重量换个地方存，直接扔掉。
     if ('launcherWidgetImage' in theme) (theme as any).launcherWidgetImage = undefined;
+
+    // 外观字体：导出文件里内嵌的 data URL 收进字体库，预设只记编号，同一个字体不在每套预设里各存一份。
+    // 字体校验不通过时保留 data URL，应用这套预设时照旧能用。
+    if (typeof theme.customFont === 'string' && theme.customFont.startsWith('data:')) {
+        try {
+            const { toSavedFontRef } = await import('./fontLibrary');
+            theme.customFont = await toSavedFontRef(theme.customFont, preset.name || '外观字体', '预设入库');
+        } catch { /* 保留原值 */ }
+    }
 
     let customIcons = preset.customIcons;
     if (customIcons) {
@@ -310,7 +391,7 @@ export async function migrateAppearancePresetBlobRefs(
     let chatThemes = preset.chatThemes;
     if (chatThemes) {
         const next: ChatTheme[] = [];
-        for (const ct of chatThemes) next.push(await migrateChatThemeBlobRefs(ct));
+        for (const ct of chatThemes) next.push(await migrateChatThemeBlobRefs(ct, migrateImage));
         chatThemes = next;
     }
 
@@ -359,11 +440,12 @@ export async function resolveBlobRefsDeep(root: unknown): Promise<void> {
  *     解析完成前返回 undefined —— 首帧无图、令牌间切换时先空一帧再出新图，
  *     绝不把上一个（已 revoke 的）objectURL 吐给渲染层；
  *   · builtin-room-asset 令牌 / 旧样板房绝对 URL → 当前部署下的内置资源 URL；
+ *   · 内置角色出厂图片的外部地址 → 随应用发布的文件（见 ./builtinSullyAssets.ts）；
  *   · 其它（data: / http(s) / 渐变 / undefined）→ 渲染期直接透传，不等 effect、无一帧滞后。
  * 语义契约钉在 ./blobRefHook.contract.test.ts。
  */
 export function useBlobRefUrl(value: string | undefined | null): string | undefined {
     // builtin 分支在 SDK 之前解析；blobref 令牌绕过它直接交给 SDK。
-    const resolved = isBlobRef(value) ? value : resolveBuiltinRoomAssetUrl(value);
+    const resolved = isBlobRef(value) ? value : resolveBuiltinSullyAssetUrl(value) ?? resolveBuiltinRoomAssetUrl(value);
     return useBlobUrl(blobStore, resolved);
 }

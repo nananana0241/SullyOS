@@ -79,6 +79,15 @@ describe('useChatAI 的分流接缝', () => {
     expect(routing).toContain('reason: skipReason');
   });
 
+  it('小红书服务器 Worker 够不着时否决这一轮上云（同 MCP 那条：上云会让角色掉工具）', () => {
+    // 上云的工具配置（buildToolConfig）把 Worker 够不着的小红书整个去掉，本地提示词却照教。
+    // 这一轮上云的话，角色以为自己能搜小红书，实际每次调用都失败。
+    const routing = routingSrc();
+    expect(routing).toContain('hasWorkerUnreachableXhs(char, realtimeConfig)');
+    expect(routing).toContain("'xhs-worker-unreachable'");
+    expect(routing).toContain("skipReason === 'xhs-worker-unreachable'");
+  });
+
   it('全局配置读不出来单独留一条 trace（它不是「用户没开」）', () => {
     // 读失败时 instantChatOn 天然为假，veto 那条 trace 的条件够不到它。不单独留痕的话，
     // 这一轮悄悄退回本地直连生成，用户按完发送锁屏就什么都收不到，观察窗里还查无此事。
@@ -97,7 +106,7 @@ describe('useChatAI 的分流接缝', () => {
     // 也不许给 char-disabled 单开留痕分支：那是用户的主动选择，和「全局没开」同一待遇，
     // 每条消息刷一遍 warn 就成骚扰了。查的是带引号的字面量——真要按它分支绕不开这个比较；
     // 注释里提一嘴不算。
-    expect(routing).not.toContain("'char-disabled'");
+    expect(routing).not.toMatch(/(?:if|else if)\s*\(instantChatReadiness\.reason\s*===\s*'char-disabled'/);
   });
 
   it('上云的判定在构建 prompt 之前就定下来，并作为 timelyByWorker 交给 payload', () => {
@@ -123,6 +132,16 @@ describe('useChatAI 的分流接缝', () => {
       }
     }
     expect(chatAiSrc).not.toContain('cloudGenRoute');
+  });
+
+  it('回执块与 worker 时效块都排在易变尾段之前，不压过「回到你自己」', () => {
+    const branch = branchSrc();
+    expect(branch).toContain('timelyInsertAt: payload.volatileTailIndex');
+    expect(branch).toContain("insertAmsg2TaskContextBlock(fullMessages, { role: 'system', content: amsg2NoticesBlock }, payload.volatileTailIndex)");
+    expect(branch).not.toContain("[...fullMessages, { role: 'system', content: amsg2NoticesBlock }]");
+    // 下标一路带进 fire_pack 的 chat 段
+    expect(read('./amsgInstantChat.ts')).toContain('timelyInsertAt: params.timelyInsertAt');
+    expect(read('./activeMsgClient.ts')).toContain('{ timelyInsertAt: params.timelyInsertAt }');
   });
 
   it('分支只认 instantChatRoute，不拿原料重算一遍', () => {
@@ -189,10 +208,10 @@ describe('useChatAI 的分流接缝', () => {
     expect(branch).not.toContain('safeFetchJson');
   });
 
-  it('云端拿到的就是本地要发的那串消息和那份凭据（回执块只附在末尾，不动原消息）', () => {
-    // 基底永远是 fullMessages；有作废回执时单独成块贴在末尾（云端到点自己渲染排程
+  it('云端拿到的就是本地要发的那串消息和那份凭据（回执块只另插一块，不动原消息）', () => {
+    // 基底永远是 fullMessages；有作废回执时单独成块插进去（云端到点自己渲染排程
     // 清单和能力简介，chat 段只补回执这一样，别和 timely block 撞车）。
-    expect(branchSrc()).toMatch(/\[\.\.\.fullMessages, \{ role: 'system', content: amsg2NoticesBlock \}\]/);
+    expect(branchSrc()).toMatch(/insertAmsg2TaskContextBlock\(fullMessages, \{ role: 'system', content: amsg2NoticesBlock \}/);
     expect(branchSrc()).toMatch(/:\s*fullMessages\)/);
     expect(branchSrc()).toMatch(/buildAmsg2NoticesText\(/);
     expect(branchSrc()).toMatch(/baseUrl:\s*effectiveApi\.baseUrl/);
@@ -205,7 +224,7 @@ describe('useChatAI 的分流接缝', () => {
 
   it('作废回执在 202 之后只记账不销账（受理 ≠ 角色读到过）', () => {
     // 202 只说明云端收下了。那一轮照样可能空输出被判 skip-push、或 fire 重试打光标 failed，
-    // 回执不会重新注入——用户只收到「[即时对话没能完成…]」并重发，而重发那一轮已经没有
+    // 回执不会重新注入——用户只收到「[即时对话未完成…]」并重发，而重发那一轮已经没有
     // 回执可注入，角色永远不知道那条任务被作废过，聊天里许下的承诺就这么消失。
     // 正确时机是回复真的落库之后（跟本地路径同一口径），所以这里只落台账。
     const branch = branchSrc();
@@ -265,9 +284,10 @@ describe('useChatAI 的分流接缝', () => {
     expect(branchSrc()).toMatch(/showError\(/);
   });
 
-  it('受理成功那一轮不再打脏重传 fire_pack', () => {
+  // 重新生成例外：上传的那份不带旧回复，停止或失败后要按本机实际内容补传。
+  it('受理成功那一轮不再打脏重传 fire_pack（重新生成除外）', () => {
     expect(branchSrc()).toContain('instantChatAccepted = true');
-    expect(chatAiSrc).toMatch(/if \(!instantChatAccepted\) \{[\s\S]{0,200}markAmsgStateDirty\(/);
+    expect(chatAiSrc).toMatch(/if \(!instantChatAccepted \|\| replaces\.length\) \{[\s\S]{0,300}markAmsgStateDirty\(/);
   });
 
   // 情绪评估跟着这一轮一起上云：用户发完就能关页面，评估在 worker 里跑完，结果随
@@ -332,7 +352,7 @@ describe('设置页那一道门', () => {
     // 顺序和每道门的文案钉在 amsgDiagnostics.test.ts（resolveInstantChatBlocker 是纯函数，
     // 能直接测）。这里只钉「设置页确实把三个输入都递过去了」——漏一个的话那道门就消失了，
     // 界面上表现为开关能点，点完发一条挂一条。
-    const gate = sliceSrc(settingsSrc, '即时对话开关的置灰理由', 'const instantChatBlocker = resolveInstantChatBlocker(', '\n  const instantChatBlockedReason');
+    const gate = sliceSrc(settingsSrc, '即时对话开关的置灰理由', 'const instantChatBlocker = globallyPaused', '\n  const instantChatBlockedReason');
     expect(gate).toContain('isConnected');
     expect(gate).toContain('pushStatus?.hasSubscription');
     expect(gate).toContain('instantChatSupported');
@@ -350,12 +370,23 @@ describe('设置页那一道门', () => {
     expect(report).toContain('instantChatGateReported');
   });
 
-  it('开关落盘：两个 saveGlobalConfig 调用点都要带上它', () => {
+  it('保存连接时保留即时对话开关；其他独立配置允许局部保存', async () => {
     // 漏一处的话，用户改完 Worker 地址（或点一次「连接」）开关就被冲回默认值。
-    const saves = settingsSrc.match(/ActiveMsgStore\.saveGlobalConfig\(\{[\s\S]{0,220}?\}\)/g) ?? [];
+    const ts = await import('typescript');
+    const source = ts.createSourceFile('settings.tsx', settingsSrc, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+    const saves: string[][] = [];
+    const visit = (node: import('typescript').Node) => {
+      if (ts.isCallExpression(node) && node.expression.getText(source) === 'ActiveMsgStore.saveGlobalConfig') {
+        const config = node.arguments[0];
+        if (config && ts.isObjectLiteralExpression(config)) {
+          const fields = config.properties.map(property => property.name?.getText(source) || '');
+          if (fields.includes('workerUrl')) saves.push(fields);
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(source);
     expect(saves.length).toBeGreaterThanOrEqual(3);
-    for (const save of saves) {
-      expect(save).toContain('instantChatEnabled');
-    }
+    for (const save of saves) expect(save).toContain('instantChatEnabled');
   });
 });

@@ -1,4 +1,9 @@
 import { deduplicateVoiceText } from './voiceTextDedup';
+import { splitInlineThinking } from './assistantThinking';
+import { SULLY_HELP_COMMAND, SULLY_HELP_PREVIEW } from './sullyHelpCommand';
+import {extractFriendFeedReplyTags} from './friendFeedReplyFormat';
+import { stripCustomAppShortcutText } from './customApps/shortcutText';
+import { VALID_INTERJECTION_TAGS, stripFishCuesForDisplay } from './voiceCues';
 /**
  * 共享 sanitize 工具 — 零依赖纯字符串处理.
  *
@@ -63,7 +68,8 @@ const stripRoleNamePrefix = (t: string): string => t.replace(/^[\w一-龥]+:\s*/
  * 以免模型手写变体漏剥进气泡。注意不能叫 RECALL —— 那个名字已经是「调取月份记忆」标签了。
  */
 const stripBusinessTagsForBubble = (t: string): string =>
-  t
+  // 快捷方式标签 `[[APP:...]]` 连没收口的一起剥：执行在 applyAssistantPostProcessing 里已经取走，走到这里的都是残留
+  stripCustomAppShortcutText(extractFriendFeedReplyTags(extractFriendFeedReplyTags(t).text,'HOME_VISIT_REPLY').text)
     .replace(/\[\[(?:ACTION|RECALL|SEARCH|DIARY|READ_DIARY|FS_DIARY|FS_READ_DIARY|DIARY_START|DIARY_END|FS_DIARY_START|FS_DIARY_END|MUSIC_ACTION)[:\s][\s\S]*?\]\]/g, '')
     .replace(/\[\[UNSEND(?:[:\s][\s\S]*?)?\]\]/gi, '')
     // `[[记录:...]]` 整个命名空间 —— 历史渲染形态 (utils/transferFormat.ts:formatTransferRecord),
@@ -153,10 +159,7 @@ const collapseWhitespace = (t: string): string => t.replace(/\n{3,}/g, '\n\n').t
 // ─── notification 专用 helper ──────────────────────────────────────────────
 
 /** `<think|thinking|thought>...</...>` 整块, 含未闭合兜底 */
-const stripThinkBlocks = (t: string): string =>
-  t
-    .replace(/<(think|thinking|thought)>[\s\S]*?<\/\1>/gi, '')
-    .replace(/<(?:think|thinking|thought)>[\s\S]*$/gi, '');
+const stripThinkBlocks = (t: string): string => splitInlineThinking(t).content;
 
 /** `[[INNER_STATE:...]]` */
 const stripInnerState = (t: string): string => t.replace(/\[\[INNER_STATE:\s*[\s\S]*?\]\]/g, '');
@@ -268,6 +271,7 @@ function repairPairedTag(
  *  3. 开标签属性: <语音emotion=…> 少空格、全角引号 “” / 全角等号 ＝ → 规范属性
  *  4. 配对修复: 有开无闭 → 末尾补闭合 (语音的闭合会插在末尾完整 <字幕> 块之前);
  *     孤儿闭合 (无开) / 嵌套多余开标签 / 自闭合空标签 → 删除
+ *  5. 字幕嵌在语音块里: <语音>台词<字幕>中文</字幕></语音> → <语音>台词</语音>\n<字幕>中文</字幕>
  */
 export function normalizeVoiceTags(t: string): string {
   if (!/[语語]音|字幕/.test(t)) return t; // fast path
@@ -286,6 +290,16 @@ export function normalizeVoiceTags(t: string): string {
   // 4. 配对扫描: 先修语音 (闭合避让末尾字幕块), 再修字幕
   result = repairPairedTag(result, /<\/?[语語]音[^>]*>/g, tok => (/語/.test(tok) ? '語音' : '语音'), true);
   result = repairPairedTag(result, /<\/?字幕[^>]*>/g, () => '字幕', false);
+  // 5. 字幕写进了语音块里: 挪到 </语音> 后面, 否则中文会被当成台词朗读、转文字面板显示两遍
+  result = result.replace(/(<[语語]音[^>]*>)([\s\S]*?)(<\/[语語]音>)/g, (block, open: string, inner: string, close: string) => {
+    const subtitles: string[] = [];
+    const speech = inner.replace(/<字幕>([\s\S]*?)<\/字幕>/g, (_m, sub: string) => {
+      if (sub.trim()) subtitles.push(sub.trim());
+      return '';
+    });
+    if (subtitles.length === 0) return block;
+    return `${open}${speech.trim()}${close}\n<字幕>${subtitles.join('\n')}</字幕>`;
+  });
   return result;
 }
 
@@ -393,6 +407,7 @@ export function sanitizeForNotification(text: string): string {
   // 4. 反向 emoji tag 先于正向 SEND_EMOJI (反向可能也走 SEND_EMOJI 重写, 但这里直接转最终展示)
   result = replaceEmojiReverseTag(result);
   result = replaceSendEmoji(result);
+  result = result.replace(SULLY_HELP_COMMAND, SULLY_HELP_PREVIEW);
   // 5. 翻译块保留原文剥译文 (先自愈掉格式的标签, 严格提取正则才能命中)
   result = normalizeTranslationTags(result);
   result = extractTranslationOriginal(result);
@@ -464,6 +479,76 @@ export function sanitizeForBubble(
   return result;
 }
 
+// ─── 气泡显示清洗与判空 ─────────────────────────────────────────────────────
+
+/** 气泡上屏前的清洗。keepVoiceCues 给用户自己发的消息用：那里的 (sighs) 是正文。 */
+export function cleanBubbleText(text: string, options?: { keepVoiceCues?: boolean }): string {
+  let result = stripLeakedSourceTags(stripCustomAppShortcutText(text))
+    .replace(/%%TRANS%%[\s\S]*/gi, '')           // legacy translation marker
+    .replace(/%%BILINGUAL%%/gi, '\n')            // raw bilingual marker → newline
+    // stray bilingual XML tags — 容错版：全角括号/斜杠、标签内空格、简繁、少写 `>` 的截断形态
+    // (如 `</译文`) 都吃掉。掉格式消息已经按破标签落过库，显示端不容错就会原样漏给用户。
+    .replace(/[<＜]\s*[/／]?\s*(?:翻[译譯]|原文|[译譯]文)\s*[>＞]?/g, '');
+  result = stripQuotes(result)
+    // Residual action/system tags that may have leaked through
+    .replace(/\[\[(?:ACTION|RECALL|SEARCH|DIARY|READ_DIARY|FS_DIARY|FS_READ_DIARY|SEND_EMOJI|DIARY_START|DIARY_END|FS_DIARY_START|FS_DIARY_END)[:\s][\s\S]*?\]\]/g, '')
+    .replace(/\[schedule_message[^\]]*\]/g, '')
+    .replace(/<[语語]音[^>]*>[\s\S]*?<\/\s*[语語]音\s*>/g, '')  // strip <语音 ...>...</语音> voice tags (tolerate emotion attr / spaced close)
+    .replace(/<[语語]音[^>]*>[\s\S]*$/g, '')             // 未闭合开标签 (历史坏数据): 标签到末尾都是语音内容, 不当正文显示
+    .replace(/<\/\s*[语語]音\s*>/g, '')                  // 孤儿闭合标签 (历史坏数据): 剥标签留正文
+    .replace(/<字幕>([\s\S]*?)<\/字幕>/g, '$1')          // <字幕>: 剥标签留中文 (字幕就是气泡里该显示的文字)
+    .replace(/<\/?字幕>/g, '')                           // 落单字幕标签兜底
+    .replace(/^\s*---\s*$/gm, '')                // standalone --- lines
+    .replace(/``+/g, '')                          // empty/stray backtick pairs
+    .replace(/(^|\s)`(\s|$)/gm, '$1$2')         // lone backticks at boundaries
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1');    // markdown links → just text
+  if (!options?.keepVoiceCues) {
+    // TTS-only markup (<#秒#> 停顿、(sighs) 动作词) must never show in the bubble
+    result = result
+      .replace(/<#\s*[\d.]+\s*#>/g, '')
+      .replace(/\(([^)]{1,40})\)/g, (m, inner: string) =>
+        VALID_INTERJECTION_TAGS.has(inner.trim().toLowerCase()) ? '' : m);
+  }
+  result = result
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/[ \t]+([，。！？、；：,.!?…])/g, '$1')
+    .replace(/\n{3,}/g, '\n\n')                  // collapse excess newlines
+    .trim();
+  return options?.keepVoiceCues ? result : stripFishCuesForDisplay(result);
+}
+
+/** 有没有肉眼可见的字符。零宽空格、盲文空白这类 trim() 不认的也算没有。 */
+export const hasVisibleCharacter = (text: string): boolean => /[^\s\p{Cf}\p{Cc}\uFE0F\u3164\u2800]/u.test(text);
+
+/**
+ * 这段文字画成气泡后还有没有字。落库、流式预览、Worker 分段和气泡显示都用这一条，
+ * 各判各的会存下一条、画出一个空壳。排版符号按 components/chat/renderChatText.tsx 的吃法去掉。
+ */
+export function hasVisibleBubbleText(text: string, options?: { keepVoiceCues?: boolean }): boolean {
+  if (/<[语語]音[^>]*>/.test(text)) return true; // 语音条
+  const visible = cleanBubbleText(text, options)
+    .replace(/^\s*>/gm, '')
+    .replace(/^\s*#{1,6}(?:\s+|$)/gm, '')
+    .replace(/``+/g, '') // `[pause]` 删掉标记后剩下的空反引号对
+    .replace(/`([^`]+)`/g, (_m, code: string) => (code.trim() ? 'x' : ''))
+    .replace(/\*/g, '');
+  return hasVisibleCharacter(visible);
+}
+
+/** 双语气泡的落库内容。哪一侧画出来没有字就只留另一侧，两侧都没有返回空串。 */
+export const bilingualBubbleContent = (original: string, translated: string): string =>
+  [original, translated].filter(side => hasVisibleBubbleText(side)).join('\n%%BILINGUAL%%\n');
+
+/** 整轮回复有内容、却没有一行画得出字（`*(sighs)*`、`>`）。只有动作标签的不算，那是没说话。 */
+export const isBlankReply = (text: string): boolean => {
+  if (text.includes('[[SEND_EMOJI')) return false;
+  const body = stripAllDoubleBracketTags(stripRoleNamePrefix(stripChineseDate(sanitizeForBubble(text)))).trim();
+  return !!body && !hasVisibleBubbleText(body);
+};
+
+/** isBlankReply 成立时用这句代替，免得看起来像没回复。 */
+export const BLANK_REPLY_FALLBACK = '嗯...';
+
 // ─── Segments API (amsg-instant 0.8+ pushPayloads) ─────────────────────────
 
 /**
@@ -485,6 +570,7 @@ interface ProtectedAtomSegment {
   raw: string;
   sanitized: unknown;
   protect: boolean;
+  meta?: unknown;
 }
 
 /**
@@ -527,6 +613,7 @@ export function sanitizeIntoSegments(text: string): Segment[] {
   const atomSegments = segmentTextWithProtectedBlocks(cleaned, {
     splitText: (plainText: string) => [plainText],
     protectedPatterns: [
+      { pattern: SULLY_HELP_COMMAND, preview: SULLY_HELP_PREVIEW, meta: 'sully-help' },
       {
         pattern: /\[html\][\s\S]*?\[\/html\]/i,
         preview: '[HTML 卡片]',
@@ -545,8 +632,13 @@ export function sanitizeIntoSegments(text: string): Segment[] {
       },
     ],
   }) as ProtectedAtomSegment[];
+  let hasSullyHelpCard = false;
   cleaned = atomSegments.map((seg) => {
     if (!seg.protect) return seg.raw;
+    if (seg.meta === 'sully-help') {
+      if (hasSullyHelpCard) return '';
+      hasSullyHelpCard = true;
+    }
     const idx = atomBlocks.length;
     atomBlocks.push({
       raw: seg.raw,
@@ -591,6 +683,12 @@ export function sanitizeIntoSegments(text: string): Segment[] {
     const soloMatch = rawChunk.trim().match(SOLO_RE);
     if (soloMatch) {
       const blk = atomBlocks[Number(soloMatch[1])];
+      // 翻译块原文没有字时客户端只留译文，横幅跟着用译文；两侧都没有就不发。
+      if (blk && /^\s*<翻译>/.test(blk.raw) && !hasVisibleBubbleText(blk.sanitized)) {
+        const translated = (blk.raw.match(/<译文>([\s\S]*?)<\/译文>/)?.[1] ?? '').trim();
+        if (hasVisibleBubbleText(translated)) segments.push({ raw: blk.raw, sanitized: translated });
+        continue;
+      }
       if (blk) segments.push({ raw: blk.raw, sanitized: blk.sanitized });
       continue;
     }
@@ -620,7 +718,7 @@ export function sanitizeIntoSegments(text: string): Segment[] {
       // 再按客户端口径判一次空：剥光所有 `[[...]]` 后什么都不剩的段（模型现编的未知
       // 标签独占一行），客户端不会落成气泡，这边也就别发横幅——两端判空规则一致，
       // 横幅数才等于气泡数。攒着的引用不消费，会继续顺延到后面真有正文的那一段。
-      if (!stripAllDoubleBracketTags(sanitized).trim()) continue;
+      if (!stripAllDoubleBracketTags(sanitized).trim() || !hasVisibleBubbleText(stripAllDoubleBracketTags(rawText))) continue;
       segments.push({
         raw: pendingQuoteRaw ? `${pendingQuoteRaw}${rawText}` : rawText,
         sanitized,

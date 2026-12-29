@@ -1,19 +1,19 @@
 /**
  * 聊天语音条：什么时候合成、合成完要不要立刻响。
  *
- * 一句话版本：角色开了「收到就自动播放」，AI 的语音消息才会自己合成并响；
+ * 一句话版本：角色开了「收到后自动播放」，AI 的语音消息才会自己合成并响；
  * 没开就只留一条空语音条，用户点了才合成，合成完直接播。
  */
 
 /**
  * AI 消息到达后要不要顺手把语音合成出来。
  *
- * 只认「收到就自动播放」这一个开关：没开的话合出来也不会响，等于替用户白花一次 TTS 调用
+ * 只认「收到后自动播放」这一个开关：没开的话合出来也不会响，等于替用户白花一次 TTS 调用
  * （还占着额度和时间）。空语音条照常显示，想听点一下就合成——那条路走的是下面的手动分支，
  * 合完立刻播，体验上只多等一次合成。
  */
 export function shouldAutoGenerateVoice(opts: {
-  /** 角色的「收到就自动播放」开关，未设置视作关 */
+  /** 角色的「收到后自动播放」开关，未设置视作关 */
   autoPlayEnabled?: boolean;
 }): boolean {
   return !!opts.autoPlayEnabled;
@@ -21,21 +21,23 @@ export function shouldAutoGenerateVoice(opts: {
 
 /**
  * 语音合成完要不要立刻响。两条规则各有来由，别合并简化：
- *  - AI 自动发来的语音，跟着「收到就自动播放」走（也只有开了这个开关才会自动合成）。
+ *  - AI 自动发来的语音，跟着「收到后自动播放」走（也只有开了这个开关才会自动合成）。
  *  - 用户主动要的语音（长按「转换语音」、点还没合成的空语音条），无论开关怎么设都播——
  *    他点这一下的意思就是「我现在要听」，还要再点一次播放属于白跑一趟。
  */
 export function shouldAutoPlayGeneratedVoice(opts: {
   /** 这次合成是 AI 消息到达后自动触发的（false = 用户主动点的） */
   autoTriggered: boolean;
-  /** 角色的「收到就自动播放」开关，未设置视作关 */
+  /** 角色的「收到后自动播放」开关，未设置视作关 */
   autoPlayEnabled?: boolean;
 }): boolean {
   if (!opts.autoTriggered) return true;
   return !!opts.autoPlayEnabled;
 }
 
-const SILENT_AUDIO = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQQAAACAgICA';
+// 解锁播放用的静音：16 位单声道 8kHz、0.1 秒（800 个采样，后面一串 A 全是零）。
+// iOS 解不开 8 位、只有 4 个采样的 WAV，play() 会一直悬着不返回，元素永远停在「正在解锁」。
+export const SILENT_AUDIO = `data:audio/wav;base64,UklGRmQGAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YUAGAAAA${'A'.repeat(2132)}`;
 const audioOperations = new WeakMap<HTMLAudioElement, { priming: boolean; source?: string }>();
 
 export const isVoiceAudioPriming = (audio: HTMLAudioElement): boolean => {
@@ -70,9 +72,9 @@ export function stopVoiceAudio(audio: HTMLAudioElement): void {
 
 export function voicePlaybackErrorMessage(error: unknown, replayLabel = '语音条'): string {
   if ((error as { name?: string })?.name === 'NotAllowedError') {
-    return `浏览器未允许播放，请点“${replayLabel}”继续；无需重新生成语音。`;
+    return `播放被阻止，请点击“${replayLabel}”继续；无需重新生成语音。`;
   }
-  return `音频加载或播放失败，请点“${replayLabel}”重试播放；若是旧音频链接，可能已过期。`;
+  return `音频加载或播放失败，请点击“${replayLabel}”重试播放；若是旧音频链接，可能已过期。`;
 }
 
 /** Report playback only after play() succeeds; stale attempts cannot reset a newer voice. */

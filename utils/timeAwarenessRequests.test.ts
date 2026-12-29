@@ -5,7 +5,7 @@ import { buildChatRequestPayload } from './chatRequestPayload';
 import type { CharacterProfile, Message, UserProfile } from '../types';
 
 // 检查实际请求：若历史时间戳或开场提示绕过开关，这些用例必须失败。
-const user = { name: '楪', bio: '' } as UserProfile;
+const user = { name: '小明', bio: '' } as UserProfile;
 const now = new Date(2026, 9, 2, 2, 17);
 const storyTime = '2099年夏天早上八点';
 const makeChar = (chatTimeOn?: boolean, dateTimeOn?: boolean): CharacterProfile => ({
@@ -37,6 +37,7 @@ describe.each([
         const history = makeHistory();
         const original = structuredClone(history);
         const payload = await buildChatRequestPayload({
+            scene: 'chat.private',
             char: makeChar(chatTimeOn, dateTimeOn), userProfile: user,
             groups: [], emojis: [], categories: [], historyMsgs: history, contextLimit: 20,
         });

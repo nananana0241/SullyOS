@@ -4,21 +4,21 @@ import JSZip from 'jszip';
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { DB, openDB } from './db';
-import { writeV2Backup, assembleV2Backup, createV2ArrayFieldWriter } from './backupFormat';
 import { stripBackupImages } from './backupExport';
 import { normalizeCharacterDefaults, normalizeCharacterImpression } from './impression';
 import { migrateCharacterContextRange } from './chatContextRange';
 import { normalizeApiPreset } from './apiConfigNormalize';
 import { useChatAI } from '../hooks/useChatAI';
 import { safeFetchJson } from './safeApi';
+import { assembleV2Backup, writeV2Backup } from '../test/fixtures/legacyBackupWriter';
 
-vi.mock('../context/MusicContext', () => ({ useMusic: () => ({}), loadMusicHooks: () => null }));
+vi.mock('../context/MusicContext', () => ({ loadMusicPlaybackSnapshot: () => null, loadMusicHooks: () => null }));
 vi.mock('./keepAlive', () => ({ KeepAlive: { start: vi.fn(), stop: vi.fn() } }));
 vi.mock('./safeApi', async importOriginal => ({ ...await importOriginal<typeof import('./safeApi')>(), safeFetchJson: vi.fn() }));
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
-const globalApi = { baseUrl: 'https://global.test/v1', apiKey: 'global-key', model: 'global-model', stream: true, temperature: 0.3 };
-const roleApi = { baseUrl: 'https://role.test/v1', apiKey: 'role-key', model: 'role-model', stream: false, temperature: 1.2 };
+const globalApi = { baseUrl: 'https://global.test/v1', apiKey: 'global-key', model: 'global-model', stream: true, temperature: 0.3, maxTokens: 2048 };
+const roleApi = { baseUrl: 'https://role.test/v1', apiKey: 'role-key', model: 'role-model', stream: false, temperature: 1.2, maxTokens: 16000 };
 const appApi = { baseUrl: 'https://app.test/v1', apiKey: 'app-key', model: 'app-model' };
 const preset = { id: 'role-preset', name: '角色模型', group: '写作', config: roleApi };
 async function clearCharacters() {
@@ -40,16 +40,9 @@ it.each(['full', 'text_only'] as const)('%s ZIP restores role credentials and pr
     await DB.saveCharacter(character);
     const zip = new JSZip();
     const data: any = { apiConfig: globalApi, apiPresets: [preset] };
-    const prewrittenStores: any = {};
-    if (mode === 'text_only') {
-        // Same cursor + streaming writer path used by exportSystem(text_only).
-        const writer = createV2ArrayFieldWriter(zip, 'characters');
-        await DB.streamRawStoreData('characters', item => { writer.appendSync([stripBackupImages(item)]); });
-        prewrittenStores.characters = await writer.finish();
-    } else {
-        data.characters = await DB.getRawStoreData('characters');
-    }
-    await writeV2Backup(zip, data, { prewrittenStores });
+    const characters = await DB.getRawStoreData('characters');
+    data.characters = mode === 'text_only' ? characters.map(item => stripBackupImages(item)) : characters;
+    await writeV2Backup(zip, data, { mode });
     const loaded = await JSZip.loadAsync(await zip.generateAsync({ type: 'uint8array' }));
     const restored: any = await assembleV2Backup(loaded, JSON.parse(await loaded.file('manifest.json')!.async('string')));
     expect(restored.apiPresets.map(normalizeApiPreset)).toEqual([preset]);
@@ -67,7 +60,7 @@ it.each(['full', 'text_only'] as const)('%s ZIP restores role credentials and pr
 
     let current!: ReturnType<typeof useChatAI>;
     function Probe({ value }: { value: any }) {
-        current = useChatAI({ char: value, apiConfig: globalApi, userProfile: { name: '用户' } as any,
+        current = useChatAI({ worldbookScene: 'chat.private', char: value, apiConfig: globalApi, userProfile: { name: '用户' } as any,
             groups: [], emojis: [], categories: [], realtimeConfig: {} as any,
             addToast: vi.fn(), setMessages: vi.fn(), updateCharacter: vi.fn(), updateUserProfile: vi.fn() });
         return null;
@@ -89,7 +82,7 @@ it.each(['full', 'text_only'] as const)('%s ZIP restores role credentials and pr
             const [url, init] = vi.mocked(safeFetchJson).mock.calls[0];
             expect(url).toBe(expected.baseUrl + '/chat/completions');
             expect(init?.headers).toMatchObject({ Authorization: `Bearer ${expected.apiKey}` });
-            expect(JSON.parse(init!.body as string)).toMatchObject({ model: expected.model, stream: expected.stream, temperature: expected.temperature });
+            expect(JSON.parse(init!.body as string)).toMatchObject({ model: expected.model, stream: expected.stream, temperature: expected.temperature, max_tokens: expected.maxTokens });
         }
     } finally {
         act(() => root.unmount()); errorSpy.mockRestore();

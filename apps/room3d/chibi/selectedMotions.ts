@@ -1,14 +1,14 @@
 import * as T from 'three';
 import catalog from './selectedMotionCatalog.json';
-export const motionCategories={greet:'招呼与示好',talk:'聊天交流',care:'关心照顾',close:'亲密',play:'玩闹活动',conflict:'闹别扭',self:'自己的小动作'};
+export const motionCategories={greet:'招呼与示好',talk:'聊天交流',care:'关心照顾',close:'亲密',play:'玩闹活动',mischief:'恶作剧',conflict:'闹别扭',self:'自己的小动作'};
 export const selectedMotions=catalog;
 export type SelectedMotion=typeof catalog[number];
 export interface MotionTrack {duration:number;times:number[];tracks:Record<string,number[]>;positions:number[];points:Record<string,number[]>;hipHeight:number}
-export interface SelectedClip {version:number;id:string;duration:number;actors:MotionTrack[]}
+export interface SelectedClip {version:number;id:string;source?:'meshy-text-to-motion';duration:number;actors:MotionTrack[]}
 export interface MotionFrame {rotations:Record<string,T.Quaternion>;position:T.Vector3;points:Record<string,T.Vector3>;hipHeight:number}
 const cache=new Map<string,Promise<SelectedClip>>();
 export function loadSelectedMotion(id:string){
- const entry=catalog.find(e=>e.id===id);if(!entry)return Promise.reject(Error('这个动作没有被选中'));
+ const entry=catalog.find(e=>e.id===id);if(!entry)return Promise.reject(Error('不支持该动作'));
  if(!cache.has(id))cache.set(id,fetch(`${import.meta.env.BASE_URL}room3d/motions/selected/${entry.file}`).then(async r=>{
   if(!r.ok)throw Error('动作读取失败，请重试');const clip=await r.json() as SelectedClip;
   if(clip.version!==1||clip.id!==id||clip.actors.length!==entry.participants)throw Error('动作数据不匹配');return clip;

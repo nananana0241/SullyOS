@@ -30,16 +30,30 @@ describe('home schedule positions', () => {
         vi.stubGlobal('fetch', fetch);
         const result = await generateDailyScheduleForChar({...char, scheduleStyle}, {name: 'U'} as UserProfile, config, true);
         expect(hasHomeSchedulePositions(result, char)).toBe(true);
+        expect(result?.slots[0]).toEqual({startTime: '00:00', activity: '自由安排', unplanned: true});
+        const moved = { ...result!.slots[0], startTime: '01:30' };
+        expect(hasHomeSchedulePositions({ ...result!, slots: [moved] }, char)).toBe(true);
+        expect(hasHomeSchedulePositions({ ...result!, slots: [{ ...moved, activity: '打扫书房' }] }, char)).toBe(false);
         expect(save).toHaveBeenCalledOnce();
         const messages=JSON.parse(fetch.mock.calls[0][1].body).messages;
         expect(messages.filter((message:{content:string})=>message.content.includes('每个 slots 项必须额外包含 homePosition'))).toHaveLength(1);
+        expect(messages.at(-1).content).toContain('"startTime": "00:00"');
+        expect(messages.at(-1).content).toContain('"preDawn"');
+    });
+    it('叠加的契约约定不要求房间；只有契约、没有作息的仍算没生成', () => {
+        const pact = {startTime: '15:00', activity: '看展', contractSourceId: 'task:1'};
+        const home = {startTime: '09:00', activity: '早饭', homePosition: {kind: 'home' as const, roomId: char.home3D!.rooms[0].id}};
+        const day = (slots: DailySchedule['slots']) => ({id: 'd', charId: char.id, date: '2026-12-23', generatedAt: 1, slots});
+        expect(hasHomeSchedulePositions(day([home, pact]), char)).toBe(true);
+        expect(hasHomeSchedulePositions(day([home, {...pact, contractReplacedSlots: [{startTime: '15:00', activity: '午睡'}]}]), char)).toBe(false);
+        expect(hasHomeSchedulePositions(day([pact]), char)).toBe(false);
     });
     it('preserves the old schedule when generation omits positions', async () => {
         vi.spyOn(DB, 'getScheduleCoverImage').mockResolvedValue(undefined as any);
         vi.spyOn(DB, 'getEmojis').mockResolvedValue([]);
         const save = vi.spyOn(DB, 'saveDailySchedule').mockResolvedValue(undefined);
         vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({choices: [{message: {content: '{"slots":[{"startTime":"09:00","activity":"直播"}]}'}}]}))));
-        expect(await generateDailyScheduleForChar(char, {name: 'U'} as UserProfile, config, true)).toBeNull();
+        await expect(generateDailyScheduleForChar(char, {name: 'U'} as UserProfile, config, true)).rejects.toThrow('原日程已保留');
         expect(save).not.toHaveBeenCalled();
     });
 });

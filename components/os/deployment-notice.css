@@ -12,7 +12,7 @@
   font-size: 14px;
   line-height: 1.8;
 }
-.deployment-notice::backdrop { background: #090f1dcc; backdrop-filter: blur(8px); }
+.deployment-notice::backdrop { background: rgb(0 0 0 / .4); }
 .deployment-notice header { padding: 24px 24px 12px; }
 .deployment-notice-brand { margin: 0 0 6px; color: #64748b; font-size: 11px; letter-spacing: .08em; }
 .deployment-notice h2 { margin: 0; color: #991b1b; font-size: 21px; font-weight: 800; outline: none; }
@@ -25,3 +25,5 @@
 .deployment-notice button { width: 100%; min-height: 48px; border: 0; border-radius: 16px; background: #b91c1c; color: #fff; font-size: 14px; font-weight: 700; cursor: pointer; }
 .deployment-notice button:disabled { background: #e2e8f0; color: #64748b; cursor: not-allowed; }
 .deployment-notice button:focus-visible { outline: 3px solid #f87171; outline-offset: 3px; }
+/* 横着的手机：说明放不下一屏，按钮固定在卡片底部 */
+html[data-sully-short] .deployment-notice footer { position: sticky; bottom: 0; padding: 10px 24px 16px; background: #fff; }
