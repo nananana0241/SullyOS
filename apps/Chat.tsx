@@ -109,7 +109,6 @@ import { isModelReply } from '../utils/customApps/chatMessage';
 import { previewTurnRevision } from '../utils/chatTurnGeneration';
 import MemoryRepairPortal, {type CalibrationTab} from '../components/chat/MemoryRepairPortal';
 import FavoritesPortal from '../components/chat/VoiceFavoritesPortal';
-import ChatSearchPortal from '../components/chat/ChatSearchPortal';
 import { appShortcutLaunch, useAppShortcut } from '../utils/appShortcutLaunch';
 import ForwardTargetModal from '../components/chat/ForwardTargetModal';
 import ChatModals from '../components/chat/ChatModals';
@@ -290,8 +289,6 @@ const Chat: React.FC<{homePhone?:HomePhoneChatProps}> = ({homePhone}) => {
     const [calibrationTab, setCalibrationTab] = useState<CalibrationTab>('memory');
     const [memoryRepairOpen, setMemoryRepairOpen] = useState(false);
     const [favoritesOpen, setFavoritesOpen] = useState(false);
-    const [searchOpen, setSearchOpen] = useState(false);
-    const [searchMessages, setSearchMessages] = useState<Message[]>([]);
     const [profileCharacterId, setProfileCharacterId] = useState<string | null>(null);
     const [profileTabOnOpen, setProfileTabOnOpen] = useState<'当前' | '日程'>('当前');
     // 「选择元素」从本角色的装扮页出发，选完回来重新打开它；草稿由装扮页各层自己取回
@@ -2102,10 +2099,8 @@ const Chat: React.FC<{homePhone?:HomePhoneChatProps}> = ({homePhone}) => {
             case 'favorites': setShowPanel('none'); setFavoritesPage('open'); break;
             case 'search':
                 setShowPanel('none');
-                if (activeCharacterId) {
-                    DB.getMessagesByCharId(activeCharacterId, true).then(setSearchMessages);
-                }
-                setSearchOpen(true);
+                setModalType('none');
+                setSearchPage('open');
                 break;
             case 'transfer': setModalType('transfer'); break;
             case 'poke': handleSendText('[戳一戳]', 'interaction'); break;
@@ -4981,16 +4976,6 @@ const Chat: React.FC<{homePhone?:HomePhoneChatProps}> = ({homePhone}) => {
                     hidden={favoritesPage === 'away'}
                     onClose={() => setFavoritesPage('closed')}
                     onJumpToMessage={handleOpenFavoriteMessage}
-                />
-            )}
-
-            {searchOpen && char && (
-                <ChatSearchPortal
-                    messages={searchMessages}
-                    charName={char.name}
-                    hideSystemLogs={!!char.hideSystemLogs}
-                    onClose={() => setSearchOpen(false)}
-                    onJumpToMessage={(messageId) => { setSearchOpen(false); void handleJumpToMessageInChat(messageId); }}
                 />
             )}
 
