@@ -541,26 +541,6 @@ const StudyApp: React.FC = () => {
         return list;
     };
 
-    const saveStudyApi = () => {
-        const cfg: Partial<APIConfig> = {};
-        if (localStudyUrl.trim()) cfg.baseUrl = localStudyUrl.trim();
-        if (localStudyKey.trim()) cfg.apiKey = localStudyKey.trim();
-        if (localStudyModel.trim()) cfg.model = localStudyModel.trim();
-        setStudyApi(cfg);
-        localStorage.setItem('study_api_config', JSON.stringify(cfg));
-        trackEvent('保存自习室独立 API 线路');
-        addToast('自习室 API 已保存', 'success');
-    };
-
-    const clearStudyApi = () => {
-        setStudyApi({});
-        setLocalStudyUrl('');
-        setLocalStudyKey('');
-        setLocalStudyModel('');
-        localStorage.removeItem('study_api_config');
-        addToast('已恢复使用全局 API', 'info');
-    };
-
     /** 按库中最新的课程修改；课程已删除时返回 null，界面也不动。 */
     const updateCourse = async (id: string, update: (current: StudyCourse) => StudyCourse) => {
         const saved = await DB.updateCourse(id, update);

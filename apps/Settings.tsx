@@ -1037,8 +1037,6 @@ const Settings: React.FC = () => {
     setLocalUrl(nextConfig.baseUrl);
     setLocalModel(nextConfig.model);
     commitApiConfig(nextConfig);
-    setStatusMsg('配置已保存');
-    setTimeout(() => setStatusMsg(''), 2000);
     if (sourcePreset && presetDiffersFromConfig(sourcePreset, nextConfig)) {
       setPresetWriteback({ presetId: sourcePreset.id, config: nextConfig });
     }
@@ -1431,12 +1429,11 @@ const Settings: React.FC = () => {
     updateApiConfig(buildOtherApiConfig({ elevenLabsModel: model }));
   };
 
-  const fetchModels = async () => {
+  const fetchModels = async (): Promise<boolean | undefined> => {
     const baseUrl = normalizeLlmBaseUrl(normalizeApiBaseUrl(localUrl), localApiType);
     const apiKey = normalizeApiCredential(localKey);
-    if (!baseUrl) { setStatusMsg('请先填写 URL'); return; }
+    if (!baseUrl) { addToast('请先填写 URL', 'error'); return false; }
     setIsLoadingModels(true);
-    setStatusMsg('正在连接...');
     try {
         const response = await fetchLlm(`${baseUrl}/models`, {
             __sullySettingsModelBase: baseUrl,
@@ -1449,15 +1446,17 @@ const Settings: React.FC = () => {
         const models = extractModelIds(data);
         if (models.length > 0) {
             setAvailableModels(models);
-            openModelPicker();
             // 还没填过模型才顺手预选第一个；手填的名字不在列表里也照样保留
             //（不少中转的 /models 列不全），换不换由用户在弹窗里定。
             if (!localModel.trim()) setLocalModel(models[0]);
-            setStatusMsg(`获取到 ${models.length} 个模型`);
-        } else { setStatusMsg('模型列表为空或格式不兼容'); }
+            return true;
+        }
+        addToast('模型列表为空或格式不兼容', 'error');
+        return false;
     } catch (error: any) {
         console.error(error);
-        setStatusMsg(`连接失败${error?.message ? `：${error.message}` : ''}`);
+        addToast(`连接失败${error?.message ? `：${error.message}` : ''}`, 'error');
+        return false;
     } finally {
         setIsLoadingModels(false);
     }
