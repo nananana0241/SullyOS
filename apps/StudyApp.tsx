@@ -1323,7 +1323,7 @@ Write a SHORT summary (2-4 sentences, Chinese) of what ${userProfile.name} just 
                     max_tokens: 500,
                 })
             });
-            const recap = (data.choices?.[0]?.message?.content || data.choices?.[0]?.message?.reasoning_content || '').trim();
+            const recap = extractContent(data);
             if (!recap) throw new Error('摘要生成为空');
 
             const progress = Math.round((activeCourse.chapters.filter(c => c.isCompleted).length / activeCourse.chapters.length) * 100);

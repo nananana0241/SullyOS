@@ -9,7 +9,9 @@ export const isDocxFile = (file: Pick<File, 'name'>): boolean => /\.docx$/i.test
 export const isLegacyDocFile = (file: Pick<File, 'name'>): boolean => /\.doc$/i.test(file.name) && !isDocxFile(file);
 
 export const extractDocxText = async (file: File): Promise<string> => {
-    const zip = await JSZip.loadAsync(await file.arrayBuffer());
+    // jsdom 的 File.arrayBuffer() 返回的 ArrayBuffer 跨 Realm，JSZip 的类型检测认不出来
+    // （报 "Can't read the data of 'the loaded zip file'"）；包一层 Uint8Array 规避。
+    const zip = await JSZip.loadAsync(new Uint8Array(await file.arrayBuffer()));
     const documentXml = await zip.file('word/document.xml')?.async('string');
     if (!documentXml) throw new Error('没有在 Word 文件中找到正文');
     const xml = new DOMParser().parseFromString(documentXml, 'application/xml');
